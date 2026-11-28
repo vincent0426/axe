@@ -1,0 +1,265 @@
+use std::io::Write;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::Path;
+
+use axe::Error;
+use axe::fs::{ExtractLimits, Kind, Opened, Root, Transfer, WriteMode};
+
+struct Sandbox {
+    _tmp: tempfile::TempDir,
+    root: Root,
+    outside: std::path::PathBuf,
+}
+
+impl Sandbox {
+    fn new() -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("secret"), "secret").unwrap();
+        let root = Root::new(tmp.path().join("root")).unwrap();
+        Sandbox { _tmp: tmp, root, outside }
+    }
+
+    fn host(&self, rel: &str) -> std::path::PathBuf {
+        self.root.path().join(rel)
+    }
+
+    fn put(&self, rel: &str, data: &[u8]) {
+        let mut w = self.root.create(rel, 0o644, WriteMode::Replace).unwrap();
+        w.file().write_all(data).unwrap();
+        w.commit().unwrap();
+    }
+
+    fn read(&self, rel: &str) -> Vec<u8> {
+        match self.root.open(rel).unwrap() {
+            Opened::File(mut f, _) => {
+                let mut v = Vec::new();
+                std::io::Read::read_to_end(&mut f, &mut v).unwrap();
+                v
+            }
+            Opened::Directory(_) => panic!("{rel} is a directory"),
+        }
+    }
+}
+
+fn denied<T: std::fmt::Debug>(r: Result<T, Error>) {
+    assert!(matches!(r, Err(Error::PermissionDenied(_))), "{r:?}");
+}
+
+#[test]
+fn symlinks_cannot_escape_the_root() {
+    let sb = Sandbox::new();
+    symlink(&sb.outside, sb.host("abs")).unwrap();
+    symlink("../outside", sb.host("rel")).unwrap();
+    std::fs::create_dir(sb.host("d")).unwrap();
+    symlink("../../outside/secret", sb.host("d/deep")).unwrap();
+
+    denied(sb.root.stat("abs/secret"));
+    denied(sb.root.stat("rel/secret"));
+    denied(sb.root.stat("d/deep"));
+    denied(sb.root.create("abs/new", 0o644, WriteMode::Replace));
+    denied(sb.root.mkdir("rel/new", 0o755, false));
+    denied(sb.root.stat("../outside/secret"));
+    assert!(!sb.outside.join("new").exists());
+}
+
+#[test]
+fn symlinks_inside_the_root_are_followed_including_absolute_ones() {
+    let sb = Sandbox::new();
+    sb.put("real/file", b"data");
+    symlink("real", sb.host("alias")).unwrap();
+    symlink(sb.host("real/file"), sb.host("absolute")).unwrap();
+
+    assert_eq!(sb.read("alias/file"), b"data");
+    assert_eq!(sb.read("absolute"), b"data");
+
+    sb.put("absolute", b"through link");
+    assert_eq!(std::fs::read(sb.host("real/file")).unwrap(), b"through link");
+    assert!(std::fs::symlink_metadata(sb.host("absolute")).unwrap().file_type().is_symlink());
+}
+
+#[test]
+fn absolute_request_paths_map_into_the_root() {
+    let sb = Sandbox::new();
+    sb.put("a.txt", b"x");
+    let under_root = format!("{}/a.txt", sb.root.path().display());
+    assert_eq!(sb.read(&under_root), b"x");
+    assert!(matches!(sb.root.stat("/etc/passwd-not-here"), Err(Error::NotFound(_))));
+    assert_eq!(sb.root.stat("/").unwrap().kind, Kind::Directory);
+}
+
+#[test]
+fn writes_are_atomic_with_exact_mode_and_create_only_detects_conflicts() {
+    let sb = Sandbox::new();
+    let mut w = sb.root.create("dir/sub/f", 0o640, WriteMode::Replace).unwrap();
+    w.file().write_all(b"partial").unwrap();
+    assert!(!sb.host("dir/sub/f").exists(), "uncommitted data is invisible");
+    w.commit().unwrap();
+    assert_eq!(std::fs::metadata(sb.host("dir/sub/f")).unwrap().permissions().mode() & 0o777, 0o640);
+
+    let abandoned = sb.root.create("dir/ghost", 0o644, WriteMode::Replace).unwrap();
+    drop(abandoned);
+    assert_eq!(std::fs::read_dir(sb.host("dir")).unwrap().count(), 1, "abandoned write leaves nothing");
+
+    let first = sb.root.create("once", 0o644, WriteMode::CreateOnly).unwrap();
+    let second = sb.root.create("once", 0o644, WriteMode::CreateOnly).unwrap();
+    first.commit().unwrap();
+    assert!(matches!(second.commit(), Err(Error::FailedPrecondition(_))));
+    assert!(matches!(sb.root.create("dir", 0o644, WriteMode::Replace), Err(Error::InvalidArgument(_))));
+}
+
+#[test]
+fn append_creates_then_extends() {
+    let sb = Sandbox::new();
+    sb.root.append("log", 0o600).unwrap().write_all(b"a").unwrap();
+    sb.root.append("log", 0o644).unwrap().write_all(b"b").unwrap();
+    assert_eq!(sb.read("log"), b"ab");
+    assert_eq!(std::fs::metadata(sb.host("log")).unwrap().permissions().mode() & 0o777, 0o600);
+}
+
+#[test]
+fn mkdir_is_idempotent_and_requires_parents_flag() {
+    let sb = Sandbox::new();
+    assert!(matches!(sb.root.mkdir("a/b", 0o755, false), Err(Error::NotFound(_))));
+    sb.root.mkdir("a/b", 0o700, true).unwrap();
+    sb.root.mkdir("a/b", 0o755, true).unwrap();
+    assert_eq!(std::fs::metadata(sb.host("a/b")).unwrap().permissions().mode() & 0o777, 0o700);
+    sb.put("file", b"");
+    assert!(matches!(sb.root.mkdir("file", 0o755, false), Err(Error::Conflict(_))));
+}
+
+#[test]
+fn remove_deletes_links_not_targets_and_guards_the_root() {
+    let sb = Sandbox::new();
+    sb.put("keep/f", b"x");
+    symlink(sb.host("keep"), sb.host("link")).unwrap();
+    sb.root.remove("link", false).unwrap();
+    assert!(sb.host("keep/f").exists());
+
+    assert!(matches!(sb.root.remove("keep", false), Err(Error::Conflict(_))));
+    assert!(matches!(sb.root.remove("/", false), Err(Error::Conflict(_))));
+    assert!(matches!(sb.root.remove("missing", false), Err(Error::NotFound(_))));
+    sb.root.remove("/", true).unwrap();
+    assert!(sb.root.path().exists());
+    assert_eq!(std::fs::read_dir(sb.root.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn recursive_remove_never_follows_symlinks_out() {
+    let sb = Sandbox::new();
+    std::fs::create_dir(sb.host("tree")).unwrap();
+    symlink(&sb.outside, sb.host("tree/escape")).unwrap();
+    sb.root.remove("tree", true).unwrap();
+    assert!(sb.outside.join("secret").exists());
+}
+
+#[test]
+fn listing_is_ordered_depth_limited_and_hides_escaping_links() {
+    let sb = Sandbox::new();
+    sb.put("b/inner/deep.txt", b"");
+    sb.put("a.txt", b"12345");
+    symlink("b", sb.host("c-link")).unwrap();
+    symlink(&sb.outside, sb.host("d-escape")).unwrap();
+    symlink("missing", sb.host("e-broken")).unwrap();
+
+    let flat: Vec<_> = sb.root.list("", Some(1), 10).unwrap().into_iter().map(|e| (e.name, e.kind)).collect();
+    assert_eq!(
+        flat,
+        [("a.txt".into(), Kind::File), ("b".into(), Kind::Directory), ("c-link".into(), Kind::Directory)]
+    );
+
+    let deep: Vec<_> = sb.root.list("", None, 10).unwrap().into_iter().map(|e| e.name).collect();
+    assert_eq!(deep, ["a.txt", "b", "b/inner", "b/inner/deep.txt", "c-link"]);
+    assert!(matches!(sb.root.list("", None, 2), Err(Error::InvalidArgument(_))));
+    assert!(matches!(sb.root.list("a.txt", None, 10), Err(Error::Conflict(_))));
+}
+
+#[test]
+fn move_and_copy_respect_overwrite_rules() {
+    let sb = Sandbox::new();
+    sb.put("src/f", b"one");
+    sb.put("other", b"two");
+    sb.root.transfer("src", "copy/of/src", Transfer::Copy, false).unwrap();
+    assert_eq!(sb.read("copy/of/src/f"), b"one");
+
+    assert!(matches!(sb.root.transfer("other", "src/f", Transfer::Move, false), Err(Error::Conflict(_))));
+    sb.root.transfer("other", "src/f", Transfer::Move, true).unwrap();
+    assert_eq!(sb.read("src/f"), b"two");
+    assert!(!sb.host("other").exists());
+
+    assert!(matches!(sb.root.transfer("src", "src/inside", Transfer::Move, false), Err(Error::InvalidArgument(_))));
+    assert!(matches!(sb.root.transfer("src", "copy", Transfer::Move, true), Err(Error::Conflict(_))));
+}
+
+fn tar_with(build: impl FnOnce(&mut tar::Builder<Vec<u8>>)) -> Vec<u8> {
+    let mut b = tar::Builder::new(Vec::new());
+    build(&mut b);
+    b.into_inner().unwrap()
+}
+
+fn file_header(path: &str, len: usize) -> tar::Header {
+    let mut h = tar::Header::new_gnu();
+    h.set_path(path).unwrap();
+    h.set_size(len as u64);
+    h.set_mode(0o640);
+    h.set_entry_type(tar::EntryType::Regular);
+    h.set_cksum();
+    h
+}
+
+const LIMITS: ExtractLimits = ExtractLimits { max_entries: 100, max_bytes: 1 << 20 };
+
+#[test]
+fn extract_unpacks_plain_and_gzipped_archives() {
+    let sb = Sandbox::new();
+    let archive = tar_with(|b| {
+        b.append(&file_header("pkg/a.txt", 3), &b"abc"[..]).unwrap();
+    });
+    sb.root.extract_tar("out", 0o755, &archive[..], LIMITS).unwrap();
+    assert_eq!(sb.read("out/pkg/a.txt"), b"abc");
+    assert_eq!(std::fs::metadata(sb.host("out/pkg/a.txt")).unwrap().permissions().mode() & 0o777, 0o640);
+
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    gz.write_all(&archive).unwrap();
+    sb.root.extract_tar("gz", 0o755, &gz.finish().unwrap()[..], LIMITS).unwrap();
+    assert_eq!(sb.read("gz/pkg/a.txt"), b"abc");
+}
+
+#[test]
+fn extract_refuses_to_write_through_a_symlink_it_planted() {
+    let sb = Sandbox::new();
+    let outside = sb.outside.clone();
+    let archive = tar_with(|b| {
+        let mut h = tar::Header::new_gnu();
+        h.set_entry_type(tar::EntryType::Symlink);
+        h.set_mode(0o777);
+        h.set_size(0);
+        b.append_link(&mut h, "link", &outside).unwrap();
+        b.append(&file_header("link/pwned", 1), &b"x"[..]).unwrap();
+    });
+    denied(sb.root.extract_tar("out", 0o755, &archive[..], LIMITS));
+    assert!(!outside.join("pwned").exists());
+}
+
+#[test]
+fn extract_enforces_size_limits() {
+    let sb = Sandbox::new();
+    let archive = tar_with(|b| {
+        b.append(&file_header("big", 64), &[0u8; 64][..]).unwrap();
+    });
+    let tight = ExtractLimits { max_entries: 10, max_bytes: 32 };
+    assert!(matches!(sb.root.extract_tar("out", 0o755, &archive[..], tight), Err(Error::ResourceExhausted(_))));
+    assert!(!Path::new(&sb.host("out/big")).exists());
+}
+
+#[test]
+fn dir_path_resolves_working_directories_inside_the_root() {
+    let sb = Sandbox::new();
+    std::fs::create_dir(sb.host("work")).unwrap();
+    symlink(&sb.outside, sb.host("out")).unwrap();
+    assert_eq!(sb.root.dir_path("work").unwrap(), sb.host("work"));
+    denied(sb.root.dir_path("out"));
+    sb.put("f", b"");
+    assert!(matches!(sb.root.dir_path("f"), Err(Error::InvalidArgument(_))));
+}
