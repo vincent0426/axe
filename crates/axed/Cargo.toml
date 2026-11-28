@@ -29,3 +29,6 @@ tonic-reflection = "0.14"
 tower = "0.5"
 tracing.workspace = true
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "json", "ansi"] }
+
+[dev-dependencies]
+tempfile = "3"
