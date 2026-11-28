@@ -1,0 +1,36 @@
+# Compatibility with sandboxd
+
+axed implements the Agent Sandbox runtime API as defined by `packages/sandboxd` in kubernetes-sigs/agent-sandbox. The protos in `proto/process` and `proto/watcher` are copied unchanged. This page lists every place where axed intentionally behaves differently. Anything not listed here is a bug.
+
+## Processes
+
+| Behavior | sandboxd | axed | Why |
+| --- | --- | --- | --- |
+| `Execute` output with no configured limit | Buffered without bound | Capped at 256 MiB per stream; exceeding it returns `RESOURCE_EXHAUSTED`, the same code sandboxd uses for policy truncation | One command must not exhaust daemon memory |
+| Default `--stream-chunk-size` | 4096 bytes | 64 KiB maximum read; chunks are whatever one read returns | Fewer messages for bulk output. Clients never depend on chunk boundaries |
+| `TERM` for PTY processes | Inherited only | Set to `xterm-256color` when neither the request nor the daemon environment sets it | Interactive programs misbehave without `TERM` |
+| `WriteStdin` on a detached process started with `stdin: false` | Not applicable | `FAILED_PRECONDITION` | The process has no stdin pipe |
+| `SendSignal` on a finished but retained process | Not applicable (record already gone, `NOT_FOUND`) | Succeeds as a no-op | Detached records outlive their process |
+
+## Filesystem REST API
+
+| Behavior | sandboxd | axed | Why |
+| --- | --- | --- | --- |
+| `EACCES` while resolving a path | 500 `INTERNAL` | 403 `PERMISSION_DENIED` | A permission error is not a server fault, and SDKs retry 500s |
+| Literal `.` or `..` segments in the URL | 301 redirect from Go's router | Cleaned lexically, then the normal rules apply (`../` above the root is 403) | No redirect for clients that refuse redirects |
+| Range requests with several ranges | `multipart/byteranges` | Range header ignored, full 200 response | RFC 9110 allows ignoring Range; no SDK sends multi-range |
+| Temporary files during upload | `.sandboxd-tmp-*` visible in the target directory, and seen by watchers | Unnamed `O_TMPFILE`, invisible until commit. Falls back to `.axe-tmp-*` on filesystems without `O_TMPFILE` | Partial uploads stay invisible and crashes leave no debris |
+| `DELETE` with an invalid `recursive` value on a missing path | 404 | 400 | Parameters are validated before the filesystem is touched |
+| Symlink swap during a request | Can redirect the operation outside the root (check-then-use) | Cannot | Resolution uses held descriptors |
+| `--http-idle-timeout` | Closes idle keep-alive connections | Accepted and ignored | An idle connection costs a few kilobytes in axed |
+
+## Watcher
+
+| Behavior | sandboxd | axed | Why |
+| --- | --- | --- | --- |
+| Detecting removal of the watched directory | Watches the parent directory | Uses the directory's own `IN_DELETE_SELF` and `IN_MOVE_SELF` | No events from siblings, no parent watch to maintain |
+
+## Additions
+
+- `axe.v1.Sessions` serves detached processes on the gRPC port. Process ids are shared with `process.v1`, so `WriteStdin`, `SendSignal` and `ResizeTTY` work on detached processes.
+- `--cgroups`, `--retain-bytes`, `--max-retain-bytes`, `--max-finished` and `--log-format` are new flags.
