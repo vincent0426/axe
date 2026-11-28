@@ -16,6 +16,7 @@ pub mod output;
 pub mod process;
 pub mod reaper;
 pub mod supervisor;
+pub mod watch;
 
 pub use error::{Error, Result};
 pub use process::{Command, Exit, Limits, Process, ProcessId, Status, Stdio, WinSize};

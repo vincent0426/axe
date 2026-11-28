@@ -147,6 +147,10 @@ impl Root {
         Ok(out)
     }
 
+    pub(crate) fn dup_fd(&self) -> Result<OwnedFd> {
+        self.root_dup()
+    }
+
     fn root_dup(&self) -> Result<OwnedFd> {
         self.fd.try_clone().map_err(|e| Error::io("dup root", e))
     }
