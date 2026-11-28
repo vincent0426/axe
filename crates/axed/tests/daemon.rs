@@ -31,6 +31,7 @@ fn free_port() -> u16 {
 async fn start() -> Daemon {
     let root = tempfile::tempdir().unwrap();
     let (grpc, rest) = (free_port(), free_port());
+    #[allow(clippy::zombie_processes, reason = "Daemon::drop waits")]
     let child = std::process::Command::new(env!("CARGO_BIN_EXE_axed"))
         .args(["--listen-host", "127.0.0.1", "--cgroups", "off", "--log-format", "text"])
         .args(["--grpc-port", &grpc.to_string(), "--rest-port", &rest.to_string()])
@@ -51,7 +52,10 @@ async fn start() -> Daemon {
 
 fn spawn_req(script: &str) -> kpb::SpawnRequest {
     kpb::SpawnRequest {
-        config: Some(ppb::ProcessConfig { command: vec!["sh".into(), "-c".into(), script.into()], ..Default::default() }),
+        config: Some(ppb::ProcessConfig {
+            command: vec!["sh".into(), "-c".into(), script.into()],
+            ..Default::default()
+        }),
         ..Default::default()
     }
 }
@@ -153,7 +157,12 @@ async fn lossy_attach_reports_dropped_output() {
     tokio::time::sleep(Duration::from_millis(300)).await;
 
     let mut stream = sessions
-        .attach(kpb::AttachRequest { process_id: p.process_id, from_offset: Some(0), lossy: true, ..Default::default() })
+        .attach(kpb::AttachRequest {
+            process_id: p.process_id,
+            from_offset: Some(0),
+            lossy: true,
+            ..Default::default()
+        })
         .await
         .unwrap()
         .into_inner();

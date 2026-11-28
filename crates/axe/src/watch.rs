@@ -34,9 +34,15 @@ pub enum ChangeKind {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
-    Change { kind: ChangeKind, path: String },
+    Change {
+        kind: ChangeKind,
+        path: String,
+    },
     /// `terminal` errors end the watch.
-    Error { message: String, terminal: bool },
+    Error {
+        message: String,
+        terminal: bool,
+    },
 }
 
 const MASK: WatchFlags = WatchFlags::CREATE
@@ -70,13 +76,24 @@ impl Watcher {
     /// Starts watching the directory at `request`.
     pub fn new(root: &Root, request: &str, recursive: bool) -> Result<Self> {
         let host = root.dir_path(request)?;
-        let rel = host.strip_prefix(root.path()).map_err(|_| Error::PermissionDenied("watch path escapes the root".into()))?;
+        let rel = host
+            .strip_prefix(root.path())
+            .map_err(|_| Error::PermissionDenied("watch path escapes the root".into()))?;
         let rel = if rel.as_os_str().is_empty() { ".".to_string() } else { rel.to_string_lossy().into_owned() };
 
-        let fd = inotify::init(CreateFlags::NONBLOCK | CreateFlags::CLOEXEC).map_err(|e| Error::io("inotify_init", e.into()))?;
+        let fd = inotify::init(CreateFlags::NONBLOCK | CreateFlags::CLOEXEC)
+            .map_err(|e| Error::io("inotify_init", e.into()))?;
         // SAFETY: OwnedFd always returns the descriptor it owns.
         let fd = unsafe { AsyncFd::register(fd) }.map_err(|e| Error::io("register inotify", e.into_parts().1))?;
-        let mut w = Watcher { fd, dirs: HashMap::new(), top: -1, root: root.dup_fd()?, recursive, done: false, pending: Vec::new() };
+        let mut w = Watcher {
+            fd,
+            dirs: HashMap::new(),
+            top: -1,
+            root: root.dup_fd()?,
+            recursive,
+            done: false,
+            pending: Vec::new(),
+        };
         let dir = rustix::fs::open(&host, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())
             .map_err(|e| Error::io("open watch directory", e.into()))?;
         w.top = w.add(&dir, rel.clone()).map_err(|e| Error::io("watch directory", e.into()))?;
@@ -105,7 +122,12 @@ impl Watcher {
             }
             let name = OsString::from_vec(name.to_vec());
             let child_rel = join(rel, &name.to_string_lossy());
-            match rustix::fs::openat(dir, &name, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty()) {
+            match rustix::fs::openat(
+                dir,
+                &name,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            ) {
                 Ok(child) => subdirs.push((child, child_rel)),
                 Err(Errno::NOTDIR | Errno::LOOP | Errno::NOENT) => {}
                 Err(e) => failures.push(format!("{child_rel}: {e}")),
@@ -191,7 +213,10 @@ impl Watcher {
 
     fn handle(&mut self, wd: i32, mask: ReadFlags, name: Option<String>) {
         if mask.contains(ReadFlags::QUEUE_OVERFLOW) {
-            self.pending.push(Event::Error { message: "event queue overflowed; some changes were not reported".into(), terminal: false });
+            self.pending.push(Event::Error {
+                message: "event queue overflowed; some changes were not reported".into(),
+                terminal: false,
+            });
             return;
         }
         if mask.contains(ReadFlags::IGNORED) {
@@ -200,7 +225,8 @@ impl Watcher {
         }
         if mask.intersects(ReadFlags::DELETE_SELF | ReadFlags::MOVE_SELF) {
             if wd == self.top {
-                self.pending.push(Event::Error { message: "watched directory was removed or renamed".into(), terminal: true });
+                self.pending
+                    .push(Event::Error { message: "watched directory was removed or renamed".into(), terminal: true });
                 self.done = true;
             }
             return;
@@ -233,7 +259,13 @@ impl Watcher {
     fn watch_new_dir(&mut self, parent_wd: i32, name: &str, rel: &str) {
         let mut failures = Vec::new();
         let opened = self.dir_fd(parent_wd).and_then(|p| {
-            rustix::fs::openat(&p, name, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty()).ok()
+            rustix::fs::openat(
+                &p,
+                name,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .ok()
         });
         if let Some(child) = opened {
             match self.add(&child, rel.to_string()) {
@@ -250,14 +282,21 @@ impl Watcher {
         let rel = self.dirs.get(&wd)?;
         let mut dir = self.root.try_clone().ok()?;
         for c in rel.split('/').filter(|c| !c.is_empty() && *c != ".") {
-            dir = rustix::fs::openat(&dir, c, OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty()).ok()?;
+            dir = rustix::fs::openat(
+                &dir,
+                c,
+                OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .ok()?;
         }
         Some(dir)
     }
 
     fn forget_tree(&mut self, rel: &str) {
         let prefix = format!("{rel}/");
-        let doomed: Vec<i32> = self.dirs.iter().filter(|(_, p)| *p == rel || p.starts_with(&prefix)).map(|(wd, _)| *wd).collect();
+        let doomed: Vec<i32> =
+            self.dirs.iter().filter(|(_, p)| *p == rel || p.starts_with(&prefix)).map(|(wd, _)| *wd).collect();
         for wd in doomed {
             let _ = inotify::remove_watch(self.fd.get_ref(), wd);
             self.dirs.remove(&wd);

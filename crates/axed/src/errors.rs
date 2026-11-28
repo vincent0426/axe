@@ -44,7 +44,9 @@ pub fn http(e: &Error) -> (u16, &'static str, String) {
         Error::Io { .. } => match os_error(e) {
             Some(libc::ENOENT | libc::ENOTDIR) => (404, "NOT_FOUND", "path does not exist within the sandbox".into()),
             Some(libc::EACCES | libc::EPERM | libc::EROFS) => (403, "PERMISSION_DENIED", "permission denied".into()),
-            Some(libc::ENOSPC | libc::EDQUOT) => (507, "RESOURCE_EXHAUSTED", "no space left in the sandbox filesystem".into()),
+            Some(libc::ENOSPC | libc::EDQUOT) => {
+                (507, "RESOURCE_EXHAUSTED", "no space left in the sandbox filesystem".into())
+            }
             Some(libc::ENAMETOOLONG) => {
                 (400, "INVALID_ARGUMENT", "path or path component is too long for the sandbox filesystem".into())
             }

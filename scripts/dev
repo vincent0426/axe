@@ -2,6 +2,7 @@
 # Runs a command in a Linux toolchain container. AXE targets Linux only.
 set -euo pipefail
 repo="$(cd "$(dirname "$0")/.." && pwd)"
+docker build -q -t axe-dev -f "$repo/scripts/dev.Dockerfile" "$repo/scripts" >/dev/null
 tty=(); [ -t 0 ] && tty=(-t)
 exec docker run --rm -i "${tty[@]}" \
   -v "$repo":/src -w /src \
@@ -10,4 +11,4 @@ exec docker run --rm -i "${tty[@]}" \
   -v axe-target:/src/target \
   -e CARGO_TERM_COLOR=${CARGO_TERM_COLOR:-auto} \
   ${AXE_DEV_DOCKER_ARGS:-} \
-  rust:1-bookworm "$@"
+  axe-dev "$@"

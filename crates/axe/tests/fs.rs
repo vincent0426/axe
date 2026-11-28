@@ -164,10 +164,7 @@ fn listing_is_ordered_depth_limited_and_hides_escaping_links() {
     symlink("missing", sb.host("e-broken")).unwrap();
 
     let flat: Vec<_> = sb.root.list("", Some(1), 10).unwrap().into_iter().map(|e| (e.name, e.kind)).collect();
-    assert_eq!(
-        flat,
-        [("a.txt".into(), Kind::File), ("b".into(), Kind::Directory), ("c-link".into(), Kind::Directory)]
-    );
+    assert_eq!(flat, [("a.txt".into(), Kind::File), ("b".into(), Kind::Directory), ("c-link".into(), Kind::Directory)]);
 
     let deep: Vec<_> = sb.root.list("", None, 10).unwrap().into_iter().map(|e| e.name).collect();
     assert_eq!(deep, ["a.txt", "b", "b/inner", "b/inner/deep.txt", "c-link"]);

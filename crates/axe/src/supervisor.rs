@@ -169,10 +169,10 @@ impl Supervisor {
                 reg.finished.push_back(id);
                 while reg.finished.len() > self.config.max_finished {
                     let old = reg.finished.pop_front().expect("non-empty");
-                    if let Some(e) = reg.processes.remove(&old) {
-                        if let Some(cg) = &e.process.cgroup {
-                            cg.destroy();
-                        }
+                    if let Some(e) = reg.processes.remove(&old)
+                        && let Some(cg) = &e.process.cgroup
+                    {
+                        cg.destroy();
                     }
                 }
             }

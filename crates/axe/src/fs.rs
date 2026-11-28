@@ -178,7 +178,12 @@ impl Root {
             if is_last && last == Final::NoFollow {
                 return Ok(Located { dir: stack.pop().expect("non-empty"), name: Some(name), is_root: false });
             }
-            let fd = match rustix::fs::openat(top, &name, OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty()) {
+            let fd = match rustix::fs::openat(
+                top,
+                &name,
+                OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            ) {
                 Ok(fd) => fd,
                 Err(Errno::NOENT) if is_last => {
                     return Ok(Located { dir: stack.pop().expect("non-empty"), name: Some(name), is_root: false });
@@ -238,8 +243,13 @@ impl Root {
             Kind::Other => Err(Error::InvalidArgument(format!("unsupported file type: {}", e.name))),
             Kind::File => {
                 let name = loc.name.as_deref().expect("a file is never the located directory");
-                let fd = rustix::fs::openat(&loc.dir, name, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK, Mode::empty())
-                    .map_err(|e| errno("open", e))?;
+                let fd = rustix::fs::openat(
+                    &loc.dir,
+                    name,
+                    OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+                    Mode::empty(),
+                )
+                .map_err(|e| errno("open", e))?;
                 let file = File::from(fd);
                 let st = rustix::fs::fstat(&file).map_err(|e| errno("stat", e))?;
                 let e = entry(e.name, &st);
@@ -281,7 +291,11 @@ impl Root {
         let mut names = read_dir_names(dir)?;
         names.sort();
         for name in names {
-            let rel = if prefix.is_empty() { name.to_string_lossy().into_owned() } else { format!("{prefix}/{}", name.to_string_lossy()) };
+            let rel = if prefix.is_empty() {
+                name.to_string_lossy().into_owned()
+            } else {
+                format!("{prefix}/{}", name.to_string_lossy())
+            };
             let Ok(st) = rustix::fs::statat(dir, &name, AtFlags::SYMLINK_NOFOLLOW) else { continue };
             let (st, symlink) = match FileType::from_raw_mode(st.st_mode) {
                 FileType::Symlink => match self.stat_path(&format!("{base}/{rel}")) {
@@ -300,7 +314,12 @@ impl Root {
             let descend = e.kind == Kind::Directory && !symlink && max_depth.is_none_or(|m| depth < m);
             out.push(e);
             if descend {
-                let Ok(child) = rustix::fs::openat(dir, &name, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty()) else {
+                let Ok(child) = rustix::fs::openat(
+                    dir,
+                    &name,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                ) else {
                     continue;
                 };
                 self.list_into(&child, base, &rel, depth + 1, max_depth, cap, out)?;
@@ -331,7 +350,12 @@ impl Root {
     /// is applied exactly, ignoring the umask. Missing parents are created.
     pub fn create(&self, request: &str, mode: u32, write_mode: WriteMode) -> Result<PendingWrite> {
         let (dir, name) = self.write_target(request, write_mode)?;
-        let file = match rustix::fs::openat(&dir, ".", OFlags::WRONLY | OFlags::TMPFILE | OFlags::CLOEXEC, Mode::from_raw_mode(0o600)) {
+        let file = match rustix::fs::openat(
+            &dir,
+            ".",
+            OFlags::WRONLY | OFlags::TMPFILE | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o600),
+        ) {
             Ok(fd) => Temp::Unnamed(File::from(fd)),
             Err(Errno::OPNOTSUPP | Errno::ISDIR | Errno::INVAL | Errno::NOENT) => {
                 let (temp_name, fd) = create_named_temp(&dir)?;
@@ -347,7 +371,8 @@ impl Root {
     pub fn append(&self, request: &str, mode: u32) -> Result<File> {
         let (dir, name) = self.write_target(request, WriteMode::Replace)?;
         let flags = OFlags::WRONLY | OFlags::APPEND | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
-        let fd = match rustix::fs::openat(&dir, &name, flags | OFlags::CREATE | OFlags::EXCL, Mode::from_raw_mode(mode)) {
+        let fd = match rustix::fs::openat(&dir, &name, flags | OFlags::CREATE | OFlags::EXCL, Mode::from_raw_mode(mode))
+        {
             Ok(fd) => {
                 rustix::fs::fchmod(&fd, Mode::from_raw_mode(mode)).map_err(|e| errno("chmod", e))?;
                 fd
@@ -397,8 +422,13 @@ impl Root {
         let Some(name) = loc.name else { return Ok(()) };
         match rustix::fs::mkdirat(&loc.dir, &name, Mode::from_raw_mode(mode)) {
             Ok(()) => {
-                let fd = rustix::fs::openat(&loc.dir, &name, OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())
-                    .map_err(|e| errno("open directory", e))?;
+                let fd = rustix::fs::openat(
+                    &loc.dir,
+                    &name,
+                    OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .map_err(|e| errno("open directory", e))?;
                 chmod_path_fd(&fd, mode)
             }
             Err(Errno::EXIST) => match rustix::fs::statat(&loc.dir, &name, AtFlags::empty()) {
@@ -421,10 +451,13 @@ impl Root {
                 return Err(Error::PermissionDenied("refusing to delete the filesystem root".into()));
             }
             if !recursive {
-                return Err(Error::Conflict("cannot delete the sandbox root; pass recursive=true to clear its contents".into()));
+                return Err(Error::Conflict(
+                    "cannot delete the sandbox root; pass recursive=true to clear its contents".into(),
+                ));
             }
-            let dir = rustix::fs::openat(&self.fd, ".", OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())
-                .map_err(|e| errno("open root", e))?;
+            let dir =
+                rustix::fs::openat(&self.fd, ".", OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())
+                    .map_err(|e| errno("open root", e))?;
             return clear_dir(&dir);
         };
         let st = rustix::fs::statat(&loc.dir, &name, AtFlags::SYMLINK_NOFOLLOW).map_err(|e| match e {
@@ -490,7 +523,8 @@ impl Root {
                     copy_entry(&from.dir, from_name, &to.dir, to_name)?;
                     match FileType::from_raw_mode(src_st.st_mode) {
                         FileType::Directory => remove_tree(&from.dir, from_name),
-                        _ => rustix::fs::unlinkat(&from.dir, from_name, AtFlags::empty()).map_err(|e| errno("remove source", e)),
+                        _ => rustix::fs::unlinkat(&from.dir, from_name, AtFlags::empty())
+                            .map_err(|e| errno("remove source", e)),
                     }
                 }
                 Err(e) => Err(errno("rename", e)),
@@ -556,18 +590,28 @@ impl Root {
                 continue;
             }
             if clean.is_absolute() || clean.components().any(|c| c == Component::ParentDir) {
-                return Err(Error::PermissionDenied("archive entry outside the destination directory is forbidden".into()));
+                return Err(Error::PermissionDenied(
+                    "archive entry outside the destination directory is forbidden".into(),
+                ));
             }
             let (parent, leaf) = locate_in(&dest, &clean)?;
-            let existing = rustix::fs::statat(&parent, &leaf, AtFlags::SYMLINK_NOFOLLOW).ok().map(|s| FileType::from_raw_mode(s.st_mode));
+            let existing = rustix::fs::statat(&parent, &leaf, AtFlags::SYMLINK_NOFOLLOW)
+                .ok()
+                .map(|s| FileType::from_raw_mode(s.st_mode));
             if kind.is_dir() {
                 match existing {
                     Some(FileType::Directory) => {}
                     Some(_) => return Err(Error::Conflict("archive directory conflicts with an existing file".into())),
                     None => {
-                        rustix::fs::mkdirat(&parent, &leaf, Mode::from_raw_mode(perm | 0o700)).map_err(|e| errno("mkdir", e))?;
-                        let fd = rustix::fs::openat(&parent, &leaf, OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())
-                            .map_err(|e| errno("open directory", e))?;
+                        rustix::fs::mkdirat(&parent, &leaf, Mode::from_raw_mode(perm | 0o700))
+                            .map_err(|e| errno("mkdir", e))?;
+                        let fd = rustix::fs::openat(
+                            &parent,
+                            &leaf,
+                            OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                            Mode::empty(),
+                        )
+                        .map_err(|e| errno("open directory", e))?;
                         chmod_path_fd(&fd, perm | 0o700)?;
                     }
                 }
@@ -579,7 +623,10 @@ impl Root {
                 io::copy(&mut item, w.file()).map_err(archive_error)?;
                 w.commit()?;
             } else if kind.is_symlink() {
-                let target = item.link_name().map_err(archive_error)?.ok_or_else(|| Error::InvalidArgument("symlink entry without target".into()))?;
+                let target = item
+                    .link_name()
+                    .map_err(archive_error)?
+                    .ok_or_else(|| Error::InvalidArgument("symlink entry without target".into()))?;
                 if existing == Some(FileType::Directory) {
                     return Err(Error::Conflict("archive symlink conflicts with an existing directory".into()));
                 }
@@ -602,15 +649,27 @@ fn locate_in(dest: &OwnedFd, rel: &Path) -> Result<(OwnedFd, OsString)> {
     let leaf = comps.pop().expect("non-empty path").to_os_string();
     let mut dir = dest.try_clone().map_err(|e| Error::io("dup", e))?;
     for c in comps {
-        dir = match rustix::fs::openat(&dir, c, OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty()) {
+        dir = match rustix::fs::openat(
+            &dir,
+            c,
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
             Ok(fd) => fd,
             Err(Errno::NOENT) => {
                 rustix::fs::mkdirat(&dir, c, Mode::from_raw_mode(0o755)).map_err(|e| errno("mkdir", e))?;
-                rustix::fs::openat(&dir, c, OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())
-                    .map_err(|e| errno("open directory", e))?
+                rustix::fs::openat(
+                    &dir,
+                    c,
+                    OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .map_err(|e| errno("open directory", e))?
             }
             Err(Errno::LOOP | Errno::NOTDIR) => {
-                return Err(Error::PermissionDenied("archive entry outside the destination directory is forbidden".into()));
+                return Err(Error::PermissionDenied(
+                    "archive entry outside the destination directory is forbidden".into(),
+                ));
             }
             Err(e) => return Err(errno("open directory", e)),
         };
@@ -620,9 +679,10 @@ fn locate_in(dest: &OwnedFd, rel: &Path) -> Result<(OwnedFd, OsString)> {
 
 fn archive_error(e: io::Error) -> Error {
     match e.kind() {
-        io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof | io::ErrorKind::InvalidInput | io::ErrorKind::Other => {
-            Error::InvalidArgument(format!("invalid archive: {e}"))
-        }
+        io::ErrorKind::InvalidData
+        | io::ErrorKind::UnexpectedEof
+        | io::ErrorKind::InvalidInput
+        | io::ErrorKind::Other => Error::InvalidArgument(format!("invalid archive: {e}")),
         _ => Error::io("extract archive", e),
     }
 }
@@ -753,7 +813,12 @@ fn temp_name() -> OsString {
 fn create_named_temp(dir: &OwnedFd) -> Result<(OsString, OwnedFd)> {
     loop {
         let name = temp_name();
-        match rustix::fs::openat(dir, &name, OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC, Mode::from_raw_mode(0o600)) {
+        match rustix::fs::openat(
+            dir,
+            &name,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o600),
+        ) {
             Ok(fd) => return Ok((name, fd)),
             Err(Errno::EXIST) => continue,
             Err(e) => return Err(errno("create file", e)),
@@ -766,8 +831,9 @@ fn copy_entry(from: &OwnedFd, from_name: &OsStr, to: &OwnedFd, to_name: &OsStr) 
     let perm = st.st_mode & 0o7777;
     match FileType::from_raw_mode(st.st_mode) {
         FileType::RegularFile => {
-            let src = rustix::fs::openat(from, from_name, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())
-                .map_err(|e| errno("open source", e))?;
+            let src =
+                rustix::fs::openat(from, from_name, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())
+                    .map_err(|e| errno("open source", e))?;
             let to_dup = to.try_clone().map_err(|e| Error::io("dup", e))?;
             let mut w = PendingWrite::start(to_dup, to_name.to_os_string(), perm, WriteMode::Replace)?;
             io::copy(&mut File::from(src), w.file()).map_err(|e| Error::io("copy", e))?;
@@ -783,10 +849,20 @@ fn copy_entry(from: &OwnedFd, from_name: &OsStr, to: &OwnedFd, to_name: &OsStr) 
             let temp = temp_name();
             rustix::fs::mkdirat(to, &temp, Mode::from_raw_mode(0o700)).map_err(|e| errno("mkdir", e))?;
             let result = (|| {
-                let src = rustix::fs::openat(from, from_name, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())
-                    .map_err(|e| errno("open source", e))?;
-                let dst = rustix::fs::openat(to, &temp, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())
-                    .map_err(|e| errno("open destination", e))?;
+                let src = rustix::fs::openat(
+                    from,
+                    from_name,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .map_err(|e| errno("open source", e))?;
+                let dst = rustix::fs::openat(
+                    to,
+                    &temp,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .map_err(|e| errno("open destination", e))?;
                 for name in read_dir_names(&src)? {
                     copy_entry(&src, &name, &dst, &name)?;
                 }
@@ -803,7 +879,12 @@ fn copy_entry(from: &OwnedFd, from_name: &OsStr, to: &OwnedFd, to_name: &OsStr) 
 }
 
 fn remove_tree(parent: &OwnedFd, name: &OsStr) -> Result<()> {
-    match rustix::fs::openat(parent, name, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty()) {
+    match rustix::fs::openat(
+        parent,
+        name,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
         Ok(dir) => clear_dir(&dir)?,
         Err(Errno::NOTDIR | Errno::LOOP) => {
             return rustix::fs::unlinkat(parent, name, AtFlags::empty()).map_err(|e| errno("remove", e));
@@ -844,7 +925,12 @@ fn read_dir_names(dir: &OwnedFd) -> Result<Vec<OsString>> {
 
 fn open_dir(loc: &Located) -> Result<OwnedFd> {
     let fd = match &loc.name {
-        Some(name) => rustix::fs::openat(&loc.dir, name, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty()),
+        Some(name) => rustix::fs::openat(
+            &loc.dir,
+            name,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ),
         None => rustix::fs::openat(&loc.dir, ".", OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty()),
     };
     fd.map_err(|e| match e {

@@ -18,7 +18,8 @@ impl Token {
             (Some(_), Some(_)) => return Err("--auth-token-sha256 and --auth-token-file are mutually exclusive".into()),
             (Some(hex), None) => {
                 let bytes = hex::decode(hex.trim()).map_err(|e| format!("auth token sha256: {e}"))?;
-                <[u8; 32]>::try_from(bytes.as_slice()).map_err(|_| format!("auth token sha256: want 32 bytes, got {}", bytes.len()))?
+                <[u8; 32]>::try_from(bytes.as_slice())
+                    .map_err(|_| format!("auth token sha256: want 32 bytes, got {}", bytes.len()))?
             }
             (None, Some(path)) => {
                 let raw = std::fs::read_to_string(path).map_err(|e| format!("read auth token file: {e}"))?;
@@ -44,9 +45,7 @@ impl Token {
     }
 
     fn valid_bearer(&self, header: &str) -> bool {
-        header
-            .split_once(' ')
-            .is_some_and(|(scheme, cred)| scheme.eq_ignore_ascii_case("bearer") && self.valid(cred))
+        header.split_once(' ').is_some_and(|(scheme, cred)| scheme.eq_ignore_ascii_case("bearer") && self.valid(cred))
     }
 
     /// Whether any presented credential matches.

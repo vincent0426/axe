@@ -188,7 +188,11 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         policy,
         ready: AtomicBool::new(true),
         started: Instant::now(),
-        metadata_env_prefix: if args.metadata_env_prefix.is_empty() { "SANDBOX_".into() } else { args.metadata_env_prefix },
+        metadata_env_prefix: if args.metadata_env_prefix.is_empty() {
+            "SANDBOX_".into()
+        } else {
+            args.metadata_env_prefix
+        },
         shutdown: shutdown_rx.clone(),
         watches: watcher_service::WatchSlots::new(64),
     });
@@ -219,7 +223,13 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
 
     let stopped = wait_for(shutdown_rx.clone());
     let mut grpc_task = tokio::spawn(grpc.serve_with_incoming_shutdown(TcpListenerStream::new(grpc_listener), stopped));
-    let mut rest_task = tokio::spawn(rest::serve(rest_listener, Arc::clone(&daemon), token, args.http_idle_timeout, wait_for(shutdown_rx)));
+    let mut rest_task = tokio::spawn(rest::serve(
+        rest_listener,
+        Arc::clone(&daemon),
+        token,
+        args.http_idle_timeout,
+        wait_for(shutdown_rx),
+    ));
 
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),

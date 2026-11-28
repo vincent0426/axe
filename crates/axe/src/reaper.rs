@@ -80,12 +80,7 @@ impl Reaper {
                 .name("axe-reaper".into())
                 .spawn(|| Reaper::global().run())
                 .expect("spawn reaper thread");
-            Reaper {
-                waiters: Mutex::default(),
-                child_spawned: Condvar::new(),
-                orphans: AtomicU64::new(0),
-                subreaper,
-            }
+            Reaper { waiters: Mutex::default(), child_spawned: Condvar::new(), orphans: AtomicU64::new(0), subreaper }
         })
     }
 
@@ -101,6 +96,7 @@ impl Reaper {
     /// Spawns `cmd` and returns its pid with a receiver for its exit.
     pub fn spawn(&self, cmd: &mut Command) -> io::Result<(i32, oneshot::Receiver<Reaped>)> {
         let mut waiters = self.lock();
+        #[allow(clippy::zombie_processes, reason = "the reaper thread waits for every child")]
         let child = cmd.spawn()?;
         let pid = child.id() as i32;
         let (tx, rx) = oneshot::channel();

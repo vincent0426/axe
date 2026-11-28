@@ -106,13 +106,16 @@ impl pb::sessions_server::Sessions for Sessions {
         let req = req.into_inner();
         let mut cmd = command(&self.daemon, req.config.as_ref())?;
         cmd.stdio = match req.pty {
-            Some(p) if p.cols > 0 && p.rows > 0 => Stdio::Pty(Some(WinSize { cols: p.cols as u16, rows: p.rows as u16 })),
+            Some(p) if p.cols > 0 && p.rows > 0 => {
+                Stdio::Pty(Some(WinSize { cols: p.cols as u16, rows: p.rows as u16 }))
+            }
             Some(_) => Stdio::Pty(None),
             None => Stdio::Pipes { stdin: req.stdin },
         };
         cmd.limits = limits(req.limits)?;
         cmd.labels = req.labels.into_iter().collect::<BTreeMap<_, _>>();
-        let retain_bytes = usize::try_from(req.retain_bytes).map_err(|_| Status::invalid_argument("retain_bytes too large"))?;
+        let retain_bytes =
+            usize::try_from(req.retain_bytes).map_err(|_| Status::invalid_argument("retain_bytes too large"))?;
         let (process, _) = self
             .daemon
             .supervisor
@@ -148,7 +151,9 @@ impl pb::sessions_server::Sessions for Sessions {
                         } as i32,
                         data: c.data,
                     }),
-                    Item::Gap { from, to } => pb::attach_event::Event::Gap(pb::GapEvent { from_offset: from, to_offset: to }),
+                    Item::Gap { from, to } => {
+                        pb::attach_event::Event::Gap(pb::GapEvent { from_offset: from, to_offset: to })
+                    }
                 };
                 tx.send(event(e)).await?;
             }

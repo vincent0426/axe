@@ -74,7 +74,9 @@ impl pb::file_watcher_service_server::FileWatcherService for WatcherService {
         let path = req.path.clone();
         let mut watcher = match Watcher::new(&root, &path, req.recursive) {
             Ok(w) => w,
-            Err(axe::Error::NotFound(_)) => return Err(Status::not_found(format!("watch path does not exist: {path}"))),
+            Err(axe::Error::NotFound(_)) => {
+                return Err(Status::not_found(format!("watch path does not exist: {path}")));
+            }
             Err(axe::Error::InvalidArgument(_)) => {
                 return Err(Status::invalid_argument(format!("watch path is not a directory: {path}")));
             }

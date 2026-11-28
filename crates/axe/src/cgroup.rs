@@ -52,7 +52,8 @@ impl Cgroups {
             // Kernel threads and exiting tasks cannot move; ignore them.
             let _ = fs::write(leaf.join("cgroup.procs"), pid.to_string());
         }
-        let available = fs::read_to_string(base.join("cgroup.controllers")).context(|| "read cgroup.controllers".into())?;
+        let available =
+            fs::read_to_string(base.join("cgroup.controllers")).context(|| "read cgroup.controllers".into())?;
         let enable: Vec<String> = CONTROLLERS
             .iter()
             .filter(|c| available.split_whitespace().any(|a| a == **c))
@@ -126,9 +127,7 @@ impl Cgroup {
 
     pub fn stats(&self) -> Stats {
         let read = |f: &str| fs::read_to_string(self.path.join(f)).unwrap_or_default();
-        let field = |text: &str, key: &str| {
-            text.lines().find_map(|l| l.strip_prefix(key)?.trim().parse::<u64>().ok())
-        };
+        let field = |text: &str, key: &str| text.lines().find_map(|l| l.strip_prefix(key)?.trim().parse::<u64>().ok());
         let cpu = read("cpu.stat");
         let usage = match (field(&cpu, "user_usec "), field(&cpu, "system_usec ")) {
             (Some(user), Some(system)) => Some(Usage {

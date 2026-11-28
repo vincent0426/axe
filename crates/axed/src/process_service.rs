@@ -42,12 +42,14 @@ struct ExecLimits {
 
 impl ExecutionPolicy {
     pub fn validate(&self) -> Result<(), String> {
-        if let (Some(d), Some(m)) = (self.default_time_limit, self.max_time_limit) {
-            if d > m {
-                return Err("default execution time limit exceeds its maximum".into());
-            }
+        if let (Some(d), Some(m)) = (self.default_time_limit, self.max_time_limit)
+            && d > m
+        {
+            return Err("default execution time limit exceeds its maximum".into());
         }
-        for (name, d, m) in [("stdout", self.default_stdout, self.max_stdout), ("stderr", self.default_stderr, self.max_stderr)] {
+        for (name, d, m) in
+            [("stdout", self.default_stdout, self.max_stdout), ("stderr", self.default_stderr, self.max_stderr)]
+        {
             if m > 0 && d > m {
                 return Err(format!("default {name} byte limit exceeds its maximum"));
             }
@@ -66,16 +68,18 @@ impl ExecutionPolicy {
                 Some(d)
             }
         };
-        if let (Some(r), Some(m)) = (requested, self.max_time_limit) {
-            if r > m {
-                return Err(Status::invalid_argument("time_limit exceeds deployment maximum"));
-            }
+        if let (Some(r), Some(m)) = (requested, self.max_time_limit)
+            && r > m
+        {
+            return Err(Status::invalid_argument("time_limit exceeds deployment maximum"));
         }
         let time = requested.or(self.default_time_limit).or(self.max_time_limit);
         let bytes = |name: &str, requested: Option<u64>, def: u64, max: u64| -> Result<u64, Status> {
             match requested {
                 Some(0) => Err(Status::invalid_argument(format!("{name} must be positive"))),
-                Some(r) if max > 0 && r > max => Err(Status::invalid_argument(format!("{name} exceeds deployment maximum"))),
+                Some(r) if max > 0 && r > max => {
+                    Err(Status::invalid_argument(format!("{name} exceeds deployment maximum")))
+                }
                 Some(r) => Ok(r),
                 None if def != 0 => Ok(def),
                 None => Ok(max),
@@ -83,8 +87,18 @@ impl ExecutionPolicy {
         };
         Ok(ExecLimits {
             time,
-            stdout: bytes("stdout_limit_bytes", req.and_then(|r| r.stdout_limit_bytes), self.default_stdout, self.max_stdout)?,
-            stderr: bytes("stderr_limit_bytes", req.and_then(|r| r.stderr_limit_bytes), self.default_stderr, self.max_stderr)?,
+            stdout: bytes(
+                "stdout_limit_bytes",
+                req.and_then(|r| r.stdout_limit_bytes),
+                self.default_stdout,
+                self.max_stdout,
+            )?,
+            stderr: bytes(
+                "stderr_limit_bytes",
+                req.and_then(|r| r.stderr_limit_bytes),
+                self.default_stderr,
+                self.max_stderr,
+            )?,
         })
     }
 }
@@ -102,7 +116,8 @@ impl ProcessService {
 /// Builds an engine command from the wire config, confining the working
 /// directory to the sandbox root.
 pub fn command(daemon: &Daemon, config: Option<&pb::ProcessConfig>) -> Result<Command, Status> {
-    let config = config.filter(|c| !c.command.is_empty()).ok_or_else(|| Status::invalid_argument("command is required"))?;
+    let config =
+        config.filter(|c| !c.command.is_empty()).ok_or_else(|| Status::invalid_argument("command is required"))?;
     let cwd = match config.cwd.as_deref().filter(|c| !c.is_empty()) {
         Some(cwd) => daemon.root.dir_path(cwd).map_err(|e| match e {
             axe::Error::PermissionDenied(m) => Status::permission_denied(format!("cwd: {m}")),
@@ -149,7 +164,9 @@ impl pb::process_service_server::ProcessService for ProcessService {
         let req = req.into_inner();
         let mut cmd = command(&self.daemon, req.config.as_ref())?;
         cmd.stdio = match req.pty {
-            Some(p) if p.cols > 0 && p.rows > 0 => Stdio::Pty(Some(WinSize { cols: p.cols as u16, rows: p.rows as u16 })),
+            Some(p) if p.cols > 0 && p.rows > 0 => {
+                Stdio::Pty(Some(WinSize { cols: p.cols as u16, rows: p.rows as u16 }))
+            }
             Some(_) => Stdio::Pty(None),
             None => Stdio::Pipes { stdin: true },
         };
@@ -202,7 +219,10 @@ impl pb::process_service_server::ProcessService for ProcessService {
         Ok(Response::new(self.run(req.config, limits).await?))
     }
 
-    async fn write_stdin(&self, req: Request<pb::WriteStdinRequest>) -> Result<Response<pb::WriteStdinResponse>, Status> {
+    async fn write_stdin(
+        &self,
+        req: Request<pb::WriteStdinRequest>,
+    ) -> Result<Response<pb::WriteStdinResponse>, Status> {
         let req = req.into_inner();
         let process = lookup(&self.daemon, req.process_id)?;
         match req.payload {
@@ -215,7 +235,10 @@ impl pb::process_service_server::ProcessService for ProcessService {
         Ok(Response::new(pb::WriteStdinResponse {}))
     }
 
-    async fn send_signal(&self, req: Request<pb::SendSignalRequest>) -> Result<Response<pb::SendSignalResponse>, Status> {
+    async fn send_signal(
+        &self,
+        req: Request<pb::SendSignalRequest>,
+    ) -> Result<Response<pb::SendSignalResponse>, Status> {
         let req = req.into_inner();
         let process = lookup(&self.daemon, req.process_id)?;
         let signal = match pb::Signal::try_from(req.signal) {
@@ -239,7 +262,11 @@ impl pb::process_service_server::ProcessService for ProcessService {
 }
 
 impl ProcessService {
-    async fn run(&self, config: Option<pb::ProcessConfig>, limits: ExecLimits) -> Result<pb::ExecuteWithLimitsResponse, Status> {
+    async fn run(
+        &self,
+        config: Option<pb::ProcessConfig>,
+        limits: ExecLimits,
+    ) -> Result<pb::ExecuteWithLimitsResponse, Status> {
         let mut cmd = command(&self.daemon, config.as_ref())?;
         cmd.limits = Limits { timeout: limits.time, ..Limits::default() };
         let started = Instant::now();

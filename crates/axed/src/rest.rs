@@ -86,13 +86,15 @@ async fn authenticate(State(token): State<Token>, req: Request, next: Next) -> R
         return next.run(req).await;
     }
     let authorized = {
-        let values = |name: &str| req.headers().get_all(name).iter().filter_map(|v| v.to_str().ok()).collect::<Vec<_>>();
+        let values =
+            |name: &str| req.headers().get_all(name).iter().filter_map(|v| v.to_str().ok()).collect::<Vec<_>>();
         token.authorized(values(header::AUTHORIZATION.as_str()), values(TOKEN_HEADER))
     };
     if authorized {
         return next.run(req).await;
     }
-    let mut resp = ApiError(StatusCode::UNAUTHORIZED, "UNAUTHENTICATED", "missing or invalid bearer token".into()).into_response();
+    let mut resp =
+        ApiError(StatusCode::UNAUTHORIZED, "UNAUTHENTICATED", "missing or invalid bearer token".into()).into_response();
     resp.headers_mut().insert(header::WWW_AUTHENTICATE, HeaderValue::from_static(r#"Bearer realm="sandboxd""#));
     resp
 }
@@ -112,12 +114,14 @@ async fn health(State(d): State<Arc<Daemon>>, method: Method) -> Response {
         return method_not_allowed("GET, HEAD");
     }
     if !d.ready.load(Ordering::SeqCst) {
-        return ApiError(StatusCode::SERVICE_UNAVAILABLE, "UNAVAILABLE", "sandboxd is shutting down".into()).into_response();
+        return ApiError(StatusCode::SERVICE_UNAVAILABLE, "UNAVAILABLE", "sandboxd is shutting down".into())
+            .into_response();
     }
     json(StatusCode::OK, &Health { status: "ok", uptime_seconds: d.started.elapsed().as_secs() })
 }
 
-const SENSITIVE: [&str; 10] = ["TOKEN", "SECRET", "PASSWORD", "PASSWD", "CRED", "KEY", "AUTH", "BEARER", "PRIVATE", "CERT"];
+const SENSITIVE: [&str; 10] =
+    ["TOKEN", "SECRET", "PASSWORD", "PASSWD", "CRED", "KEY", "AUTH", "BEARER", "PRIVATE", "CERT"];
 
 async fn metadata(State(d): State<Arc<Daemon>>, method: Method) -> Response {
     if method != Method::GET && method != Method::HEAD {
@@ -215,12 +219,13 @@ fn percent_decode(s: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
-            if let (Some(h), Some(l)) = ((b[i + 1] as char).to_digit(16), (b[i + 2] as char).to_digit(16)) {
-                out.push((h * 16 + l) as u8);
-                i += 3;
-                continue;
-            }
+        if b[i] == b'%'
+            && i + 2 < b.len()
+            && let (Some(h), Some(l)) = ((b[i + 1] as char).to_digit(16), (b[i + 2] as char).to_digit(16))
+        {
+            out.push((h * 16 + l) as u8);
+            i += 3;
+            continue;
         }
         out.push(b[i]);
         i += 1;
@@ -279,8 +284,12 @@ async fn get_file(d: Arc<Daemon>, req: Request) -> ApiResult {
         Opened::File(_, e) | Opened::Directory(e) => e.clone(),
     };
     match (want, entry.kind) {
-        (Some(Kind::File), Kind::Directory) => return Err(Error::Conflict("path is a directory, not a file".into()).into()),
-        (Some(Kind::Directory), Kind::File) => return Err(Error::Conflict("path is a file, not a directory".into()).into()),
+        (Some(Kind::File), Kind::Directory) => {
+            return Err(Error::Conflict("path is a directory, not a file".into()).into());
+        }
+        (Some(Kind::Directory), Kind::File) => {
+            return Err(Error::Conflict("path is a file, not a directory".into()).into());
+        }
         _ => {}
     }
     if stat {
@@ -307,7 +316,8 @@ async fn serve_file(headers: &HeaderMap, file: std::fs::File, entry: &Entry) -> 
     let size = entry.size;
     let last_modified = (entry.modified > SystemTime::UNIX_EPOCH).then(|| httpdate::fmt_http_date(entry.modified));
     let mtime_secs = entry.modified.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs();
-    let header_time = |name| headers.get(name).and_then(|v| v.to_str().ok()).and_then(|v| httpdate::parse_http_date(v).ok());
+    let header_time =
+        |name| headers.get(name).and_then(|v| v.to_str().ok()).and_then(|v| httpdate::parse_http_date(v).ok());
     let since_epoch = |t: SystemTime| t.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs();
 
     let mut base = Response::builder()
@@ -316,15 +326,15 @@ async fn serve_file(headers: &HeaderMap, file: std::fs::File, entry: &Entry) -> 
     if let Some(lm) = &last_modified {
         base = base.header(header::LAST_MODIFIED, lm);
     }
-    if let Some(t) = header_time(header::IF_UNMODIFIED_SINCE) {
-        if mtime_secs > since_epoch(t) {
-            return Ok(base.status(StatusCode::PRECONDITION_FAILED).body(Body::empty()).expect("valid response"));
-        }
+    if let Some(t) = header_time(header::IF_UNMODIFIED_SINCE)
+        && mtime_secs > since_epoch(t)
+    {
+        return Ok(base.status(StatusCode::PRECONDITION_FAILED).body(Body::empty()).expect("valid response"));
     }
-    if let Some(t) = header_time(header::IF_MODIFIED_SINCE) {
-        if mtime_secs <= since_epoch(t) {
-            return Ok(base.status(StatusCode::NOT_MODIFIED).body(Body::empty()).expect("valid response"));
-        }
+    if let Some(t) = header_time(header::IF_MODIFIED_SINCE)
+        && mtime_secs <= since_epoch(t)
+    {
+        return Ok(base.status(StatusCode::NOT_MODIFIED).body(Body::empty()).expect("valid response"));
     }
 
     let range_applies = match headers.get(header::IF_RANGE).and_then(|v| v.to_str().ok()) {
@@ -351,11 +361,7 @@ async fn serve_file(headers: &HeaderMap, file: std::fs::File, entry: &Entry) -> 
         file.seek(SeekFrom::Start(start)).await.map_err(|e| Error::io("seek", e))?;
     }
     let stream = tokio_util::io::ReaderStream::with_capacity(file.take(len), 64 << 10);
-    Ok(base
-        .status(status)
-        .header(header::CONTENT_LENGTH, len)
-        .body(Body::from_stream(stream))
-        .expect("valid response"))
+    Ok(base.status(status).header(header::CONTENT_LENGTH, len).body(Body::from_stream(stream)).expect("valid response"))
 }
 
 enum RangeSpec {
@@ -384,11 +390,7 @@ fn parse_range(spec: &str, size: u64) -> RangeSpec {
             _ => return RangeSpec::Ignore,
         },
     };
-    if size == 0 || start >= size {
-        RangeSpec::Unsatisfiable
-    } else {
-        RangeSpec::Bytes(start, end)
-    }
+    if size == 0 || start >= size { RangeSpec::Unsatisfiable } else { RangeSpec::Bytes(start, end) }
 }
 
 fn parse_mode(v: Option<&str>, default: u32) -> Result<u32, ApiError> {
@@ -413,7 +415,8 @@ async fn upload_body(req: Request) -> Result<BodyStream, ApiError> {
     if !is_multipart {
         return Ok(Box::pin(req.into_body().into_data_stream().map_err(std::io::Error::other)));
     }
-    let mut form = Multipart::from_request(req, &()).await.map_err(|e| ApiError::bad(format!("invalid multipart body: {e}")))?;
+    let mut form =
+        Multipart::from_request(req, &()).await.map_err(|e| ApiError::bad(format!("invalid multipart body: {e}")))?;
     // A field borrows the form, so one task owns both: it finds the `file`
     // part, reports whether it exists, then forwards the part's chunks. The
     // one-slot channel keeps upload backpressure intact.
@@ -552,7 +555,11 @@ async fn post_file(d: Arc<Daemon>, req: Request) -> ApiResult {
     };
     let query = Query::parse(req.uri());
     let overwrite = query.bool("overwrite")?;
-    let dst = query.get("destination").filter(|v| !v.is_empty()).ok_or_else(|| ApiError::bad("destination is required"))?.to_string();
+    let dst = query
+        .get("destination")
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| ApiError::bad("destination is required"))?
+        .to_string();
     blocking(&d.root, move |root| root.transfer(&src, &dst, how, overwrite)).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }

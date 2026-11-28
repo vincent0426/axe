@@ -180,7 +180,10 @@ async fn shutdown_terminates_then_kills() {
 async fn usage_is_accounted_on_exit() {
     let sup = supervisor();
     let (p, _) = sup
-        .spawn(sh("i=0; while [ $i -lt 200000 ]; do i=$((i+1)); done"), SpawnOptions { keep: true, ..Default::default() })
+        .spawn(
+            sh("i=0; while [ $i -lt 200000 ]; do i=$((i+1)); done"),
+            SpawnOptions { keep: true, ..Default::default() },
+        )
         .unwrap();
     let exit = p.wait().await;
     assert!(exit.usage.user_cpu + exit.usage.system_cpu > Duration::ZERO);

@@ -45,7 +45,10 @@ impl Chunk {
 pub enum Item {
     Chunk(Chunk),
     /// Bytes in `from..to` were evicted before this reader saw them.
-    Gap { from: u64, to: u64 },
+    Gap {
+        from: u64,
+        to: u64,
+    },
 }
 
 /// Offsets describing what the log currently holds.
@@ -111,11 +114,7 @@ impl State {
         let idx = self.chunks.partition_point(|c| c.end() <= cursor);
         let chunk = &self.chunks[idx];
         let skip = (cursor - chunk.offset) as usize;
-        Some(Item::Chunk(Chunk {
-            offset: cursor,
-            stream: chunk.stream,
-            data: chunk.data.slice(skip..),
-        }))
+        Some(Item::Chunk(Chunk { offset: cursor, stream: chunk.stream, data: chunk.data.slice(skip..) }))
     }
 }
 

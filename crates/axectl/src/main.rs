@@ -125,7 +125,9 @@ enum Cmd {
 }
 
 fn key_value(s: &str) -> Result<(String, String), String> {
-    s.split_once('=').map(|(k, v)| (k.to_string(), v.to_string())).ok_or_else(|| format!("expected KEY=VALUE, got {s:?}"))
+    s.split_once('=')
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .ok_or_else(|| format!("expected KEY=VALUE, got {s:?}"))
 }
 
 #[derive(Clone)]
@@ -239,13 +241,21 @@ async fn run(cli: Cli) -> Result<u8, String> {
             print_output(stream).await.map(|exit| exit.unwrap_or(0))
         }
         Cmd::Ps { label } => {
-            let list = c.sessions.list(kpb::ListRequest { labels: label.into_iter().collect() }).await.map_err(status)?.into_inner();
+            let list = c
+                .sessions
+                .list(kpb::ListRequest { labels: label.into_iter().collect() })
+                .await
+                .map_err(status)?
+                .into_inner();
             print_table(&list.processes);
             Ok(0)
         }
         Cmd::Kill { id, signal } => {
             let signal = parse_signal(&signal)?;
-            c.sessions.signal(kpb::SignalRequest { process_id: id, signal, leader_only: false }).await.map_err(status)?;
+            c.sessions
+                .signal(kpb::SignalRequest { process_id: id, signal, leader_only: false })
+                .await
+                .map_err(status)?;
             Ok(0)
         }
         Cmd::Rm { id, force } => {
@@ -312,7 +322,15 @@ fn print_table(ps: &[kpb::Process]) {
         };
         let exit = p.exit.as_ref().map(|e| e.exit_code.to_string()).unwrap_or_else(|| "-".into());
         let pid = if p.pid > 0 { p.pid.to_string() } else { "-".into() };
-        println!("{:<6} {:<8} {:<10} {:<6} {:>10}  {}", p.process_id, pid, state, exit, p.output_end, p.command.join(" "));
+        println!(
+            "{:<6} {:<8} {:<10} {:<6} {:>10}  {}",
+            p.process_id,
+            pid,
+            state,
+            exit,
+            p.output_end,
+            p.command.join(" ")
+        );
     }
 }
 
@@ -432,7 +450,9 @@ async fn attach_to(c: &mut Clients, id: i32, from: Option<u64>, lossy: bool, int
             Some(kpb::attach_event::Event::Gap(g)) => {
                 eprintln!("axectl: {} bytes of output were dropped", g.to_offset - g.from_offset);
             }
-            Some(kpb::attach_event::Event::Exit(p)) => break p.exit.map(|e| e.exit_code.clamp(0, 255) as u8).unwrap_or(0),
+            Some(kpb::attach_event::Event::Exit(p)) => {
+                break p.exit.map(|e| e.exit_code.clamp(0, 255) as u8).unwrap_or(0);
+            }
             _ => {}
         }
     };
@@ -462,7 +482,10 @@ async fn forward_stdin(
         let n = match stdin.read(&mut buf).await {
             Ok(0) | Err(_) => {
                 if !pty {
-                    let eof = ppb::WriteStdinRequest { process_id: id, payload: Some(ppb::write_stdin_request::Payload::Eof(())) };
+                    let eof = ppb::WriteStdinRequest {
+                        process_id: id,
+                        payload: Some(ppb::write_stdin_request::Payload::Eof(())),
+                    };
                     let _ = client.write_stdin(eof).await;
                 }
                 return;
@@ -496,7 +519,10 @@ async fn forward_stdin(
         if data.is_empty() {
             continue;
         }
-        let req = ppb::WriteStdinRequest { process_id: id, payload: Some(ppb::write_stdin_request::Payload::Input(data.into())) };
+        let req = ppb::WriteStdinRequest {
+            process_id: id,
+            payload: Some(ppb::write_stdin_request::Payload::Input(data.into())),
+        };
         if client.write_stdin(req).await.is_err() {
             return;
         }
