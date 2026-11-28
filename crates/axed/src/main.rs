@@ -254,7 +254,10 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     tracing::info!("shutting down");
     daemon.ready.store(false, Ordering::SeqCst);
     let deadline = Instant::now() + args.shutdown_timeout;
-    supervisor.shutdown(Duration::from_secs(2).min(args.shutdown_timeout)).await;
+    let grace = Duration::from_secs(2).min(args.shutdown_timeout);
+    if tokio::time::timeout(args.shutdown_timeout, supervisor.shutdown(grace)).await.is_err() {
+        tracing::warn!("processes still running after shutdown-timeout");
+    }
     let _ = shutdown_tx.send(true);
     let remaining = deadline.saturating_duration_since(Instant::now());
     let servers = async { (grpc_task.await, rest_task.await) };
