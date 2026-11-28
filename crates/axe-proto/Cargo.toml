@@ -1,0 +1,18 @@
+[package]
+name = "axe-proto"
+description = "Protocol definitions for AXE: the Agent Sandbox runtime API plus AXE's native session API"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+prost.workspace = true
+prost-types.workspace = true
+tonic.workspace = true
+tonic-prost.workspace = true
+
+[build-dependencies]
+prost.workspace = true
+protox = "0.10"
+tonic-prost-build = "0.14"

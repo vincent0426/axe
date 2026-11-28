@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Runs a command in a Linux toolchain container. AXE targets Linux only.
+set -euo pipefail
+repo="$(cd "$(dirname "$0")/.." && pwd)"
+tty=(); [ -t 0 ] && tty=(-t)
+exec docker run --rm -i "${tty[@]}" \
+  -v "$repo":/src -w /src \
+  -v axe-cargo-registry:/usr/local/cargo/registry \
+  -v axe-cargo-git:/usr/local/cargo/git \
+  -v axe-target:/src/target \
+  -e CARGO_TERM_COLOR=always \
+  ${AXE_DEV_DOCKER_ARGS:-} \
+  rust:1-bookworm "$@"

@@ -1,0 +1,184 @@
+// AXE native session API.
+//
+// Processes started here are detached from the RPC that created them: they
+// keep running when clients disconnect, their output is retained in a bounded
+// per-process log addressed by byte offset, and any number of clients can
+// attach, replay and detach. Process ids are shared with process.v1, so
+// process.v1.WriteStdin, SendSignal and ResizeTTY work on these processes.
+
+syntax = "proto3";
+
+package axe.v1;
+
+import "google/protobuf/duration.proto";
+import "google/protobuf/timestamp.proto";
+import "process/v1/process.proto";
+
+service Sessions {
+  // Spawn starts a detached process and returns once it is running.
+  rpc Spawn(SpawnRequest) returns (Process);
+
+  // Attach replays retained output from an offset, then follows live output
+  // until the process finishes. The final event is always an ExitEvent unless
+  // the stream fails.
+  rpc Attach(AttachRequest) returns (stream AttachEvent);
+
+  // List returns every process the daemon tracks, running and retained.
+  rpc List(ListRequest) returns (ListResponse);
+
+  // Signal delivers any signal number to a process or its whole process group.
+  rpc Signal(SignalRequest) returns (SignalResponse);
+
+  // Remove forgets a finished process and frees its retained output.
+  // A running process is rejected with FAILED_PRECONDITION unless kill is set,
+  // in which case its process tree is killed first.
+  rpc Remove(RemoveRequest) returns (RemoveResponse);
+
+  // Info reports daemon capabilities.
+  rpc Info(InfoRequest) returns (InfoResponse);
+}
+
+message Limits {
+  // Hard memory ceiling in bytes. Uses cgroup memory.max when the daemon
+  // manages cgroups, otherwise RLIMIT_AS.
+  optional uint64 memory_bytes = 1;
+  // CPU bandwidth in millicores (1000 = one CPU). Requires cgroups.
+  optional uint32 cpu_millis = 2;
+  // Maximum number of tasks in the process tree. Uses cgroup pids.max when
+  // available, otherwise RLIMIT_NPROC.
+  optional uint32 max_tasks = 3;
+  // Maximum open file descriptors per process (RLIMIT_NOFILE).
+  optional uint64 open_files = 4;
+  // Wall-clock lifetime. The process tree is killed when it elapses.
+  google.protobuf.Duration timeout = 5;
+}
+
+message SpawnRequest {
+  process.v1.ProcessConfig config = 1;
+  optional process.v1.PTY pty = 2;
+  Limits limits = 3;
+  // Bytes of combined output retained for replay. 0 selects the daemon
+  // default; values above the daemon maximum are rejected.
+  uint64 retain_bytes = 4;
+  // Free-form labels for clients to find their processes again.
+  map<string, string> labels = 5;
+  // Keep stdin open for WriteStdin. When false stdin is /dev/null.
+  bool stdin = 6;
+}
+
+enum State {
+  STATE_UNSPECIFIED = 0;
+  STATE_RUNNING = 1;
+  STATE_EXITED = 2;
+}
+
+message Exit {
+  // Shell convention: the exit status, or 128 + signal number.
+  int32 exit_code = 1;
+  // Set when the process was terminated by a signal.
+  optional int32 signal = 2;
+  bool timed_out = 3;
+  // Set when the process was killed by the memory limit.
+  bool oom_killed = 4;
+}
+
+message Usage {
+  google.protobuf.Duration user_cpu = 1;
+  google.protobuf.Duration system_cpu = 2;
+  // Peak resident memory of the process tree in bytes.
+  uint64 peak_memory_bytes = 3;
+}
+
+message Process {
+  int32 process_id = 1;
+  // Host pid of the process leader. 0 once reaped.
+  int32 pid = 2;
+  repeated string command = 3;
+  map<string, string> labels = 4;
+  State state = 5;
+  bool pty = 6;
+  google.protobuf.Timestamp started_at = 7;
+  google.protobuf.Timestamp exited_at = 8;
+  Exit exit = 9;
+  Usage usage = 10;
+  // Offset of the first retained output byte.
+  uint64 output_start = 11;
+  // Offset one past the last output byte written so far.
+  uint64 output_end = 12;
+}
+
+message AttachRequest {
+  int32 process_id = 1;
+  // Replay from this output offset. Unset replays everything retained.
+  optional uint64 from_offset = 2;
+  // When false (default) a slow reader applies backpressure to the process
+  // once the retention buffer fills. When true the reader never slows the
+  // process and is told about skipped bytes with a GapEvent instead.
+  bool lossy = 3;
+  // Stop after replaying retained output instead of following.
+  bool no_follow = 4;
+}
+
+enum OutputStream {
+  OUTPUT_STREAM_UNSPECIFIED = 0;
+  OUTPUT_STREAM_STDOUT = 1;
+  OUTPUT_STREAM_STDERR = 2;
+}
+
+message OutputEvent {
+  uint64 offset = 1;
+  OutputStream stream = 2;
+  bytes data = 3;
+}
+
+message GapEvent {
+  uint64 from_offset = 1;
+  uint64 to_offset = 2;
+}
+
+message AttachEvent {
+  oneof event {
+    Process process = 1;
+    OutputEvent output = 2;
+    GapEvent gap = 3;
+    Process exit = 4;
+  }
+}
+
+message ListRequest {
+  // Only return processes carrying all of these labels.
+  map<string, string> labels = 1;
+}
+
+message ListResponse {
+  repeated Process processes = 1;
+}
+
+message SignalRequest {
+  int32 process_id = 1;
+  int32 signal = 2;
+  // Deliver to the leader only instead of the whole process group.
+  bool leader_only = 3;
+}
+
+message SignalResponse {}
+
+message RemoveRequest {
+  int32 process_id = 1;
+  bool kill = 2;
+}
+
+message RemoveResponse {}
+
+message InfoRequest {}
+
+message InfoResponse {
+  string version = 1;
+  bool pid1 = 2;
+  bool subreaper = 3;
+  // Cgroup v2 directory the daemon manages, empty when cgroups are unavailable.
+  string cgroup = 4;
+  string root_dir = 5;
+  uint64 default_retain_bytes = 6;
+  uint64 max_retain_bytes = 7;
+}
