@@ -9,10 +9,9 @@ use std::process::Stdio as StdStdio;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use bytes::BytesMut;
 use rustix::fs::{OFlags, fcntl_setfl};
 use tokio::io::unix::AsyncFd;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::net::unix::pipe;
 use tokio::sync::{Mutex as AsyncMutex, watch};
 
@@ -555,26 +554,52 @@ async fn monitor(
     on_exit(process.id);
 }
 
-async fn pump_pipe(mut rx: pipe::Receiver, stream: Stream, log: Arc<OutputLog>, chunk: usize) {
-    let mut buf = BytesMut::with_capacity(chunk);
+thread_local! {
+    /// Read buffer shared by every pump on a thread, so an idle process
+    /// holds no buffer at all. Only the bytes read are copied out.
+    static SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Reads once from a ready descriptor into the scratch buffer. `None` means
+/// end of output.
+fn read_chunk(chunk: usize, read: impl FnOnce(&mut [u8]) -> io::Result<usize>) -> Option<io::Result<bytes::Bytes>> {
+    SCRATCH.with_borrow_mut(|buf| {
+        if buf.len() < chunk {
+            buf.resize(chunk, 0);
+        }
+        match read(&mut buf[..chunk]) {
+            Ok(0) => None,
+            Ok(n) => Some(Ok(bytes::Bytes::copy_from_slice(&buf[..n]))),
+            Err(e) => Some(Err(e)),
+        }
+    })
+}
+
+async fn pump_pipe(rx: pipe::Receiver, stream: Stream, log: Arc<OutputLog>, chunk: usize) {
     loop {
-        buf.reserve(chunk);
-        match rx.read_buf(&mut buf).await {
-            Ok(0) | Err(_) => return,
-            Ok(_) => log.write(stream, buf.split().freeze()).await,
+        if rx.readable().await.is_err() {
+            return;
+        }
+        match read_chunk(chunk, |buf| rx.try_read(buf)) {
+            None => return,
+            Some(Ok(data)) => log.write(stream, data).await,
+            Some(Err(e)) if e.kind() == io::ErrorKind::WouldBlock => continue,
+            Some(Err(_)) => return,
         }
     }
 }
 
 async fn pump_pty(master: Arc<AsyncFd<OwnedFd>>, log: Arc<OutputLog>, chunk: usize) {
-    let mut buf = vec![0u8; chunk];
     loop {
         let Ok(mut guard) = master.readable().await else { return };
-        match guard.try_io(|fd| rustix::io::read(fd.get_ref().as_fd(), &mut buf).map_err(io::Error::from)) {
-            Ok(Ok(0)) => return,
-            Ok(Ok(n)) => log.write(Stream::Stdout, bytes::Bytes::copy_from_slice(&buf[..n])).await,
-            // EIO: every slave descriptor is closed.
-            Ok(Err(_)) => return,
+        let read = guard.try_io(|fd| match read_chunk(chunk, |buf| rustix::io::read(fd.get_ref().as_fd(), buf).map_err(io::Error::from)) {
+            None => Ok(None),
+            Some(r) => r.map(Some),
+        });
+        match read {
+            Ok(Ok(Some(data))) => log.write(Stream::Stdout, data).await,
+            // EOF, or EIO once every slave descriptor is closed.
+            Ok(Ok(None)) | Ok(Err(_)) => return,
             Err(_would_block) => continue,
         }
     }
