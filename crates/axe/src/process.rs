@@ -155,10 +155,18 @@ impl Process {
                 return exit;
             }
             if rx.changed().await.is_err() {
-                if let Status::Exited(exit) = *rx.borrow() {
-                    return exit;
-                }
-                unreachable!("monitor publishes the exit before dropping the sender");
+                return match *rx.borrow() {
+                    Status::Exited(exit) => exit,
+                    // The monitor only vanishes without publishing when its
+                    // runtime shuts down; answer instead of waiting forever.
+                    Status::Running => Exit {
+                        status: ExitStatus::Signaled(libc::SIGKILL),
+                        usage: Usage::default(),
+                        at: SystemTime::now(),
+                        timed_out: false,
+                        oom_killed: false,
+                    },
+                };
             }
         }
     }

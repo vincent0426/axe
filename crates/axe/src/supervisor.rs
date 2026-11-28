@@ -71,6 +71,7 @@ struct Registry {
 struct Entry {
     process: Arc<Process>,
     keep: bool,
+    retired: bool,
 }
 
 impl Supervisor {
@@ -143,7 +144,7 @@ impl Supervisor {
         if finished_early && !opts.keep {
             return Ok((process, reader));
         }
-        reg.processes.insert(id, Entry { process: Arc::clone(&process), keep: opts.keep });
+        reg.processes.insert(id, Entry { process: Arc::clone(&process), keep: opts.keep, retired: false });
         if finished_early {
             self.retire(&mut reg, id);
         }
@@ -155,12 +156,16 @@ impl Supervisor {
         self.retire(&mut reg, id);
     }
 
+    /// Runs once per finished process, whichever of spawn and the exit
+    /// callback sees the exit first.
     fn retire(&self, reg: &mut Registry, id: ProcessId) {
-        match reg.processes.get(&id) {
+        match reg.processes.get_mut(&id) {
+            Some(e) if e.retired => {}
             Some(e) if !e.keep => {
                 reg.processes.remove(&id);
             }
-            Some(_) => {
+            Some(e) => {
+                e.retired = true;
                 reg.finished.push_back(id);
                 while reg.finished.len() > self.config.max_finished {
                     let old = reg.finished.pop_front().expect("non-empty");
