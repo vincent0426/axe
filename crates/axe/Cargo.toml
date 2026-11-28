@@ -1,0 +1,19 @@
+[package]
+name = "axe"
+description = "Embeddable process execution engine for sandboxes: durable processes, PTYs, replayable output, confined filesystem access"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+bytes.workspace = true
+libc.workspace = true
+rustix.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+libc.workspace = true

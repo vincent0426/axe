@@ -1,0 +1,581 @@
+//! One supervised process: how it is launched, its I/O, and its lifecycle.
+
+use std::collections::BTreeMap;
+use std::io;
+use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
+use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
+use std::process::Stdio as StdStdio;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+use bytes::BytesMut;
+use rustix::fs::{OFlags, fcntl_setfl};
+use tokio::io::unix::AsyncFd;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::unix::pipe;
+use tokio::sync::{Mutex as AsyncMutex, watch};
+
+use crate::error::{Error, IoContext, Result};
+use crate::output::{OutputLog, Reader, Stream};
+use crate::reaper::{ExitStatus, Reaped, Reaper, Usage};
+
+/// Stable handle for a supervised process, independent of the host pid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ProcessId(pub i32);
+
+impl std::fmt::Display for ProcessId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WinSize {
+    pub cols: u16,
+    pub rows: u16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stdio {
+    /// Separate stdout and stderr pipes. `stdin` keeps a pipe open for
+    /// writing; otherwise stdin is `/dev/null`.
+    Pipes { stdin: bool },
+    /// A pseudo-terminal as the controlling terminal of a new session. Output
+    /// is reported as stdout. `None` leaves the kernel's default size.
+    Pty(Option<WinSize>),
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Limits {
+    pub memory_bytes: Option<u64>,
+    pub cpu_millis: Option<u32>,
+    pub max_tasks: Option<u32>,
+    pub open_files: Option<u64>,
+    pub timeout: Option<Duration>,
+}
+
+/// What to run. `cwd` must already be validated by the caller.
+#[derive(Debug, Clone)]
+pub struct Command {
+    pub argv: Vec<String>,
+    /// Applied on top of the daemon's own environment.
+    pub env: Vec<(String, String)>,
+    pub cwd: PathBuf,
+    pub stdio: Stdio,
+    pub limits: Limits,
+    pub labels: BTreeMap<String, String>,
+}
+
+impl Command {
+    pub fn new(argv: impl IntoIterator<Item = impl Into<String>>, cwd: impl Into<PathBuf>) -> Self {
+        Command {
+            argv: argv.into_iter().map(Into::into).collect(),
+            env: Vec::new(),
+            cwd: cwd.into(),
+            stdio: Stdio::Pipes { stdin: false },
+            limits: Limits::default(),
+            labels: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Exit {
+    pub status: ExitStatus,
+    pub usage: Usage,
+    pub at: SystemTime,
+    pub timed_out: bool,
+    pub oom_killed: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    Running,
+    Exited(Exit),
+}
+
+#[derive(Debug)]
+enum Stdin {
+    Pipe(pipe::Sender),
+    Pty(Arc<AsyncFd<OwnedFd>>),
+}
+
+#[derive(Debug)]
+pub struct Process {
+    id: ProcessId,
+    pid: i32,
+    pidfd: Option<OwnedFd>,
+    command: Command,
+    started_at: SystemTime,
+    output: Arc<OutputLog>,
+    stdin: AsyncMutex<Option<Stdin>>,
+    pty: Option<Arc<AsyncFd<OwnedFd>>>,
+    status: watch::Receiver<Status>,
+    pub(crate) cgroup: Option<crate::cgroup::Cgroup>,
+}
+
+impl Process {
+    pub fn id(&self) -> ProcessId {
+        self.id
+    }
+
+    pub fn pid(&self) -> i32 {
+        self.pid
+    }
+
+    pub fn command(&self) -> &Command {
+        &self.command
+    }
+
+    pub fn started_at(&self) -> SystemTime {
+        self.started_at
+    }
+
+    pub fn has_pty(&self) -> bool {
+        self.pty.is_some()
+    }
+
+    pub fn status(&self) -> Status {
+        *self.status.borrow()
+    }
+
+    pub fn output(&self) -> &Arc<OutputLog> {
+        &self.output
+    }
+
+    pub fn reader(&self, from: Option<u64>, lossless: bool) -> Reader {
+        self.output.reader(from, lossless)
+    }
+
+    /// Resolves once the process has exited and its output is complete.
+    pub async fn wait(&self) -> Exit {
+        let mut rx = self.status.clone();
+        loop {
+            if let Status::Exited(exit) = *rx.borrow_and_update() {
+                return exit;
+            }
+            if rx.changed().await.is_err() {
+                if let Status::Exited(exit) = *rx.borrow() {
+                    return exit;
+                }
+                unreachable!("monitor publishes the exit before dropping the sender");
+            }
+        }
+    }
+
+    pub async fn write_stdin(&self, data: &[u8]) -> Result<()> {
+        let mut stdin = self.stdin.lock().await;
+        match stdin.as_mut() {
+            None => Err(Error::FailedPrecondition(format!("process {} has no stdin", self.id))),
+            Some(Stdin::Pipe(tx)) => tx.write_all(data).await.context(|| "write stdin".into()),
+            Some(Stdin::Pty(master)) => write_all_fd(master, data).await.context(|| "write stdin".into()),
+        }
+    }
+
+    /// Closes the stdin pipe. A terminal has no EOF to send: the caller
+    /// writes Ctrl-D instead, so PTY processes are rejected.
+    pub async fn close_stdin(&self) -> Result<()> {
+        let mut stdin = self.stdin.lock().await;
+        if matches!(stdin.as_ref(), Some(Stdin::Pty(_))) {
+            return Err(Error::FailedPrecondition(format!(
+                "process {} has a PTY; write 0x04 (Ctrl-D) at the start of a line to end input, or send a signal",
+                self.id
+            )));
+        }
+        stdin.take();
+        Ok(())
+    }
+
+    pub fn resize(&self, size: WinSize) -> Result<()> {
+        let master = match (&self.pty, self.status()) {
+            (Some(master), Status::Running) => master,
+            _ => {
+                return Err(Error::FailedPrecondition(format!(
+                    "process {} is completed or has no active PTY",
+                    self.id
+                )));
+            }
+        };
+        let ws = rustix::termios::Winsize { ws_col: size.cols, ws_row: size.rows, ws_xpixel: 0, ws_ypixel: 0 };
+        rustix::termios::tcsetwinsize(master.get_ref(), ws).context(|| "resize terminal".into())
+    }
+
+    /// Delivers `signal` to the process group, or to the leader alone.
+    /// Signalling a finished process is a no-op.
+    pub fn signal(&self, signal: i32, leader_only: bool) -> Result<()> {
+        if !matches!(self.status(), Status::Running) {
+            return Ok(());
+        }
+        let rc = if leader_only {
+            match &self.pidfd {
+                // SAFETY: pidfd_send_signal with a null siginfo.
+                Some(fd) => unsafe {
+                    libc::syscall(libc::SYS_pidfd_send_signal, fd.as_raw_fd(), signal, std::ptr::null::<u8>(), 0)
+                        as i32
+                },
+                None => unsafe { libc::kill(self.pid, signal) },
+            }
+        } else {
+            // SAFETY: plain syscall on our own child's process group.
+            let rc = unsafe { libc::kill(-self.pid, signal) };
+            if rc != 0 { unsafe { libc::kill(self.pid, signal) } } else { rc }
+        };
+        match rc {
+            0 => Ok(()),
+            _ => match io::Error::last_os_error() {
+                e if e.raw_os_error() == Some(libc::ESRCH) => Ok(()),
+                e if e.raw_os_error() == Some(libc::EINVAL) => {
+                    Err(Error::InvalidArgument(format!("invalid signal {signal}")))
+                }
+                e if e.raw_os_error() == Some(libc::EPERM) => Err(Error::PermissionDenied(e.to_string())),
+                e => Err(Error::io("send signal", e)),
+            },
+        }
+    }
+
+    /// Kills the whole process tree: the cgroup when there is one, otherwise
+    /// the process group plus every descendant still reachable through /proc.
+    pub fn kill_tree(&self) {
+        if let Some(cg) = &self.cgroup {
+            if cg.kill().is_ok() {
+                return;
+            }
+        }
+        let mut tree = Vec::new();
+        if matches!(self.status(), Status::Running) {
+            collect_descendants(self.pid, &mut tree);
+        }
+        // SAFETY: plain kill syscalls; ESRCH for vanished pids is harmless.
+        unsafe {
+            libc::kill(-self.pid, libc::SIGKILL);
+            for pid in tree {
+                libc::kill(pid, libc::SIGKILL);
+            }
+        }
+        let _ = self.signal(libc::SIGKILL, true);
+    }
+}
+
+fn collect_descendants(pid: i32, out: &mut Vec<i32>) {
+    let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else { return };
+    for task in tasks.flatten() {
+        let Ok(children) = std::fs::read_to_string(task.path().join("children")) else { continue };
+        for child in children.split_whitespace().filter_map(|c| c.parse::<i32>().ok()) {
+            if !out.contains(&child) {
+                out.push(child);
+                collect_descendants(child, out);
+            }
+        }
+    }
+}
+
+async fn write_all_fd(fd: &AsyncFd<OwnedFd>, mut data: &[u8]) -> io::Result<()> {
+    while !data.is_empty() {
+        let mut guard = fd.writable().await?;
+        match guard.try_io(|inner| rustix::io::write(inner.get_ref(), data).map_err(io::Error::from)) {
+            Ok(Ok(n)) => data = &data[n..],
+            Ok(Err(e)) => return Err(e),
+            Err(_would_block) => continue,
+        }
+    }
+    Ok(())
+}
+
+/// Parameters the supervisor fixes for every launch.
+#[derive(Debug, Clone)]
+pub(crate) struct LaunchConfig {
+    pub chunk_size: usize,
+    pub drain_grace: Duration,
+}
+
+/// Launches `command` and starts its monitor. Returns once the child is
+/// running. `attach` creates a reader before any output can be produced.
+pub(crate) fn launch(
+    id: ProcessId,
+    command: Command,
+    retain_bytes: usize,
+    attach: Option<bool>,
+    cgroup: Option<crate::cgroup::Cgroup>,
+    config: &LaunchConfig,
+    on_exit: impl FnOnce(ProcessId) + Send + 'static,
+) -> Result<(Arc<Process>, Option<Reader>)> {
+    let Some(program) = command.argv.first() else {
+        return Err(Error::InvalidArgument("command is required".into()));
+    };
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(&command.argv[1..]).current_dir(&command.cwd);
+    for (k, v) in &command.env {
+        cmd.env(k, v);
+    }
+
+    let output = OutputLog::new(retain_bytes);
+    let reader = attach.map(|lossless| output.reader(Some(0), lossless));
+
+    let rlimits = rlimits(&command.limits, cgroup.is_some());
+    let cgroup_procs = cgroup.as_ref().map(|cg| cg.procs_fd()).transpose()?;
+    let cgroup_procs_raw = cgroup_procs.as_ref().map(|fd| fd.as_raw_fd());
+
+    let (io, stdin) = match command.stdio {
+        Stdio::Pipes { stdin } => {
+            let (out_r, out_w) = pipe_pair()?;
+            let (err_r, err_w) = pipe_pair()?;
+            cmd.stdout(StdStdio::from(out_w)).stderr(StdStdio::from(err_w));
+            let stdin_tx = if stdin {
+                let (in_r, in_w) = pipe_pair()?;
+                cmd.stdin(StdStdio::from(in_r));
+                Some(in_w)
+            } else {
+                cmd.stdin(StdStdio::null());
+                None
+            };
+            cmd.process_group(0);
+            (ChildIo::Pipes { stdout: out_r, stderr: err_r }, stdin_tx)
+        }
+        Stdio::Pty(size) => {
+            let (master, slave) = open_pty(size)?;
+            cmd.stdin(StdStdio::from(slave.try_clone().context(|| "dup pty".into())?))
+                .stdout(StdStdio::from(slave.try_clone().context(|| "dup pty".into())?))
+                .stderr(StdStdio::from(slave));
+            if std::env::var_os("TERM").is_none() && !command.env.iter().any(|(k, _)| k == "TERM") {
+                cmd.env("TERM", "xterm-256color");
+            }
+            (ChildIo::Pty(master), None)
+        }
+    };
+    let pty = matches!(command.stdio, Stdio::Pty(_));
+
+    // SAFETY: the closure only makes async-signal-safe syscalls on values
+    // prepared before fork.
+    unsafe {
+        cmd.pre_exec(move || {
+            if pty {
+                if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            if let Some(fd) = cgroup_procs_raw {
+                if libc::write(fd, b"0".as_ptr().cast(), 1) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            for &(resource, value) in &rlimits {
+                let lim = libc::rlimit { rlim_cur: value, rlim_max: value };
+                if libc::setrlimit(resource, &lim) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
+
+    let (pid, exited) = Reaper::global().spawn(&mut cmd).map_err(|e| spawn_error(program, e))?;
+    drop(cmd);
+    drop(cgroup_procs);
+    let started_at = SystemTime::now();
+    let pidfd = pidfd_open(pid);
+
+    let (io, pty_master) = io.into_async()?;
+    let stdin = match (stdin, &pty_master) {
+        (Some(fd), _) => Some(Stdin::Pipe(pipe::Sender::from_owned_fd(nonblocking(fd)?).context(|| "stdin".into())?)),
+        (None, Some(master)) => Some(Stdin::Pty(Arc::clone(master))),
+        (None, None) => None,
+    };
+
+    let (status_tx, status_rx) = watch::channel(Status::Running);
+    let process = Arc::new(Process {
+        id,
+        pid,
+        pidfd,
+        command,
+        started_at,
+        output,
+        stdin: AsyncMutex::new(stdin),
+        pty: pty_master,
+        status: status_rx,
+        cgroup,
+    });
+
+    tokio::spawn(monitor(Arc::clone(&process), io, exited, status_tx, config.clone(), on_exit));
+    Ok((process, reader))
+}
+
+fn spawn_error(program: &str, e: io::Error) -> Error {
+    match e.kind() {
+        io::ErrorKind::NotFound => Error::NotFound(format!("command or path not found: {program}: {e}")),
+        io::ErrorKind::PermissionDenied => Error::PermissionDenied(format!("{program}: {e}")),
+        _ if e.raw_os_error() == Some(libc::ENOTDIR) => {
+            Error::NotFound(format!("command or path not found: {program}: {e}"))
+        }
+        _ => Error::io(format!("failed to start {program}"), e),
+    }
+}
+
+fn rlimits(limits: &Limits, cgroup: bool) -> Vec<(libc::__rlimit_resource_t, libc::rlim_t)> {
+    let mut out = Vec::new();
+    if let Some(n) = limits.open_files {
+        out.push((libc::RLIMIT_NOFILE, n));
+    }
+    if !cgroup {
+        if let Some(m) = limits.memory_bytes {
+            out.push((libc::RLIMIT_AS, m));
+        }
+        if let Some(t) = limits.max_tasks {
+            out.push((libc::RLIMIT_NPROC, t as u64));
+        }
+    }
+    out
+}
+
+enum ChildIo {
+    Pipes { stdout: OwnedFd, stderr: OwnedFd },
+    Pty(OwnedFd),
+}
+
+enum AsyncIo {
+    Pipes { stdout: pipe::Receiver, stderr: pipe::Receiver },
+    Pty(Arc<AsyncFd<OwnedFd>>),
+}
+
+impl ChildIo {
+    fn into_async(self) -> Result<(AsyncIo, Option<Arc<AsyncFd<OwnedFd>>>)> {
+        Ok(match self {
+            ChildIo::Pipes { stdout, stderr } => (
+                AsyncIo::Pipes {
+                    stdout: pipe::Receiver::from_owned_fd(nonblocking(stdout)?).context(|| "stdout".into())?,
+                    stderr: pipe::Receiver::from_owned_fd(nonblocking(stderr)?).context(|| "stderr".into())?,
+                },
+                None,
+            ),
+            ChildIo::Pty(master) => {
+                // SAFETY: OwnedFd always returns the descriptor it owns.
+                let master = unsafe { AsyncFd::register(nonblocking(master)?) }
+                    .map_err(|e| Error::io("register pty", e.into_parts().1))?;
+                let master = Arc::new(master);
+                (AsyncIo::Pty(Arc::clone(&master)), Some(master))
+            }
+        })
+    }
+}
+
+fn nonblocking(fd: OwnedFd) -> Result<OwnedFd> {
+    let flags = rustix::fs::fcntl_getfl(&fd).context(|| "fcntl".into())?;
+    fcntl_setfl(&fd, flags | OFlags::NONBLOCK).context(|| "fcntl".into())?;
+    Ok(fd)
+}
+
+fn pipe_pair() -> Result<(OwnedFd, OwnedFd)> {
+    rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).context(|| "create pipe".into())
+}
+
+fn open_pty(size: Option<WinSize>) -> Result<(OwnedFd, OwnedFd)> {
+    use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+    let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC).context(|| "openpt".into())?;
+    grantpt(&master).context(|| "grantpt".into())?;
+    unlockpt(&master).context(|| "unlockpt".into())?;
+    let name = ptsname(&master, Vec::new()).context(|| "ptsname".into())?;
+    let slave = rustix::fs::open(
+        name.as_c_str(),
+        OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .context(|| "open pty slave".into())?;
+    if let Some(s) = size {
+        let ws = rustix::termios::Winsize { ws_col: s.cols, ws_row: s.rows, ws_xpixel: 0, ws_ypixel: 0 };
+        rustix::termios::tcsetwinsize(&master, ws).context(|| "set pty size".into())?;
+    }
+    Ok((master, slave))
+}
+
+fn pidfd_open(pid: i32) -> Option<OwnedFd> {
+    // SAFETY: pidfd_open returns a new fd we take ownership of.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) } as RawFd;
+    (fd >= 0).then(|| unsafe { std::os::fd::FromRawFd::from_raw_fd(fd) })
+}
+
+async fn monitor(
+    process: Arc<Process>,
+    io: AsyncIo,
+    exited: tokio::sync::oneshot::Receiver<Reaped>,
+    status: watch::Sender<Status>,
+    config: LaunchConfig,
+    on_exit: impl FnOnce(ProcessId),
+) {
+    let log = &process.output;
+    let mut pumps = tokio::task::JoinSet::new();
+    match io {
+        AsyncIo::Pipes { stdout, stderr } => {
+            pumps.spawn(pump_pipe(stdout, Stream::Stdout, Arc::clone(log), config.chunk_size));
+            pumps.spawn(pump_pipe(stderr, Stream::Stderr, Arc::clone(log), config.chunk_size));
+        }
+        AsyncIo::Pty(master) => {
+            pumps.spawn(pump_pty(master, Arc::clone(log), config.chunk_size));
+        }
+    }
+
+    let mut timed_out = false;
+    let reaped = match process.command.limits.timeout {
+        Some(limit) => {
+            tokio::pin!(exited);
+            tokio::select! {
+                r = &mut exited => r,
+                () = tokio::time::sleep(limit) => {
+                    timed_out = true;
+                    process.kill_tree();
+                    exited.await
+                }
+            }
+        }
+        None => exited.await,
+    }
+    .expect("reaper outlives every child");
+
+    let drained = tokio::time::timeout(config.drain_grace, async {
+        while pumps.join_next().await.is_some() {}
+    })
+    .await;
+    if drained.is_err() {
+        pumps.abort_all();
+    }
+
+    let mut usage = reaped.usage;
+    let mut oom_killed = false;
+    if let Some(cg) = &process.cgroup {
+        let stats = cg.stats();
+        usage = stats.usage.unwrap_or(usage);
+        oom_killed = stats.oom_killed;
+    }
+    process.stdin.lock().await.take();
+    let exit = Exit { status: reaped.status, usage, at: SystemTime::now(), timed_out, oom_killed };
+    status.send_replace(Status::Exited(exit));
+    log.close();
+    if let Some(cg) = &process.cgroup {
+        cg.remove_if_empty();
+    }
+    on_exit(process.id);
+}
+
+async fn pump_pipe(mut rx: pipe::Receiver, stream: Stream, log: Arc<OutputLog>, chunk: usize) {
+    let mut buf = BytesMut::with_capacity(chunk);
+    loop {
+        buf.reserve(chunk);
+        match rx.read_buf(&mut buf).await {
+            Ok(0) | Err(_) => return,
+            Ok(_) => log.write(stream, buf.split().freeze()).await,
+        }
+    }
+}
+
+async fn pump_pty(master: Arc<AsyncFd<OwnedFd>>, log: Arc<OutputLog>, chunk: usize) {
+    let mut buf = vec![0u8; chunk];
+    loop {
+        let Ok(mut guard) = master.readable().await else { return };
+        match guard.try_io(|fd| rustix::io::read(fd.get_ref().as_fd(), &mut buf).map_err(io::Error::from)) {
+            Ok(Ok(0)) => return,
+            Ok(Ok(n)) => log.write(Stream::Stdout, bytes::Bytes::copy_from_slice(&buf[..n])).await,
+            // EIO: every slave descriptor is closed.
+            Ok(Err(_)) => return,
+            Err(_would_block) => continue,
+        }
+    }
+}

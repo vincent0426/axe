@@ -1,0 +1,383 @@
+//! Bounded, replayable process output.
+//!
+//! Every byte a process writes gets an absolute offset in one combined
+//! stdout+stderr log, so interleaving survives replay. The log keeps the most
+//! recent `capacity` bytes. Readers hold a cursor (an offset) and come in two
+//! kinds:
+//!
+//! * lossless readers pin the log: when keeping their unread bytes would
+//!   exceed capacity, the writer waits, which stops reading the pipe and
+//!   eventually blocks the process. This is the backpressure an attached
+//!   terminal expects.
+//! * lossy readers never slow the writer; if they fall behind the retained
+//!   window they get a [`Item::Gap`] and resume at the oldest retained byte.
+//!
+//! With no lossless readers the log is a ring and a detached process never
+//! blocks on output.
+
+use std::collections::{HashMap, VecDeque};
+use std::pin::pin;
+use std::sync::{Arc, Mutex};
+
+use bytes::Bytes;
+use tokio::sync::Notify;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Stream {
+    Stdout,
+    Stderr,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Chunk {
+    pub offset: u64,
+    pub stream: Stream,
+    pub data: Bytes,
+}
+
+impl Chunk {
+    fn end(&self) -> u64 {
+        self.offset + self.data.len() as u64
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Item {
+    Chunk(Chunk),
+    /// Bytes in `from..to` were evicted before this reader saw them.
+    Gap { from: u64, to: u64 },
+}
+
+/// Offsets describing what the log currently holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Window {
+    pub start: u64,
+    pub end: u64,
+}
+
+#[derive(Debug)]
+struct State {
+    chunks: VecDeque<Chunk>,
+    start: u64,
+    end: u64,
+    capacity: usize,
+    closed: bool,
+    next_reader: u64,
+    lossless: HashMap<u64, u64>,
+}
+
+impl State {
+    fn retained(&self) -> usize {
+        (self.end - self.start) as usize
+    }
+
+    fn min_lossless(&self) -> Option<u64> {
+        self.lossless.values().copied().min()
+    }
+
+    /// Whether `len` more bytes fit without evicting anything a lossless
+    /// reader has not read yet.
+    fn admits(&self, len: usize) -> bool {
+        let Some(min) = self.min_lossless() else {
+            return true;
+        };
+        let new_start = (self.end + len as u64).saturating_sub(self.capacity as u64);
+        new_start <= min
+    }
+
+    fn evict_to_capacity(&mut self) {
+        while self.retained() > self.capacity {
+            let excess = (self.retained() - self.capacity) as u64;
+            let front = self.chunks.front_mut().expect("retained bytes imply a chunk");
+            let len = front.data.len() as u64;
+            if len <= excess {
+                self.start += len;
+                self.chunks.pop_front();
+            } else {
+                front.data = front.data.slice(excess as usize..);
+                front.offset += excess;
+                self.start += excess;
+            }
+        }
+    }
+
+    fn read_at(&self, cursor: u64) -> Option<Item> {
+        if cursor < self.start {
+            return Some(Item::Gap { from: cursor, to: self.start });
+        }
+        if cursor >= self.end {
+            return None;
+        }
+        let idx = self.chunks.partition_point(|c| c.end() <= cursor);
+        let chunk = &self.chunks[idx];
+        let skip = (cursor - chunk.offset) as usize;
+        Some(Item::Chunk(Chunk {
+            offset: cursor,
+            stream: chunk.stream,
+            data: chunk.data.slice(skip..),
+        }))
+    }
+}
+
+#[derive(Debug)]
+pub struct OutputLog {
+    state: Mutex<State>,
+    /// Woken when bytes are appended or the log closes.
+    appended: Notify,
+    /// Woken when a lossless reader advances or leaves.
+    consumed: Notify,
+}
+
+impl OutputLog {
+    /// `capacity` is clamped so that a single chunk always fits.
+    pub fn new(capacity: usize) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(State {
+                chunks: VecDeque::new(),
+                start: 0,
+                end: 0,
+                capacity: capacity.max(1),
+                closed: false,
+                next_reader: 0,
+                lossless: HashMap::new(),
+            }),
+            appended: Notify::new(),
+            consumed: Notify::new(),
+        })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn window(&self) -> Window {
+        let s = self.lock();
+        Window { start: s.start, end: s.end }
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.lock().closed
+    }
+
+    /// Appends `data`, waiting while lossless readers would lose bytes.
+    /// Chunks larger than the capacity are split.
+    pub async fn write(&self, stream: Stream, mut data: Bytes) {
+        while !data.is_empty() {
+            let take = data.len().min(self.lock().capacity);
+            let part = data.split_to(take);
+            self.write_part(stream, part).await;
+        }
+    }
+
+    async fn write_part(&self, stream: Stream, data: Bytes) {
+        loop {
+            let mut consumed = pin!(self.consumed.notified());
+            consumed.as_mut().enable();
+            {
+                let mut s = self.lock();
+                if s.closed {
+                    return;
+                }
+                if s.admits(data.len()) {
+                    let offset = s.end;
+                    s.end += data.len() as u64;
+                    s.chunks.push_back(Chunk { offset, stream, data });
+                    s.evict_to_capacity();
+                    drop(s);
+                    self.appended.notify_waiters();
+                    return;
+                }
+            }
+            consumed.await;
+        }
+    }
+
+    /// Marks the end of output. Pending and future writes are dropped.
+    pub fn close(&self) {
+        self.lock().closed = true;
+        self.appended.notify_waiters();
+        self.consumed.notify_waiters();
+    }
+
+    /// Creates a reader starting at `from` (clamped to the end of the log),
+    /// or at the oldest retained byte when `from` is `None`.
+    pub fn reader(self: &Arc<Self>, from: Option<u64>, lossless: bool) -> Reader {
+        let mut s = self.lock();
+        let cursor = from.map_or(s.start, |f| f.min(s.end));
+        let id = s.next_reader;
+        s.next_reader += 1;
+        if lossless {
+            s.lossless.insert(id, cursor);
+        }
+        Reader { log: Arc::clone(self), id, cursor, lossless }
+    }
+}
+
+#[derive(Debug)]
+pub struct Reader {
+    log: Arc<OutputLog>,
+    id: u64,
+    cursor: u64,
+    lossless: bool,
+}
+
+impl Reader {
+    pub fn cursor(&self) -> u64 {
+        self.cursor
+    }
+
+    /// Returns what is available now without waiting. `None` means caught up.
+    pub fn try_next(&mut self) -> Option<Item> {
+        let item = {
+            let mut s = self.log.lock();
+            let item = s.read_at(self.cursor)?;
+            self.cursor = match &item {
+                Item::Chunk(c) => c.end(),
+                Item::Gap { to, .. } => *to,
+            };
+            if self.lossless {
+                s.lossless.insert(self.id, self.cursor);
+            }
+            item
+        };
+        if self.lossless {
+            self.log.consumed.notify_waiters();
+        }
+        Some(item)
+    }
+
+    /// Waits for the next item. Returns `None` once the log is closed and
+    /// this reader has read everything.
+    pub async fn next(&mut self) -> Option<Item> {
+        let log = Arc::clone(&self.log);
+        loop {
+            let mut appended = pin!(log.appended.notified());
+            appended.as_mut().enable();
+            if let Some(item) = self.try_next() {
+                return Some(item);
+            }
+            if log.is_closed() {
+                return None;
+            }
+            appended.await;
+        }
+    }
+}
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        if self.lossless {
+            self.log.lock().lossless.remove(&self.id);
+            self.log.consumed.notify_waiters();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn chunk(offset: u64, stream: Stream, data: &'static [u8]) -> Item {
+        Item::Chunk(Chunk { offset, stream, data: Bytes::from_static(data) })
+    }
+
+    #[tokio::test]
+    async fn replays_interleaved_streams_in_write_order() {
+        let log = OutputLog::new(1024);
+        log.write(Stream::Stdout, Bytes::from_static(b"out1")).await;
+        log.write(Stream::Stderr, Bytes::from_static(b"err")).await;
+        log.write(Stream::Stdout, Bytes::from_static(b"out2")).await;
+        log.close();
+
+        let mut r = log.reader(None, false);
+        assert_eq!(r.next().await, Some(chunk(0, Stream::Stdout, b"out1")));
+        assert_eq!(r.next().await, Some(chunk(4, Stream::Stderr, b"err")));
+        assert_eq!(r.next().await, Some(chunk(7, Stream::Stdout, b"out2")));
+        assert_eq!(r.next().await, None);
+    }
+
+    #[tokio::test]
+    async fn resumes_mid_chunk_from_an_offset() {
+        let log = OutputLog::new(1024);
+        log.write(Stream::Stdout, Bytes::from_static(b"hello world")).await;
+        let mut r = log.reader(Some(6), false);
+        assert_eq!(r.try_next(), Some(chunk(6, Stream::Stdout, b"world")));
+        assert_eq!(r.try_next(), None);
+    }
+
+    #[tokio::test]
+    async fn detached_log_keeps_only_the_newest_bytes_and_reports_the_gap() {
+        let log = OutputLog::new(4);
+        log.write(Stream::Stdout, Bytes::from_static(b"abcdef")).await;
+        assert_eq!(log.window(), Window { start: 2, end: 6 });
+
+        let mut late = log.reader(Some(0), false);
+        assert_eq!(late.try_next(), Some(Item::Gap { from: 0, to: 2 }));
+        assert_eq!(late.try_next(), Some(chunk(2, Stream::Stdout, b"cd")));
+        assert_eq!(late.try_next(), Some(chunk(4, Stream::Stdout, b"ef")));
+    }
+
+    #[tokio::test]
+    async fn lossy_reader_that_falls_behind_sees_a_gap_and_never_blocks_the_writer() {
+        let log = OutputLog::new(4);
+        let mut r = log.reader(None, false);
+        log.write(Stream::Stdout, Bytes::from_static(b"abcd")).await;
+        log.write(Stream::Stdout, Bytes::from_static(b"ef")).await;
+        assert_eq!(r.try_next(), Some(Item::Gap { from: 0, to: 2 }));
+        assert_eq!(r.try_next(), Some(chunk(2, Stream::Stdout, b"cd")));
+        assert_eq!(r.try_next(), Some(chunk(4, Stream::Stdout, b"ef")));
+    }
+
+    #[tokio::test]
+    async fn lossless_reader_blocks_the_writer_until_it_reads() {
+        let log = OutputLog::new(4);
+        let mut r = log.reader(None, true);
+        log.write(Stream::Stdout, Bytes::from_static(b"abcd")).await;
+
+        let writer = {
+            let log = Arc::clone(&log);
+            tokio::spawn(async move { log.write(Stream::Stdout, Bytes::from_static(b"ef")).await })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!writer.is_finished(), "writer must wait for the lossless reader");
+        assert_eq!(log.window().end, 4);
+
+        assert_eq!(r.try_next(), Some(chunk(0, Stream::Stdout, b"abcd")));
+        writer.await.unwrap();
+        assert_eq!(r.try_next(), Some(chunk(4, Stream::Stdout, b"ef")));
+    }
+
+    #[tokio::test]
+    async fn dropping_a_lossless_reader_releases_the_writer() {
+        let log = OutputLog::new(2);
+        let r = log.reader(None, true);
+        log.write(Stream::Stdout, Bytes::from_static(b"ab")).await;
+        let writer = {
+            let log = Arc::clone(&log);
+            tokio::spawn(async move { log.write(Stream::Stdout, Bytes::from_static(b"cd")).await })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!writer.is_finished());
+        drop(r);
+        writer.await.unwrap();
+        assert_eq!(log.window(), Window { start: 2, end: 4 });
+    }
+
+    #[tokio::test]
+    async fn waiting_reader_wakes_on_write_and_on_close() {
+        let log = OutputLog::new(64);
+        let mut r = log.reader(None, false);
+        let reader = tokio::spawn(async move {
+            let first = r.next().await;
+            let second = r.next().await;
+            (first, second)
+        });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        log.write(Stream::Stderr, Bytes::from_static(b"x")).await;
+        log.close();
+        let (first, second) = reader.await.unwrap();
+        assert_eq!(first, Some(chunk(0, Stream::Stderr, b"x")));
+        assert_eq!(second, None);
+    }
+}
