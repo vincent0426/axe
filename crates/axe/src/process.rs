@@ -10,8 +10,8 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use rustix::fs::{OFlags, fcntl_setfl};
-use tokio::io::unix::AsyncFd;
 use tokio::io::AsyncWriteExt;
+use tokio::io::unix::AsyncFd;
 use tokio::net::unix::pipe;
 use tokio::sync::{Mutex as AsyncMutex, watch};
 
@@ -218,8 +218,7 @@ impl Process {
             match &self.pidfd {
                 // SAFETY: pidfd_send_signal with a null siginfo.
                 Some(fd) => unsafe {
-                    libc::syscall(libc::SYS_pidfd_send_signal, fd.as_raw_fd(), signal, std::ptr::null::<u8>(), 0)
-                        as i32
+                    libc::syscall(libc::SYS_pidfd_send_signal, fd.as_raw_fd(), signal, std::ptr::null::<u8>(), 0) as i32
                 },
                 None => unsafe { libc::kill(self.pid, signal) },
             }
@@ -244,10 +243,10 @@ impl Process {
     /// Kills the whole process tree: the cgroup when there is one, otherwise
     /// the process group plus every descendant still reachable through /proc.
     pub fn kill_tree(&self) {
-        if let Some(cg) = &self.cgroup {
-            if cg.kill().is_ok() {
-                return;
-            }
+        if let Some(cg) = &self.cgroup
+            && cg.kill().is_ok()
+        {
+            return;
         }
         let mut tree = Vec::new();
         if matches!(self.status(), Status::Running) {
@@ -356,21 +355,17 @@ pub(crate) fn launch(
     // prepared before fork.
     unsafe {
         cmd.pre_exec(move || {
-            if pty {
-                if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
-                    return Err(io::Error::last_os_error());
-                }
+            if pty && (libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0) {
+                return Err(io::Error::last_os_error());
             }
-            if let Some(fd) = cgroup_procs_raw {
-                if libc::write(fd, b"0".as_ptr().cast(), 1) < 0 {
-                    return Err(io::Error::last_os_error());
-                }
+            if let Some(fd) = cgroup_procs_raw
+                && libc::write(fd, b"0".as_ptr().cast(), 1) < 0
+            {
+                return Err(io::Error::last_os_error());
             }
             for &(resource, value) in &rlimits {
-                let lim = libc::rlimit { rlim_cur: value, rlim_max: value };
-                if libc::setrlimit(resource, &lim) < 0 {
-                    return Err(io::Error::last_os_error());
-                }
+                let lim = rustix::process::Rlimit { current: Some(value), maximum: Some(value) };
+                rustix::process::setrlimit(resource, lim)?;
             }
             Ok(())
         });
@@ -418,17 +413,17 @@ fn spawn_error(program: &str, e: io::Error) -> Error {
     }
 }
 
-fn rlimits(limits: &Limits, cgroup: bool) -> Vec<(libc::__rlimit_resource_t, libc::rlim_t)> {
+fn rlimits(limits: &Limits, cgroup: bool) -> Vec<(rustix::process::Resource, u64)> {
     let mut out = Vec::new();
     if let Some(n) = limits.open_files {
-        out.push((libc::RLIMIT_NOFILE, n));
+        out.push((rustix::process::Resource::Nofile, n));
     }
     if !cgroup {
         if let Some(m) = limits.memory_bytes {
-            out.push((libc::RLIMIT_AS, m));
+            out.push((rustix::process::Resource::As, m));
         }
         if let Some(t) = limits.max_tasks {
-            out.push((libc::RLIMIT_NPROC, t as u64));
+            out.push((rustix::process::Resource::Nproc, t as u64));
         }
     }
     out
@@ -481,12 +476,9 @@ fn open_pty(size: Option<WinSize>) -> Result<(OwnedFd, OwnedFd)> {
     grantpt(&master).context(|| "grantpt".into())?;
     unlockpt(&master).context(|| "unlockpt".into())?;
     let name = ptsname(&master, Vec::new()).context(|| "ptsname".into())?;
-    let slave = rustix::fs::open(
-        name.as_c_str(),
-        OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC,
-        rustix::fs::Mode::empty(),
-    )
-    .context(|| "open pty slave".into())?;
+    let slave =
+        rustix::fs::open(name.as_c_str(), OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC, rustix::fs::Mode::empty())
+            .context(|| "open pty slave".into())?;
     if let Some(s) = size {
         let ws = rustix::termios::Winsize { ws_col: s.cols, ws_row: s.rows, ws_xpixel: 0, ws_ypixel: 0 };
         rustix::termios::tcsetwinsize(&master, ws).context(|| "set pty size".into())?;
@@ -537,10 +529,7 @@ async fn monitor(
     }
     .expect("reaper outlives every child");
 
-    let drained = tokio::time::timeout(config.drain_grace, async {
-        while pumps.join_next().await.is_some() {}
-    })
-    .await;
+    let drained = tokio::time::timeout(config.drain_grace, async { while pumps.join_next().await.is_some() {} }).await;
     if drained.is_err() {
         pumps.abort_all();
     }
@@ -600,9 +589,11 @@ async fn pump_pipe(rx: pipe::Receiver, stream: Stream, log: Arc<OutputLog>, chun
 async fn pump_pty(master: Arc<AsyncFd<OwnedFd>>, log: Arc<OutputLog>, chunk: usize) {
     loop {
         let Ok(mut guard) = master.readable().await else { return };
-        let read = guard.try_io(|fd| match read_chunk(chunk, |buf| rustix::io::read(fd.get_ref().as_fd(), buf).map_err(io::Error::from)) {
-            None => Ok(None),
-            Some(r) => r.map(Some),
+        let read = guard.try_io(|fd| {
+            match read_chunk(chunk, |buf| rustix::io::read(fd.get_ref().as_fd(), buf).map_err(io::Error::from)) {
+                None => Ok(None),
+                Some(r) => r.map(Some),
+            }
         });
         match read {
             Ok(Ok(Some(data))) => log.write(Stream::Stdout, data).await,
