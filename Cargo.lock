@@ -652,6 +652,19 @@ dependencies = [
 [[package]]
 name = "axectl"
 version = "0.1.0"
+dependencies = [
+ "bytes",
+ "clap",
+ "futures",
+ "humantime",
+ "axe-proto",
+ "libc",
+ "prost-types",
+ "rustix",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+]
 
 [[package]]
 name = "axed"

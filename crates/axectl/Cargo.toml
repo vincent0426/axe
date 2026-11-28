@@ -1,8 +1,20 @@
 [package]
 name = "axectl"
+description = "Command-line client for axed"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+bytes.workspace = true
+clap.workspace = true
+futures.workspace = true
+humantime = "2"
+axe-proto.workspace = true
+libc.workspace = true
+prost-types.workspace = true
+rustix = { workspace = true, features = ["termios", "stdio"] }
+tokio = { workspace = true, features = ["io-std"] }
+tokio-stream = "0.1"
+tonic.workspace = true
