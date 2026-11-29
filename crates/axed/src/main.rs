@@ -248,6 +248,13 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     for l in &listens {
         acceptors.push((l, l.endpoint.bind().await.map_err(|e| format!("listen {}: {e}", l.endpoint))?));
     }
+    let rest_listener = match args.agent_sandbox {
+        true => {
+            let rest_addr = SocketAddr::new(args.listen_host, args.rest_port);
+            Some(TcpListener::bind(rest_addr).await.map_err(|e| format!("listen rest {rest_addr}: {e}"))?)
+        }
+        false => None,
+    };
     let mut servers = tokio::task::JoinSet::new();
     let mut endpoints = Vec::new();
     for (l, acceptor) in acceptors {
@@ -256,9 +263,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         servers.spawn(router.serve_with_incoming_shutdown(acceptor.incoming(), wait_for(shutdown_rx.clone())));
         endpoints.push(l.endpoint.to_string());
     }
-    let mut rest_task = if args.agent_sandbox {
-        let rest_addr = SocketAddr::new(args.listen_host, args.rest_port);
-        let rest_listener = TcpListener::bind(rest_addr).await.map_err(|e| format!("listen rest {rest_addr}: {e}"))?;
+    let mut rest_task = if let Some(rest_listener) = rest_listener {
         endpoints.push(format!("rest://{}", rest_listener.local_addr()?));
         Some(tokio::spawn(agent_sandbox::rest::serve(
             rest_listener,
