@@ -1,23 +1,24 @@
 # AXE
 
-Lightweight, durable execution infrastructure for sandboxes.
+Lightweight, durable execution infrastructure for Linux sandboxes.
 
-AXE runs inside an already-isolated environment, such as a container, a gVisor or Kata pod, or a microVM. It manages what happens there: it launches processes with pipes or a PTY, keeps their output replayable after clients disconnect, reaps orphans as PID 1, applies limits, and confines file access to a root directory. Isolation stays the job of the runtime around it.
+Every sandbox platform runs an agent inside the sandbox to start processes, stream their output, move files and watch directories: E2B's `envd`, the Kata agent, microsandbox's `agentd`, OpenSandbox's `execd`, Kubernetes Agent Sandbox's `sandboxd`, Agent Substrate's guest. Each reimplements the same core, and each gets different parts of it wrong. AXE is that core, built once: an embeddable Rust library and a small daemon that any sandbox provider can drop in, whatever does the isolation.
 
-`axed` is a drop-in replacement for `sandboxd`, the runtime daemon of [Kubernetes Agent Sandbox](https://github.com/kubernetes-sigs/agent-sandbox). It takes the same flags, listens on the same ports and speaks the same wire protocol, so existing Go, Python and TypeScript SDKs work without changes. On top of that it adds detached sessions: processes that outlive the client that started them, with output you can replay from any byte offset.
+AXE does not provision, isolate, schedule or orchestrate sandboxes. It runs inside one that already exists, a container, a gVisor sandbox, or a Kata or Firecracker microVM, and leaves those jobs to the platform around it.
 
-## What you get over sandboxd
+## What it does
 
-- **Processes survive disconnects.** `axe.v1.Sessions.Spawn` starts a process that keeps running when the client goes away. Any client can attach later, replay retained output from an offset, and detach again. `process.v1.Start` keeps sandboxd's behavior, where the stream owns the process.
-- **Output is never silently lost.** Attached readers apply backpressure to the process. Readers that opt out of backpressure get an explicit gap event naming the bytes they missed.
-- **Race-free path confinement.** Paths are resolved one component at a time against held directory descriptors, so swapping a directory for a symlink mid-request cannot redirect a write outside the root.
-- **Crash-safe uploads.** Writes land in an unnamed temporary file that is linked into place on commit. Readers never see partial files and aborted uploads leave nothing behind.
-- **Whole-tree limits and accounting.** With a delegated cgroup v2 subtree, every process gets its own cgroup for `cgroup.kill`, memory, CPU and task limits, and CPU and peak-memory accounting. Without one, AXE falls back to process groups and rlimits.
-- **A bounded daemon.** Unary `Execute` caps buffered output, and idle processes hold no output buffers.
+- **Processes outlive their clients.** A process started through AXE keeps running when the client disconnects, which on snapshot-based platforms happens on every suspend. Its output stays in a bounded log addressed by byte offset, so a client reattaches and continues from the last byte it saw, or learns exactly which bytes were evicted.
+- **Output is never silently lost.** Attached readers apply backpressure to the process; readers that opt out get explicit gap events. None of the surveyed agents offer both bounded replay and lossless backpressure.
+- **Retries are safe.** Process ids are opaque and never reused. A start retried with the same request id returns the first process, and a stdin write that names its offset is acknowledged, not repeated, when retried.
+- **Checkpoint/restore is a normal event.** AXE detects resumes from clock behavior, counts them in a generation number, and measures timeouts in running time, so a sandbox that sleeps for an hour does not wake up to kill its jobs. It can freeze every process tree as a quiesce point and take clock and entropy updates after a restore.
+- **Files are confined without races.** Paths resolve one component at a time against held directory descriptors, so a symlink swapped in by sandboxed code cannot redirect an operation outside the root. Uploads are invisible until committed, and an interrupted upload leaves nothing behind.
+- **Resources are bounded.** Output memory has a global budget and the process table a cap. With a delegated cgroup v2 subtree every process tree gets its own cgroup for `cgroup.kill`, hard memory, CPU and task limits, OOM detection and accounting; without one AXE falls back to process groups and rlimits.
+- **It speaks your transport.** One daemon serves the same API over TCP, Unix sockets, vsock and inherited descriptors at once, each with its own authentication policy.
 
-## Measured against sandboxd
+## Measured
 
-[bench/RESULTS.md](bench/RESULTS.md) compares axed with upstream sandboxd, both as production builds in identical pinned containers. Each figure is the median of 7 alternating runs, and every result was verified:
+Against upstream sandboxd, both as production builds in identical pinned containers. Each figure is the median of 7 alternating runs with every result verified ([bench/RESULTS.md](bench/RESULTS.md)):
 
 | | axed | sandboxd |
 | --- | --- | --- |
@@ -29,76 +30,100 @@ AXE runs inside an already-isolated environment, such as a container, a gVisor o
 | Daemon CPU per GiB streamed | 0.65 s | 2.04 s |
 | Binary size | 3.7 MB | 37.9 MB |
 
-The upstream Go and Python SDKs pass their full conformance suites against axed unmodified (`conformance/`).
+## Where it runs
 
-[docs/design.md](docs/design.md) explains these decisions and what AXE leaves out on purpose. [docs/compatibility.md](docs/compatibility.md) lists every intentional difference from sandboxd.
+| Platform | Status | Evidence |
+| --- | --- | --- |
+| Linux containers (runc) | Tested | Unit, integration and SDK conformance suites |
+| gVisor | Tested, including checkpoint/restore | `portability/gvisor.sh`, `portability/gvisor-checkpoint.sh` |
+| Kata Containers, Firecracker | vsock transport tested on loopback; not yet run inside a real microVM | `crates/axed/tests/daemon.rs` |
+| Kubernetes Agent Sandbox | Drop-in for sandboxd; upstream Go and Python SDKs pass unmodified | `conformance/` |
+
+[docs/portability.md](docs/portability.md) covers each platform in detail, including Agent Substrate.
 
 ## Layout
 
-- `crates/axe` is the embeddable engine library: supervisor, output log, reaper, confined filesystem, watcher, cgroups. It has no network code.
-- `crates/axe-proto` holds the protocols. `proto/process` and `proto/watcher` are copied unchanged from agent-sandbox; `proto/axe/v1/axe.proto` is the session API.
-- `crates/axed` is the daemon.
+- `crates/axe` is the engine: supervisor, output log, reaper, lifecycle, confined filesystem, watcher, cgroups. It knows nothing about networks or protocols, and can be embedded directly.
+- `crates/axe-proto` holds the protocols: `proto/axe/v1` is AXE's native API, and `proto/process` and `proto/watcher` are the Agent Sandbox protos, copied unchanged.
+- `crates/axed` is the daemon. `native/` serves `axe.v1`; `adapters/agent_sandbox/` is a thin translation of the sandboxd API onto the engine.
 - `crates/axectl` is the CLI.
 
 AXE targets Linux. On other systems, build and test inside the dev container with `scripts/dev`.
 
+## The native API
+
+`axe.v1` has three gRPC services; see [proto/axe/v1/axe.proto](proto/axe/v1/axe.proto).
+
+- `Processes`: Start, Run, Exec, Attach, Wait, Get, List, WriteInput, StreamInput, Signal, Resize, Remove.
+- `Files`: Stat, List, MakeDir, Move, Copy, Remove, Read, Write, Watch.
+- `System`: Health, Info, Configure, Freeze.
+
 ## Run it
 
-Build the image, which holds static `axed` and `axectl` binaries on a scratch base:
+Build the image, which holds static `axed` and `axectl` binaries on a scratch base, small enough to copy into any image:
 
 ```sh
 docker build -t axe .
-docker run --rm -p 8080:8080 -p 9090:9090 axe --root-dir /workspace
+docker run --rm -p 9090:9090 axe --root-dir /workspace --agent-sandbox=false
 ```
-
-To add AXE to an existing image, copy the static binary and make it the entrypoint:
 
 ```dockerfile
 COPY --from=axe /axed /usr/local/bin/axed
-ENTRYPOINT ["/usr/local/bin/axed"]
+ENTRYPOINT ["/usr/local/bin/axed", "--listen", "vsock://any:1024?auth=none"]
 ```
 
 Then drive it with `axectl`:
 
 ```sh
-axectl run -l job=build -- make -j8      # prints the process id, e.g. 1
-axectl logs -f 1                         # replay and follow; Ctrl-C leaves it running
-axectl attach --from 4096 1              # resume from a byte offset
-axectl run -t -a -- bash                 # interactive shell; Ctrl-P Ctrl-Q detaches
-axectl exec -- ls -la                    # tied to this client, like process.v1 Start
-axectl ps -l job=build
-axectl kill -s INT 1
-axectl rm 1
+axectl run --name build -l job=ci -- make -j8   # prints the process id
+axectl logs -f build                            # replay and follow; Ctrl-C leaves it running
+axectl attach --from 4096 build                 # resume from a byte offset
+axectl run -t -a -- bash                        # interactive shell; Ctrl-P Ctrl-Q detaches
+axectl exec -- ls -la                           # tied to this client
+axectl wait build                               # exits with the process's status
+axectl ps -l job=ci
+axectl watch -r src
+axectl freeze                                   # quiesce before a snapshot; --thaw after
+axectl info
 ```
 
-`axectl` reads `AXE_ADDR` (default `http://127.0.0.1:9090`) and `AXE_TOKEN`.
+`axectl` reads `AXE_ADDR` (default `http://127.0.0.1:9090`; also `unix:///path` and `vsock://cid:port`) and `AXE_TOKEN`.
 
 ## Configuration
 
-Every sandboxd flag is accepted with the same meaning: `--listen-host`, `--grpc-port`, `--rest-port`, `--root-dir`, `--metadata-env-prefix`, `--shutdown-timeout`, `--stream-chunk-size`, the `--execute-*` limit flags, `--auth-token-sha256` and `--auth-token-file`. AXE adds these:
-
 | Flag | Default | Meaning |
 | --- | --- | --- |
+| `--listen` | `tcp://LISTEN_HOST:GRPC_PORT` | Native API endpoint: `tcp://host:port`, `unix:///path`, `vsock://cid:port` (`any` for the cid) or `fd://N`. Append `?auth=none` to skip the token on a non-TCP channel that is itself the trust boundary. Repeatable. |
+| `--root-dir` | `/workspace` | Directory that file operations and working directories are confined to. |
+| `--auth-token-file`, `--auth-token-sha256` | none | Bearer token required on every call. axed holds only its SHA-256 digest. |
 | `--cgroups` | `auto` | `auto` uses cgroups when axed owns a writable cgroup v2 subtree, `off` never does, `required` refuses to start without them. |
 | `--retain-bytes` | `1048576` | Output retained per process when the client does not choose. |
 | `--max-retain-bytes` | `67108864` | Largest retention a client may request. |
-| `--max-finished` | `256` | Finished detached processes kept for reattach before the oldest is forgotten. |
-| `--output-budget-bytes` | `268435456` | Ceiling on output retained across all processes. A spawn evicts the oldest finished records to fit and fails with `RESOURCE_EXHAUSTED` when running processes fill it. |
+| `--output-budget-bytes` | `268435456` | Ceiling on output retained across all processes. A start evicts the oldest finished records to fit and fails with `RESOURCE_EXHAUSTED` when running processes fill it. |
 | `--max-processes` | `1024` | Most processes tracked at once, running or finished. |
-| `--log-format` | `json` | `json` or `text`. Set the level with `AXE_LOG`, for example `AXE_LOG=debug`. |
+| `--max-finished` | `256` | Finished processes kept for reattach before the oldest is forgotten. |
+| `--on-sigterm` | `shutdown` | `stay` keeps running and reports `eviction_pending`, so the platform can suspend the sandbox instead of losing it. SIGINT always shuts down. |
+| `--agent-sandbox` | `true` | Serve the Kubernetes Agent Sandbox API: its gRPC services on every listener and its REST API on `--rest-port`. |
+| `--log-format` | `json` | `json` or `text`. Set the level with `AXE_LOG`. |
+
+With `--agent-sandbox`, every sandboxd flag is accepted with the same meaning (`--grpc-port`, `--rest-port`, `--listen-host`, `--metadata-env-prefix`, `--shutdown-timeout`, `--stream-chunk-size`, the `--execute-*` limits). [docs/compatibility.md](docs/compatibility.md) lists every intentional difference from sandboxd.
 
 ## Security model
 
-axed binds `0.0.0.0` by default, like sandboxd, and does not terminate TLS. Restrict access with NetworkPolicy, a service mesh or `--listen-host=127.0.0.1`, and set a bearer token with `--auth-token-file`. The token is required on every call except `GET /v1/health`; axed holds only its SHA-256 digest. Code inside the sandbox can reach `/v1/metadata`, so it exposes only `SANDBOX_`-prefixed variables and drops names that look like credentials.
+AXE is not an isolation boundary; the sandbox around it is. Within that boundary it assumes the code it runs is untrusted. Path resolution cannot be redirected outside the root, and resource use is bounded. TCP listeners always require the bearer token when one is configured. axed does not terminate TLS, so put it behind pod isolation, NetworkPolicy or a mesh, or use vsock or a Unix socket. With the Agent Sandbox adapter, sandboxed code can read `/v1/metadata`, so it exposes only `SANDBOX_`-prefixed variables and drops names that look like credentials.
 
 ## Development
 
 ```sh
 scripts/dev cargo test --workspace     # Linux container via Docker
-conformance/run-go.sh                  # upstream Go SDK against a live axed
-conformance/run-python.sh              # upstream Python SDK against a live axed
+conformance/run-go.sh                  # upstream Agent Sandbox Go SDK against axed
+conformance/run-python.sh              # upstream Agent Sandbox Python SDK against axed
+portability/gvisor.sh                  # engine and daemon under gVisor
+portability/gvisor-checkpoint.sh       # gVisor checkpoint/restore end to end
 bench/run.sh                           # comparative benchmark against sandboxd
 ```
+
+[docs/design.md](docs/design.md) explains the design and what AXE leaves out on purpose.
 
 ## License
 

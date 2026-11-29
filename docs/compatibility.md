@@ -1,6 +1,6 @@
 # Compatibility with sandboxd
 
-axed implements the Agent Sandbox runtime API as defined by `packages/sandboxd` in kubernetes-sigs/agent-sandbox. The protos in `proto/process` and `proto/watcher` are copied unchanged. This page lists every place where axed intentionally behaves differently. Anything not listed here is a bug.
+axed's Agent Sandbox adapter (`crates/axed/src/adapters/agent_sandbox`, on by default, off with `--agent-sandbox=false`) implements the Kubernetes Agent Sandbox runtime API as defined by `packages/sandboxd` in kubernetes-sigs/agent-sandbox. The protos in `proto/process` and `proto/watcher` are copied unchanged, and the upstream Go and Python SDKs pass their conformance suites unmodified (`conformance/`). This page lists every place where axed intentionally behaves differently. Anything not listed here is a bug.
 
 ## Processes
 
@@ -32,5 +32,5 @@ axed implements the Agent Sandbox runtime API as defined by `packages/sandboxd` 
 
 ## Additions
 
-- `axe.v1.Sessions` serves detached processes on the gRPC port. Process ids are shared with `process.v1`, so `WriteStdin`, `SendSignal` and `ResizeTTY` work on detached processes.
-- `--cgroups`, `--retain-bytes`, `--max-retain-bytes`, `--max-finished` and `--log-format` are new flags.
+- axed also serves AXE's native API, `axe.v1`, on every listener. It is a separate API with its own process ids; the adapter's integer ids address the same processes only through the adapter's own RPCs.
+- New flags: `--listen`, `--agent-sandbox`, `--on-sigterm`, `--cgroups`, `--retain-bytes`, `--max-retain-bytes`, `--max-finished`, `--output-budget-bytes`, `--max-processes` and `--log-format`. `--rest-port 0` lets the kernel pick a port.
