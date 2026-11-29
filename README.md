@@ -39,7 +39,7 @@ Against upstream sandboxd, both as static production builds in one pinned contai
 | REST PUT of 64 MiB | 55.4 ms | 46.1 ms |
 | Binary size | 6.1 MB | 40.5 MB |
 
-Downloads go out with `sendfile`, as Go's do, so file reads tie. Uploads still trail: every byte crosses userspace on its way from the socket to the file, in both daemons, and axed's path costs more CPU per byte.
+Downloads go out with `sendfile`, as Go's do, so file reads tie. The upload row predates a fix: in run 46315448911 a 64 MiB upload took 58.0 ms on axed against 63.9 ms on sandboxd (p = 0.10) with less daemon CPU, after a profile found axed's upload path making hyper allocate a fresh buffer for every read ([bench/RESULTS.md](bench/RESULTS.md)).
 
 ## Where it runs
 
