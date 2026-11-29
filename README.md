@@ -1,99 +1,123 @@
+<div align="center">
+
 # AXE
 
-**AXE, the Agent Execution Engine, runs and supervises processes and files inside agent sandboxes.** It starts processes and keeps them running, streams and replays their output, gives them terminals, moves and watches files, and bounds what all of it costs.
+**The Agent Execution Engine: runs processes and files inside agent sandboxes.**
 
-Every agent platform ships its own version of this layer: E2B's `envd`, the Kata agent, Kubernetes Agent Sandbox's `sandboxd`, Agent Substrate's guest. AXE is one implementation that any of them can adopt. It does not provision, isolate or schedule sandboxes; it runs inside whatever does.
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
-## Highlights
+[Quickstart](#quickstart) · [Design](docs/design.md) · [Configuration](docs/configuration.md) · [Benchmark](bench/RESULTS.md) · [Security](SECURITY.md)
 
-- **Drop-in for sandboxd.** Swap the image in an Agent Sandbox template and change nothing else. The upstream Go, Python and TypeScript SDKs pass unmodified.
-- **Small.** 4.6 MiB of memory at idle against sandboxd's 30 MiB, and 17 KiB per tracked process against 49 KiB.
-- **Processes outlive their clients.** Output is kept in a bounded log addressed by byte offset, so a client that reconnects, for example after a snapshot restore, continues from the last byte it saw.
-- **Snapshot-aware.** Resumes are detected, and timeouts count running time, so a sandbox suspended for an hour does not wake up to kill its jobs.
-- **Safe with untrusted code.** Paths cannot be redirected outside the root, uploads are invisible until complete, and memory, processes and connections are all bounded.
-- **One engine, many deployments.** `crates/axe` is a library with no network code. `axed` serves it over TCP, Unix sockets, vsock or inherited descriptors.
+</div>
 
-## Quick start
+## What is AXE?
 
-Replace sandboxd: build the image and use it wherever a template names sandboxd's.
+Every sandbox platform for AI agents needs a component inside the sandbox that runs commands, streams their output, and reads and writes files for the agent outside. Each platform writes its own: E2B has `envd`, Kubernetes Agent Sandbox has `sandboxd`, Agent Substrate has its guest, and Kata has its agent.
+
+AXE is that component, built once for any platform to adopt. It keeps processes running when clients disconnect, replays their output from any point, survives snapshot and restore, and confines file access so untrusted code cannot escape the workspace. It does this in a few megabytes of memory.
+
+> [!NOTE]
+> **Scope:** AXE runs *inside* a sandbox. It does not create, isolate or schedule sandboxes. Containers, gVisor, Firecracker or Kata provide the isolation, and AXE runs in whatever they provide.
+
+## How it works
+
+- **An engine library.** `crates/axe` supervises processes, keeps their output, confines file access and applies resource limits. It has no network code, so you can link it into your own agent.
+- **A daemon.** `axed` serves the engine over gRPC and REST, on TCP, Unix sockets or vsock. It is usually the sandbox's first process.
+- **Adapters for existing protocols.** `axed` speaks Kubernetes Agent Sandbox's and Agent Substrate's APIs, so their existing clients work without changes.
+
+## Why AXE
+
+- **Drop-in for sandboxd.** Replace the image in an Agent Sandbox template and change nothing else. The official Go, Python and TypeScript SDKs work unmodified.
+- **Processes outlive their clients.** A client that reconnects, for example after a snapshot restore, picks up output from the last byte it saw.
+- **Snapshot-aware.** AXE notices when the sandbox was suspended, and timeouts count only running time, so a sandbox paused for an hour does not wake up and kill its jobs.
+- **Safe with untrusted code.** File paths cannot be redirected outside the workspace, uploads appear only when complete, and memory, processes and connections are all capped.
+- **Small.** About 5 MiB of memory at idle, a sixth of sandboxd's, and a 6 MB static binary.
+
+## Quickstart
+
+### Replace sandboxd
+
+Build the image and use it wherever an Agent Sandbox template names sandboxd's image:
 
 ```sh
 docker build -t axe .
 docker run --rm -p 8080:8080 -p 9090:9090 axe
 ```
 
-The image matches sandboxd's (Debian base, user 1000, `/workspace`, ports 8080 and 9090, and `/usr/local/bin/sandboxd`), so both of upstream's deployment templates work unchanged.
+The image has the same layout as sandboxd's: Debian base, user 1000, `/workspace`, ports 8080 and 9090, and the binary at `/usr/local/bin/sandboxd`. Both of upstream's deployment templates work unchanged.
 
-Or copy the static binaries into any image, such as a microVM's root filesystem:
+### Run it anywhere
+
+The `static` image holds just the `axed` daemon and the `axectl` CLI, ready to copy into any image or microVM root filesystem:
+
+```sh
+docker build --target static -t axe:static .
+```
 
 ```dockerfile
 COPY --from=axe:static /axed /axectl /usr/local/bin/
 ENTRYPOINT ["/usr/local/bin/axed", "--listen", "vsock://any:1024?auth=none"]
 ```
 
-Build that image with `docker build --target static -t axe:static .`, then drive the daemon with `axectl`:
+Then drive it with `axectl`:
 
 ```sh
-axectl run --name build -- make -j8    # start detached
-axectl logs -f build                   # replay and follow; Ctrl-C leaves it running
-axectl run -t -a -- bash               # interactive shell
+axectl run --name build -- make -j8    # start a process that keeps running
+axectl logs -f build                   # replay its output and follow it
+axectl run -t -a -- bash               # open an interactive shell
 ```
 
 ## Performance
 
-Against upstream sandboxd on a GitHub Actions runner, both as static production builds, median of 5 alternating runs ([method and details](bench/RESULTS.md)):
+Compared with sandboxd, both built for production and run on the same machine:
 
-| | axed | sandboxd |
+| | AXE | sandboxd |
 | --- | --- | --- |
 | Memory at idle | 4.6 MiB | 30.4 MiB |
-| Memory per tracked process | 17.0 KiB | 49.1 KiB |
 | Threads with 100 processes running | 5 | 105 |
 | Startup | 2.8 ms | 11.5 ms |
-| `Execute` latency, median / p99 | 0.41 / 0.60 ms | 0.56 / 1.43 ms |
-| `Execute` throughput, 16 clients | 3,896/s | 3,293/s |
-| Output streaming, 4 streams | 1,531 MB/s | 760 MB/s |
+| Command latency, 99th percentile | 0.60 ms | 1.43 ms |
+| Output streaming, 4 streams | 1.5 GB/s | 0.76 GB/s |
 | 64 MiB download | 12.8 ms | 12.8 ms |
 | 64 MiB upload | 39.7 ms | 28.8 ms |
-| Binary size | 6.1 MB | 40.5 MB |
 
-## Where it runs
+sandboxd is still faster at uploads. [The benchmark write-up](bench/RESULTS.md) explains how these were measured and why.
 
-| Platform | Status | Test |
-| --- | --- | --- |
-| Linux containers | Tested | `scripts/dev cargo test --workspace` |
-| Kubernetes Agent Sandbox | Drop-in for sandboxd | `tests/run.sh kind`, `go`, `python` |
-| Agent Substrate | Drop-in guest (`--agent-substrate`) | `tests/run.sh substrate` |
-| gVisor | Tested, with checkpoint and restore | `tests/run.sh gvisor`, `gvisor-checkpoint` |
-| Firecracker | Tested as PID 1 over vsock, with snapshot and restore | `tests/run.sh firecracker` |
-| Kata Containers | TBD | |
+## Platform support
 
-[docs/portability.md](docs/portability.md) has the details for each platform.
+| Platform | Status |
+| --- | --- |
+| Linux containers | Supported |
+| Kubernetes Agent Sandbox | Supported, as a drop-in for sandboxd |
+| Agent Substrate | Supported, as a drop-in guest |
+| gVisor | Supported, including checkpoint and restore |
+| Firecracker | Supported, including snapshot and restore |
+| Kata Containers | Not tested yet |
+
+[Portability](docs/portability.md) covers what AXE needs from each platform.
 
 ## Documentation
 
-- [Configuration](docs/configuration.md): flags, sizes and `axectl`.
-- [Design](docs/design.md): how the engine works and what it leaves out on purpose.
-- [Compatibility with sandboxd](docs/compatibility.md): every intentional difference.
-- [Portability](docs/portability.md): what AXE needs from Linux, platform by platform.
-- [Benchmark](bench/RESULTS.md): method, results and experiments.
-- [Native API](proto/axe/v1/axe.proto): the `axe.v1` gRPC services.
-
-## Security
-
-AXE is not an isolation boundary; the sandbox around it is. Inside that boundary it treats the code it runs as untrusted. TCP listeners require the bearer token when one is configured. axed does not terminate TLS, so keep it behind pod isolation, a NetworkPolicy or a mesh, or use vsock or a Unix socket.
+- [Design](docs/design.md): how AXE works, and what it leaves out on purpose.
+- [Configuration](docs/configuration.md): every flag, and the `axectl` commands.
+- [Compatibility with sandboxd](docs/compatibility.md): every place AXE behaves differently.
+- [Portability](docs/portability.md): platform requirements and test coverage.
+- [Benchmark](bench/RESULTS.md): method, results and the experiments behind them.
+- [Native API](proto/axe/v1/axe.proto): AXE's own gRPC services.
 
 ## Development
 
-AXE targets Linux. `scripts/dev` runs any command in a Linux container, so it works from macOS too.
+AXE targets Linux. `scripts/dev` runs any command in a Linux container, so development also works on macOS.
 
 ```sh
 scripts/dev cargo test --workspace   # unit and integration tests
-tests/run.sh <suite>                 # end-to-end suites; run without a suite to list them
-bench/run.sh                         # benchmark against sandboxd
+tests/run.sh                         # list the end-to-end suites
 ```
 
-CI runs only when started by hand: `gh workflow run ci` for the tests, and `gh workflow run bench` for the benchmark.
+## Security
+
+AXE is not an isolation boundary; the sandbox around it is. To report a vulnerability, see [SECURITY.md](SECURITY.md).
 
 ## License
 
-[Apache License 2.0](LICENSE). The protos under `proto/process` and `proto/watcher` are copyright The Kubernetes Authors, and `proto/ateenv` is copyright Google LLC, both under the same license.
+AXE is licensed under the [Apache License 2.0](LICENSE). The protocol definitions in `proto/process` and `proto/watcher` are copyright The Kubernetes Authors, and `proto/ateenv` is copyright Google LLC, under the same license.
