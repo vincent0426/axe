@@ -334,14 +334,18 @@ impl Process {
     }
 }
 
-fn collect_descendants(pid: i32, out: &mut Vec<i32>) {
-    let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else { return };
-    for task in tasks.flatten() {
-        let Ok(children) = std::fs::read_to_string(task.path().join("children")) else { continue };
-        for child in children.split_whitespace().filter_map(|c| c.parse::<i32>().ok()) {
-            if !out.contains(&child) {
-                out.push(child);
-                collect_descendants(child, out);
+fn collect_descendants(root: i32, out: &mut Vec<i32>) {
+    let mut seen = std::collections::HashSet::new();
+    let mut pending = vec![root];
+    while let Some(pid) = pending.pop() {
+        let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else { continue };
+        for task in tasks.flatten() {
+            let Ok(children) = std::fs::read_to_string(task.path().join("children")) else { continue };
+            for child in children.split_whitespace().filter_map(|c| c.parse::<i32>().ok()) {
+                if seen.insert(child) {
+                    out.push(child);
+                    pending.push(child);
+                }
             }
         }
     }
