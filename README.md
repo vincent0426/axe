@@ -22,20 +22,22 @@ AXE does not provision, isolate, schedule or orchestrate. Whatever does those jo
 
 ## Measured
 
-Against upstream sandboxd, both as static production builds in one pinned container image, on a GitHub Actions runner (x86_64, 2 vCPUs: one for the daemon, one for the load generator; run 46255421621). Each figure is the median of 5 alternating runs; every run had zero errors and verified output, and every row below except REST GET separates the two daemons in all 5 runs (exact Mann-Whitney p = 0.008). Runners vary in hardware between jobs, so compare the columns, not these numbers with another run ([bench/RESULTS.md](bench/RESULTS.md)):
+Against upstream sandboxd, both as static production builds in one pinned container image, on a GitHub Actions runner (x86_64, 2 vCPUs: one for the daemon, one for the load generator; run 46307028683). Each figure is the median of 5 alternating runs; every run had zero errors and verified output, and every row below except REST GET separates the two daemons in all 5 runs (exact Mann-Whitney p = 0.008). Runners vary in hardware between jobs, so compare the columns, not these numbers with another run ([bench/RESULTS.md](bench/RESULTS.md)):
 
 | | axed | sandboxd |
 | --- | --- | --- |
-| Idle memory (RSS) | 4.4 MiB | 30.1 MiB |
-| Memory per tracked process | 17.3 KiB | 50.2 KiB |
-| Startup to healthy | 2.7 ms | 12.5 ms |
-| Unary `Execute` p50 / p99 | 0.48 / 0.59 ms | 0.55 / 1.59 ms |
-| Daemon CPU per `Execute` | 140 µs | 240 µs |
-| `Execute` throughput, 16 concurrent clients | 2,850/s | 2,230/s |
-| Output streaming, 4 parallel streams | 933 MB/s | 478 MB/s |
-| Daemon CPU per GiB streamed | 1.1 s | 2.3 s |
-| REST GET of 64 MiB | 12.9 ms | 13.3 ms (tie, p = 0.42) |
-| REST PUT of 64 MiB | 43.4 ms | 37.6 ms |
+| Idle memory (RSS) | 4.6 MiB | 30.0 MiB |
+| Memory per tracked process | 16.6 KiB | 50.7 KiB |
+| Threads with 100 running processes | 4 | 105 |
+| Startup to healthy | 4.2 ms | 15.6 ms |
+| Unary `Execute` p50 / p99 | 0.61 / 0.81 ms | 0.68 / 2.13 ms |
+| Daemon CPU per `Execute` | 180 µs | 290 µs |
+| `Execute` throughput, 16 concurrent clients | 2,005/s | 1,627/s |
+| Output streaming, 1 / 4 parallel streams | 323 / 821 MB/s | 252 / 330 MB/s |
+| Daemon CPU per GiB streamed | 1.6 s | 2.9 s |
+| REST GET of 64 MiB | 10.2 ms | 10.4 ms (tie, p = 0.55) |
+| REST PUT of 64 MiB | 55.4 ms | 46.1 ms |
+| Binary size | 6.1 MB | 40.5 MB |
 
 Downloads go out with `sendfile`, as Go's do, so file reads tie. Uploads still trail: every byte crosses userspace on its way from the socket to the file, in both daemons, and axed's path costs more CPU per byte.
 
@@ -47,7 +49,7 @@ Downloads go out with `sendfile`, as Go's do, so file reads tie. Uploads still t
 | gVisor | Tested, including checkpoint/restore | `portability/gvisor.sh`, `portability/gvisor-checkpoint.sh` |
 | Firecracker | Tested as the microVM's PID 1 over vsock, including snapshot/restore | `portability/firecracker.sh` (in CI) |
 | Kata Containers | Not yet run; uses the same vsock transport | `crates/axed/tests/daemon.rs` |
-| Kubernetes Agent Sandbox | Drop-in for sandboxd; upstream Go and Python SDKs pass unmodified | `conformance/run-go.sh`, `conformance/run-python.sh` |
+| Kubernetes Agent Sandbox | Drop-in for sandboxd: upstream's templates run on kind with only the image swapped, and the upstream Go, Python and TypeScript SDKs pass unmodified | `conformance/kind/run.sh`, `conformance/run-go.sh`, `conformance/run-python.sh` |
 | Agent Substrate | Drop-in guest (`--agent-substrate`); Substrate's own guest tests pass | `conformance/run-substrate.sh` |
 
 [docs/portability.md](docs/portability.md) covers each platform in detail, including Agent Substrate.
