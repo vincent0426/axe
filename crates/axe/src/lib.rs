@@ -12,6 +12,7 @@ compile_error!("axe targets Linux");
 pub mod cgroup;
 mod error;
 pub mod fs;
+pub mod lifecycle;
 pub mod output;
 pub mod process;
 pub mod reaper;

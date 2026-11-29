@@ -34,7 +34,7 @@ fn duration(d: Duration) -> Option<prost_types::Duration> {
     prost_types::Duration::try_from(d).ok()
 }
 
-pub fn describe(p: &Process) -> pb::Process {
+pub fn describe(p: &Process, instance: &str) -> pb::Process {
     let window = p.output().window();
     let cmd = p.command();
     let mut out = pb::Process {
@@ -47,6 +47,7 @@ pub fn describe(p: &Process) -> pb::Process {
         started_at: timestamp(p.started_at()),
         output_start: window.start,
         output_end: window.end,
+        instance_id: instance.to_string(),
         ..pb::Process::default()
     };
     if let ProcStatus::Exited(exit) = p.status() {
@@ -121,15 +122,16 @@ impl pb::sessions_server::Sessions for Sessions {
             .supervisor
             .spawn(cmd, SpawnOptions { retain_bytes, keep: true, attach: None })
             .map_err(status)?;
-        Ok(Response::new(describe(&process)))
+        Ok(Response::new(describe(&process, self.daemon.supervisor.lifecycle().instance())))
     }
 
     async fn attach(&self, req: Request<pb::AttachRequest>) -> Result<Response<AttachStream>, Status> {
         let req = req.into_inner();
         let process = lookup(&self.daemon, req.process_id)?;
         let mut reader = process.reader(req.from_offset, !req.lossy);
+        let instance = self.daemon.supervisor.lifecycle().instance().to_string();
         let stream = async_stream(move |tx| async move {
-            tx.send(event(pb::attach_event::Event::Process(describe(&process)))).await?;
+            tx.send(event(pb::attach_event::Event::Process(describe(&process, &instance)))).await?;
             loop {
                 let item = if req.no_follow {
                     match reader.try_next() {
@@ -162,7 +164,7 @@ impl pb::sessions_server::Sessions for Sessions {
                 return Ok(());
             }
             tx.until(process.wait()).await?;
-            tx.send(event(pb::attach_event::Event::Exit(describe(&process)))).await
+            tx.send(event(pb::attach_event::Event::Exit(describe(&process, &instance)))).await
         });
         Ok(Response::new(stream))
     }
@@ -175,7 +177,7 @@ impl pb::sessions_server::Sessions for Sessions {
             .list()
             .iter()
             .filter(|p| want.iter().all(|(k, v)| p.command().labels.get(k) == Some(v)))
-            .map(|p| describe(p))
+            .map(|p| describe(p, self.daemon.supervisor.lifecycle().instance()))
             .collect();
         Ok(Response::new(pb::ListResponse { processes }))
     }
@@ -206,6 +208,9 @@ impl pb::sessions_server::Sessions for Sessions {
             root_dir: self.daemon.root.path().display().to_string(),
             default_retain_bytes: sup.config().default_retain_bytes as u64,
             max_retain_bytes: sup.config().max_retain_bytes as u64,
+            instance_id: sup.lifecycle().instance().to_string(),
+            generation: sup.lifecycle().generation(),
+            resumed_at: sup.lifecycle().resumes().into_iter().filter_map(|r| timestamp(r.at)).collect(),
         }))
     }
 }

@@ -118,7 +118,11 @@ impl Supervisor {
         };
         Reaper::global();
         Arc::new_cyclic(|this| Supervisor {
-            launch: LaunchConfig { chunk_size: config.chunk_size, drain_grace: config.drain_grace },
+            launch: LaunchConfig {
+                chunk_size: config.chunk_size,
+                drain_grace: config.drain_grace,
+                lifecycle: crate::lifecycle::Lifecycle::start(),
+            },
             config,
             cgroups,
             registry: Mutex::default(),
@@ -128,6 +132,10 @@ impl Supervisor {
 
     pub fn config(&self) -> &Config {
         &self.config
+    }
+
+    pub fn lifecycle(&self) -> &crate::lifecycle::Lifecycle {
+        &self.launch.lifecycle
     }
 
     pub fn cgroups(&self) -> Option<&Cgroups> {

@@ -293,6 +293,7 @@ async fn write_all_fd(fd: &AsyncFd<OwnedFd>, mut data: &[u8]) -> io::Result<()> 
 pub(crate) struct LaunchConfig {
     pub chunk_size: usize,
     pub drain_grace: Duration,
+    pub lifecycle: Arc<crate::lifecycle::Lifecycle>,
 }
 
 /// Launches `command` and starts its monitor. Returns once the child is
@@ -533,12 +534,23 @@ async fn monitor(
     let reaped = match process.command.limits.timeout {
         Some(limit) => {
             tokio::pin!(exited);
-            tokio::select! {
-                r = &mut exited => r,
-                () = tokio::time::sleep(limit) => {
-                    timed_out = true;
-                    process.kill_tree();
-                    exited.await
+            let started = config.lifecycle.run_now();
+            let mut remaining = limit;
+            loop {
+                tokio::select! {
+                    r = &mut exited => break r,
+                    () = tokio::time::sleep(remaining) => {
+                        // The timer may have fired because a VM resume moved
+                        // the clock; only time the sandbox ran counts.
+                        let ran = config.lifecycle.ran_since(started);
+                        if ran < limit {
+                            remaining = limit - ran;
+                            continue;
+                        }
+                        timed_out = true;
+                        process.kill_tree();
+                        break exited.await;
+                    }
                 }
             }
         }

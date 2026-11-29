@@ -105,6 +105,9 @@ message Process {
   uint64 output_start = 11;
   // Offset one past the last output byte written so far.
   uint64 output_end = 12;
+  // The daemon instance this id belongs to. Ids are only meaningful within
+  // one instance; a cold boot starts a new one.
+  string instance_id = 13;
 }
 
 message AttachRequest {
@@ -181,4 +184,11 @@ message InfoResponse {
   string root_dir = 5;
   uint64 default_retain_bytes = 6;
   uint64 max_retain_bytes = 7;
+  // Random id of this daemon's in-memory process table. It survives memory
+  // snapshot/restore and changes on a cold boot.
+  string instance_id = 8;
+  // Number of suspend/restore cycles detected since the instance started.
+  uint64 generation = 9;
+  // When recent resumes were detected, oldest first.
+  repeated google.protobuf.Timestamp resumed_at = 10;
 }
