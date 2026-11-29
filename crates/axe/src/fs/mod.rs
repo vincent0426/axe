@@ -842,7 +842,7 @@ fn clear_dir(top: &OwnedFd) -> Result<()> {
     Ok(())
 }
 
-fn open_subdir(dir: &OwnedFd, name: &OsStr) -> rustix::io::Result<OwnedFd> {
+pub(crate) fn open_subdir(dir: &OwnedFd, name: &OsStr) -> rustix::io::Result<OwnedFd> {
     rustix::fs::openat(
         dir,
         name,
@@ -855,7 +855,7 @@ fn open_subdir(dir: &OwnedFd, name: &OsStr) -> rustix::io::Result<OwnedFd> {
 /// descriptors, and climb back through `..`. That is checked against the
 /// identity recorded on the way down: a subtree moved mid-walk must not
 /// steer the walk elsewhere, including out of the root.
-fn reopen_parent(dir: &OwnedFd, expected: (u64, u64)) -> Result<OwnedFd> {
+pub(crate) fn reopen_parent(dir: &OwnedFd, expected: (u64, u64)) -> Result<OwnedFd> {
     let parent = rustix::fs::openat(dir, "..", OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())
         .map_err(|e| errno("open parent", e))?;
     if dir_identity(&parent)? != expected {
@@ -864,7 +864,7 @@ fn reopen_parent(dir: &OwnedFd, expected: (u64, u64)) -> Result<OwnedFd> {
     Ok(parent)
 }
 
-fn read_dir_names(dir: &OwnedFd) -> Result<Vec<OsString>> {
+pub(crate) fn read_dir_names(dir: &OwnedFd) -> Result<Vec<OsString>> {
     let fd = rustix::fs::openat(dir, ".", OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())
         .map_err(|e| errno("open directory", e))?;
     let mut names = Vec::new();
@@ -907,7 +907,7 @@ fn stat_located(loc: &Located) -> Result<Option<rustix::fs::Stat>> {
     }
 }
 
-fn dir_identity(fd: &OwnedFd) -> Result<(u64, u64)> {
+pub(crate) fn dir_identity(fd: &OwnedFd) -> Result<(u64, u64)> {
     let st = rustix::fs::fstat(fd).map_err(|e| errno("stat", e))?;
     Ok((st.st_dev, st.st_ino))
 }

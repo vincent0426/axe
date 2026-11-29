@@ -10,7 +10,6 @@ use std::ffi::OsString;
 use std::io;
 use std::mem::MaybeUninit;
 use std::os::fd::{AsRawFd, OwnedFd};
-use std::os::unix::ffi::OsStringExt;
 use std::time::Duration;
 
 use rustix::fs::inotify::{self, CreateFlags, ReadFlags, WatchFlags};
@@ -19,7 +18,7 @@ use rustix::io::Errno;
 use tokio::io::unix::AsyncFd;
 
 use crate::error::{Error, Result};
-use crate::fs::Root;
+use crate::fs::{self, Root};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChangeKind {
@@ -56,6 +55,23 @@ const MASK: WatchFlags = WatchFlags::CREATE
     .union(WatchFlags::ONLYDIR);
 
 const MAX_REPORTED_FAILURES: usize = 16;
+
+/// Subdirectories a recursive watch could not cover: a count, and the first
+/// few by name. A huge tree past the inotify limit fails on every one.
+#[derive(Default)]
+struct Failures {
+    shown: Vec<String>,
+    total: usize,
+}
+
+impl Failures {
+    fn push(&mut self, failure: String) {
+        self.total += 1;
+        if self.shown.len() < MAX_REPORTED_FAILURES {
+            self.shown.push(failure);
+        }
+    }
+}
 
 #[derive(Debug)]
 pub struct Watcher {
@@ -97,7 +113,7 @@ impl Watcher {
         };
         w.top = w.add(&dir, rel.clone()).map_err(|e| Error::io("watch directory", e.into()))?;
         if recursive {
-            let mut failures = Vec::new();
+            let mut failures = Failures::default();
             w.add_tree(&dir, &rel, &mut failures);
             w.report_failures(failures);
         }
@@ -111,47 +127,69 @@ impl Watcher {
     }
 
     /// Watches every directory below `dir` without following symlinks.
-    fn add_tree(&mut self, dir: &OwnedFd, rel: &str, failures: &mut Vec<String>) {
-        let Ok(entries) = rustix::fs::Dir::read_from(dir) else { return };
-        let mut subdirs = Vec::new();
-        for e in entries.flatten() {
-            let name = e.file_name().to_bytes();
-            if name == b"." || name == b".." {
+    /// Iterative, holding only the current directory open, so a tree of any
+    /// depth costs neither stack nor descriptors; the inotify watch limit
+    /// bounds it.
+    fn add_tree(&mut self, dir: &OwnedFd, rel: &str, failures: &mut Failures) {
+        struct Level {
+            id: (u64, u64),
+            names: std::vec::IntoIter<OsString>,
+            rel: String,
+        }
+        let level = |dir: &OwnedFd, rel: String| -> Result<Level> {
+            Ok(Level { id: fs::dir_identity(dir)?, names: fs::read_dir_names(dir)?.into_iter(), rel })
+        };
+        let start = dir.try_clone().map_err(|e| Error::io("dup", e)).and_then(|d| Ok((level(&d, rel.to_string())?, d)));
+        let (first, mut dir) = match start {
+            Ok(s) => s,
+            Err(e) => return failures.push(format!("{rel}: {e}")),
+        };
+        let mut stack = vec![first];
+        while let Some(top) = stack.last_mut() {
+            let Some(name) = top.names.next() else {
+                stack.pop();
+                if let Some(parent) = stack.last() {
+                    match fs::reopen_parent(&dir, parent.id) {
+                        Ok(d) => dir = d,
+                        Err(e) => return failures.push(format!("{}: {e}", parent.rel)),
+                    }
+                }
+                continue;
+            };
+            let child_rel = join(&top.rel, &name.to_string_lossy());
+            let child = match fs::open_subdir(&dir, &name) {
+                Ok(child) => child,
+                Err(Errno::NOTDIR | Errno::LOOP | Errno::NOENT) => continue,
+                Err(e) => {
+                    failures.push(format!("{child_rel}: {e}"));
+                    continue;
+                }
+            };
+            if let Err(e) = self.add(&child, child_rel.clone()) {
+                failures.push(format!("{child_rel}: {e}"));
                 continue;
             }
-            let name = OsString::from_vec(name.to_vec());
-            let child_rel = join(rel, &name.to_string_lossy());
-            match rustix::fs::openat(
-                dir,
-                &name,
-                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                Mode::empty(),
-            ) {
-                Ok(child) => subdirs.push((child, child_rel)),
-                Err(Errno::NOTDIR | Errno::LOOP | Errno::NOENT) => {}
-                Err(e) => failures.push(format!("{child_rel}: {e}")),
-            }
-        }
-        for (child, child_rel) in subdirs {
-            match self.add(&child, child_rel.clone()) {
-                Ok(_) => self.add_tree(&child, &child_rel, failures),
+            match level(&child, child_rel.clone()) {
+                Ok(l) => {
+                    stack.push(l);
+                    dir = child;
+                }
                 Err(e) => failures.push(format!("{child_rel}: {e}")),
             }
         }
     }
 
-    fn report_failures(&mut self, failures: Vec<String>) {
-        if failures.is_empty() {
+    fn report_failures(&mut self, failures: Failures) {
+        if failures.total == 0 {
             return;
         }
-        let shown: Vec<_> = failures.iter().take(MAX_REPORTED_FAILURES).cloned().collect();
         let mut message = format!(
             "recursive watch incomplete: {} subdirectories could not be watched: {}",
-            failures.len(),
-            shown.join("; ")
+            failures.total,
+            failures.shown.join("; ")
         );
-        if failures.len() > MAX_REPORTED_FAILURES {
-            message.push_str(&format!("; ... ({} more)", failures.len() - MAX_REPORTED_FAILURES));
+        if failures.total > failures.shown.len() {
+            message.push_str(&format!("; ... ({} more)", failures.total - failures.shown.len()));
         }
         self.pending.push(Event::Error { message, terminal: false });
     }
@@ -259,7 +297,7 @@ impl Watcher {
     }
 
     fn watch_new_dir(&mut self, parent_wd: i32, name: &str, rel: &str) {
-        let mut failures = Vec::new();
+        let mut failures = Failures::default();
         let opened = self.dir_fd(parent_wd).and_then(|p| {
             rustix::fs::openat(
                 &p,

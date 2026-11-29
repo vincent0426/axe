@@ -226,7 +226,9 @@ impl pb::files_server::Files for Files {
     async fn watch(&self, req: Request<pb::WatchRequest>) -> Result<Response<Self::WatchStream>, Status> {
         let req = req.into_inner();
         inside(&self.daemon.root, &req.path)?;
-        let watcher = Watcher::new(&self.daemon.root, &req.path, req.recursive).map_err(status)?;
+        // Covering a large tree takes a while; keep it off the async workers.
+        let watcher =
+            blocking(&self.daemon.root, move |r| Watcher::new(r, &req.path, req.recursive)).await.map_err(status)?;
         let slot = self.daemon.watches.acquire()?;
         let event = |e| pb::WatchEvent { event: Some(e) };
         let started = event(pb::watch_event::Event::Started(pb::watch_event::Started {}));

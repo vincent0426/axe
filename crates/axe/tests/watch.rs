@@ -101,3 +101,18 @@ async fn uploads_appear_only_under_their_final_name() {
         events.iter().filter(|e| matches!(e, Event::Change { path, .. } if path != "final.txt")).collect();
     assert!(stray.is_empty(), "temporary names leaked: {stray:?}");
 }
+
+#[tokio::test]
+async fn recursive_watch_of_a_very_deep_tree_does_not_overflow() {
+    use rustix::fs::{Mode, OFlags, mkdirat, openat};
+    let tmp = tempfile::tempdir().unwrap();
+    let mut dir: std::os::fd::OwnedFd = std::fs::File::open(tmp.path()).unwrap().into();
+    for _ in 0..10_000 {
+        mkdirat(&dir, "d", Mode::from_raw_mode(0o755)).unwrap();
+        dir = openat(&dir, "d", OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty()).unwrap();
+    }
+    let root = Root::new(tmp.path()).unwrap();
+    // Past the kernel's inotify watch limit the watch is incomplete and
+    // says so; it must not take the process down either way.
+    Watcher::new(&root, ".", true).unwrap();
+}

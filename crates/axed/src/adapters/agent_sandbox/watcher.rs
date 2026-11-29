@@ -11,6 +11,7 @@ use tonic::{Request, Response, Status};
 
 use crate::Daemon;
 use crate::errors::status;
+use crate::fileio;
 use crate::watching;
 
 const BATCH_WINDOW: Duration = Duration::from_millis(250);
@@ -52,9 +53,9 @@ impl pb::file_watcher_service_server::FileWatcherService for WatcherService {
 
     async fn watch_dir(&self, req: Request<pb::WatchDirRequest>) -> Result<Response<WatchStream>, Status> {
         let req = req.into_inner();
-        let root = Arc::clone(&self.daemon.root);
         let path = req.path.clone();
-        let watcher = match Watcher::new(&root, &path, req.recursive) {
+        let (p, recursive) = (path.clone(), req.recursive);
+        let watcher = match fileio::blocking(&self.daemon.root, move |r| Watcher::new(r, &p, recursive)).await {
             Ok(w) => w,
             Err(axe::Error::NotFound(_)) => {
                 return Err(Status::not_found(format!("watch path does not exist: {path}")));
