@@ -97,9 +97,7 @@ async fn uploads_appear_only_under_their_final_name() {
     upload.commit().unwrap();
 
     let events = collect_until(&mut w, |e| e.contains(&change(ChangeKind::Create, "final.txt"))).await;
-    let stray: Vec<_> = events
-        .iter()
-        .filter(|e| matches!(e, Event::Change { path, .. } if path != "final.txt"))
-        .collect();
+    let stray: Vec<_> =
+        events.iter().filter(|e| matches!(e, Event::Change { path, .. } if path != "final.txt")).collect();
     assert!(stray.is_empty(), "temporary names leaked: {stray:?}");
 }

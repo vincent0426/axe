@@ -351,24 +351,13 @@ pub(crate) fn launch(
     };
     let pty = matches!(command.stdio, Stdio::Pty(_));
 
+    // A pre_exec hook forces std to fork. Without one it can use
+    // posix_spawn (vfork-style), which is several times cheaper per spawn.
+    let needs_hook = pty || cgroup_procs_raw.is_some() || !rlimits.is_empty();
     // SAFETY: the closure only makes async-signal-safe syscalls on values
     // prepared before fork.
-    unsafe {
-        cmd.pre_exec(move || {
-            if pty && (libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0) {
-                return Err(io::Error::last_os_error());
-            }
-            if let Some(fd) = cgroup_procs_raw
-                && libc::write(fd, b"0".as_ptr().cast(), 1) < 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-            for &(resource, value) in &rlimits {
-                let lim = rustix::process::Rlimit { current: Some(value), maximum: Some(value) };
-                rustix::process::setrlimit(resource, lim)?;
-            }
-            Ok(())
-        });
+    if needs_hook {
+        unsafe { install_hook(&mut cmd, pty, cgroup_procs_raw, rlimits) };
     }
 
     let (pid, exited) = Reaper::global().spawn(&mut cmd).map_err(|e| spawn_error(program, e))?;
@@ -400,6 +389,34 @@ pub(crate) fn launch(
 
     tokio::spawn(monitor(Arc::clone(&process), io, exited, status_tx, config.clone(), on_exit));
     Ok((process, reader))
+}
+
+/// # Safety
+/// Runs in the child between fork and exec; everything it touches must be
+/// async-signal-safe and prepared before fork.
+unsafe fn install_hook(
+    cmd: &mut std::process::Command,
+    pty: bool,
+    cgroup_procs_raw: Option<RawFd>,
+    rlimits: Vec<(rustix::process::Resource, u64)>,
+) {
+    unsafe {
+        cmd.pre_exec(move || {
+            if pty && (libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0) {
+                return Err(io::Error::last_os_error());
+            }
+            if let Some(fd) = cgroup_procs_raw
+                && libc::write(fd, b"0".as_ptr().cast(), 1) < 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            for &(resource, value) in &rlimits {
+                let lim = rustix::process::Rlimit { current: Some(value), maximum: Some(value) };
+                rustix::process::setrlimit(resource, lim)?;
+            }
+            Ok(())
+        });
+    }
 }
 
 fn spawn_error(program: &str, e: io::Error) -> Error {
