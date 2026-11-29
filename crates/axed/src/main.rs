@@ -1,17 +1,18 @@
 //! axed: the AXE daemon.
 //!
-//! Serves the Kubernetes Agent Sandbox runtime API with sandboxd's flags,
-//! ports and wire formats (gRPC ProcessService and FileWatcherService on
-//! `--grpc-port`, the filesystem REST API on `--rest-port`), plus AXE's
-//! native session API for detached, reattachable processes.
+//! Serves AXE's native API (`axe.v1`) on every `--listen` endpoint (TCP,
+//! Unix socket, vsock or an inherited descriptor). With `--agent-sandbox`
+//! (the default) it is also a drop-in sandboxd: it takes sandboxd's flags
+//! and serves the Kubernetes Agent Sandbox runtime API on `--grpc-port` and
+//! `--rest-port`.
 
+mod adapters;
 mod auth;
 mod errors;
-mod process_service;
-mod rest;
-mod sessions;
+mod exec;
+mod listen;
+mod native;
 mod timefmt;
-mod watcher_service;
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
@@ -22,13 +23,26 @@ use std::time::{Duration, Instant};
 use clap::Parser;
 use axe::fs::Root;
 use axe::{Config, Supervisor};
-use axe_proto::axe::v1::sessions_server::SessionsServer;
+use axe_proto::axe::v1::files_server::FilesServer;
+use axe_proto::axe::v1::processes_server::ProcessesServer;
+use axe_proto::axe::v1::system_server::SystemServer;
 use axe_proto::process::v1::process_service_server::ProcessServiceServer;
 use axe_proto::watcher::v1::file_watcher_service_server::FileWatcherServiceServer;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
-use tokio_stream::StreamExt as _;
-use tokio_stream::wrappers::TcpListenerStream;
+
+use crate::adapters::agent_sandbox;
+use crate::listen::{Endpoint, Listen};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum OnSigterm {
+    /// Stop processes and exit.
+    Shutdown,
+    /// Keep running and report eviction_pending, so the platform can
+    /// suspend the sandbox instead of losing it (Agent Substrate's eviction
+    /// contract). SIGINT still shuts down.
+    Stay,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 enum CgroupMode {
@@ -42,14 +56,26 @@ enum CgroupMode {
 #[derive(Debug, Parser)]
 #[command(name = "axed", version, about = "AXE sandbox execution daemon")]
 struct Args {
-    /// Interface for both listeners. Use 127.0.0.1 for loopback only.
+    /// Native API endpoint: tcp://host:port, unix:///path, vsock://cid:port
+    /// or fd://N, with ?auth=none to skip the token on non-TCP channels.
+    /// Repeatable. Defaults to tcp://LISTEN_HOST:GRPC_PORT.
+    #[arg(long = "listen", value_name = "URI")]
+    listen: Vec<Listen>,
+    /// Serve the Kubernetes Agent Sandbox (sandboxd) API: its gRPC services
+    /// on every listener and its REST API on --rest-port.
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    agent_sandbox: bool,
+    /// What SIGTERM does.
+    #[arg(long, value_enum, default_value = "shutdown")]
+    on_sigterm: OnSigterm,
+    /// Interface for the default listeners. Use 127.0.0.1 for loopback only.
     #[arg(long, default_value = "0.0.0.0")]
     listen_host: IpAddr,
-    /// Port for gRPC (ProcessService, FileWatcherService, axe.v1.Sessions).
+    /// Port of the default gRPC listener.
     #[arg(long, default_value_t = 9090, value_parser = clap::value_parser!(u16).range(1..))]
     grpc_port: u16,
-    /// Port for the filesystem and runtime REST API.
-    #[arg(long, default_value_t = 8080, value_parser = clap::value_parser!(u16).range(1..))]
+    /// Port for the filesystem and runtime REST API. 0 lets the kernel pick.
+    #[arg(long, default_value_t = 8080)]
     rest_port: u16,
     /// Directory file operations and working directories are confined to.
     #[arg(long, default_value = "/workspace")]
@@ -118,12 +144,13 @@ enum LogFormat {
 pub struct Daemon {
     pub supervisor: Arc<Supervisor>,
     pub root: Arc<Root>,
-    pub policy: process_service::ExecutionPolicy,
+    pub policy: agent_sandbox::process::ExecutionPolicy,
     pub ready: AtomicBool,
+    pub eviction_pending: AtomicBool,
     pub started: Instant,
     pub metadata_env_prefix: String,
     pub shutdown: watch::Receiver<bool>,
-    pub watches: watcher_service::WatchSlots,
+    pub watches: agent_sandbox::watcher::WatchSlots,
 }
 
 fn main() {
@@ -150,10 +177,10 @@ fn init_logging(format: LogFormat) {
 }
 
 async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
-    if args.grpc_port == args.rest_port {
+    if args.grpc_port == args.rest_port && args.rest_port != 0 {
         return Err(format!("--grpc-port and --rest-port must differ (both {})", args.grpc_port).into());
     }
-    let policy = process_service::ExecutionPolicy {
+    let policy = agent_sandbox::process::ExecutionPolicy {
         default_time_limit: nonzero(args.execute_default_time_limit),
         max_time_limit: nonzero(args.execute_max_time_limit),
         default_stdout: args.execute_default_stdout_limit_bytes,
@@ -196,6 +223,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         root,
         policy,
         ready: AtomicBool::new(true),
+        eviction_pending: AtomicBool::new(false),
         started: Instant::now(),
         metadata_env_prefix: if args.metadata_env_prefix.is_empty() {
             "SANDBOX_".into()
@@ -203,51 +231,49 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             args.metadata_env_prefix
         },
         shutdown: shutdown_rx.clone(),
-        watches: watcher_service::WatchSlots::new(64),
+        watches: agent_sandbox::watcher::WatchSlots::new(64),
     });
 
-    let grpc_addr = SocketAddr::new(args.listen_host, args.grpc_port);
-    let rest_addr = SocketAddr::new(args.listen_host, args.rest_port);
-    let grpc_listener = TcpListener::bind(grpc_addr).await.map_err(|e| format!("listen grpc {grpc_addr}: {e}"))?;
-    let rest_listener = TcpListener::bind(rest_addr).await.map_err(|e| format!("listen rest {rest_addr}: {e}"))?;
-
-    let reflection = tonic_reflection::server::Builder::configure()
-        .register_encoded_file_descriptor_set(axe_proto::FILE_DESCRIPTOR_SET)
-        .build_v1()?;
-    let interceptor = auth::GrpcAuth(token.clone());
-    let grpc = tonic::transport::Server::builder()
-        .tcp_nodelay(true)
-        .http2_keepalive_interval(Some(Duration::from_secs(20)))
-        .http2_keepalive_timeout(Some(Duration::from_secs(10)))
-        .add_service(ProcessServiceServer::with_interceptor(
-            process_service::ProcessService::new(Arc::clone(&daemon)),
-            interceptor.clone(),
-        ))
-        .add_service(FileWatcherServiceServer::with_interceptor(
-            watcher_service::WatcherService::new(Arc::clone(&daemon)),
-            interceptor.clone(),
-        ))
-        .add_service(SessionsServer::with_interceptor(sessions::Sessions::new(Arc::clone(&daemon)), interceptor))
-        .add_service(reflection);
-
-    let stopped = wait_for(shutdown_rx.clone());
-    let mut grpc_task = tokio::spawn(grpc.serve_with_incoming_shutdown(
-        TcpListenerStream::new(grpc_listener).map(|r| r.inspect(|s| drop(s.set_nodelay(true)))),
-        stopped,
-    ));
-    let mut rest_task = tokio::spawn(rest::serve(
-        rest_listener,
-        Arc::clone(&daemon),
-        token,
-        args.http_idle_timeout,
-        wait_for(shutdown_rx),
-    ));
+    let listens = if args.listen.is_empty() {
+        vec![Listen { endpoint: Endpoint::Tcp(SocketAddr::new(args.listen_host, args.grpc_port)), auth: true }]
+    } else {
+        args.listen.clone()
+    };
+    // Bind every endpoint before serving any, so a client that gets an
+    // answer knows the daemon is fully up, and a bad endpoint fails startup.
+    let mut acceptors = Vec::new();
+    for l in &listens {
+        acceptors.push((l, l.endpoint.bind().await.map_err(|e| format!("listen {}: {e}", l.endpoint))?));
+    }
+    let mut servers = tokio::task::JoinSet::new();
+    let mut endpoints = Vec::new();
+    for (l, acceptor) in acceptors {
+        let token = if l.auth { token.clone() } else { auth::Token::default() };
+        let router = grpc_router(&daemon, token, args.agent_sandbox)?;
+        servers.spawn(router.serve_with_incoming_shutdown(acceptor.incoming(), wait_for(shutdown_rx.clone())));
+        endpoints.push(l.endpoint.to_string());
+    }
+    let mut rest_task = if args.agent_sandbox {
+        let rest_addr = SocketAddr::new(args.listen_host, args.rest_port);
+        let rest_listener = TcpListener::bind(rest_addr).await.map_err(|e| format!("listen rest {rest_addr}: {e}"))?;
+        endpoints.push(format!("rest://{}", rest_listener.local_addr()?));
+        Some(tokio::spawn(agent_sandbox::rest::serve(
+            rest_listener,
+            Arc::clone(&daemon),
+            token,
+            args.http_idle_timeout,
+            wait_for(shutdown_rx),
+        )))
+    } else {
+        None
+    };
 
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
-        grpc = %grpc_addr,
-        rest = %rest_addr,
+        listen = ?endpoints,
+        agent_sandbox = args.agent_sandbox,
         root = %daemon.root.path().display(),
+        instance = supervisor.lifecycle().instance(),
         pid1 = std::process::id() == 1,
         subreaper = axe::reaper::Reaper::global().is_subreaper(),
         cgroups = ?supervisor.cgroups().map(|c| c.base().display().to_string()),
@@ -256,11 +282,22 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
 
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut int = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
-    tokio::select! {
-        _ = term.recv() => {}
-        _ = int.recv() => {}
-        r = &mut grpc_task => return Err(format!("grpc server stopped: {r:?}").into()),
-        r = &mut rest_task => return Err(format!("rest server stopped: {r:?}").into()),
+    loop {
+        tokio::select! {
+            _ = term.recv() => {
+                if args.on_sigterm == OnSigterm::Stay {
+                    daemon.eviction_pending.store(true, Ordering::SeqCst);
+                    tracing::warn!("SIGTERM received: eviction pending, still running so the sandbox can be suspended");
+                    continue;
+                }
+                break;
+            }
+            _ = int.recv() => break,
+            Some(r) = servers.join_next() => return Err(format!("grpc server stopped: {r:?}").into()),
+            r = async { rest_task.as_mut().expect("guarded").await }, if rest_task.is_some() => {
+                return Err(format!("rest server stopped: {r:?}").into());
+            }
+        }
     }
 
     tracing::info!("shutting down");
@@ -272,12 +309,49 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     }
     let _ = shutdown_tx.send(true);
     let remaining = deadline.saturating_duration_since(Instant::now());
-    let servers = async { (grpc_task.await, rest_task.await) };
-    if tokio::time::timeout(remaining, servers).await.is_err() {
+    let drained = async {
+        while servers.join_next().await.is_some() {}
+        if let Some(t) = rest_task {
+            let _ = t.await;
+        }
+    };
+    if tokio::time::timeout(remaining, drained).await.is_err() {
         tracing::warn!("graceful shutdown exceeded shutdown-timeout; closing remaining connections");
     }
     tracing::info!(orphans_reaped = axe::reaper::Reaper::global().orphans_reaped(), "stopped");
     Ok(())
+}
+
+/// The gRPC services one listener serves.
+fn grpc_router(
+    daemon: &Arc<Daemon>,
+    token: auth::Token,
+    agent_sandbox: bool,
+) -> Result<tonic::transport::server::Router, Box<dyn std::error::Error>> {
+    let reflection = tonic_reflection::server::Builder::configure()
+        .register_encoded_file_descriptor_set(axe_proto::FILE_DESCRIPTOR_SET)
+        .build_v1()?;
+    let auth = auth::GrpcAuth(token);
+    let d = || Arc::clone(daemon);
+    let mut router = tonic::transport::Server::builder()
+        .http2_keepalive_interval(Some(Duration::from_secs(20)))
+        .http2_keepalive_timeout(Some(Duration::from_secs(10)))
+        .add_service(ProcessesServer::with_interceptor(native::processes::Processes::new(d()), auth.clone()))
+        .add_service(FilesServer::with_interceptor(native::files::Files::new(d()), auth.clone()))
+        .add_service(SystemServer::with_interceptor(native::system::System::new(d()), auth.clone()))
+        .add_service(reflection);
+    if agent_sandbox {
+        router = router
+            .add_service(ProcessServiceServer::with_interceptor(
+                agent_sandbox::process::ProcessService::new(d()),
+                auth.clone(),
+            ))
+            .add_service(FileWatcherServiceServer::with_interceptor(
+                agent_sandbox::watcher::WatcherService::new(d()),
+                auth,
+            ));
+    }
+    Ok(router)
 }
 
 fn nonzero(d: Duration) -> Option<Duration> {

@@ -10,6 +10,7 @@ rust-version.workspace = true
 bytes.workspace = true
 clap.workspace = true
 futures.workspace = true
+hyper-util = { version = "0.1", features = ["tokio"] }
 humantime = "2"
 axe-proto.workspace = true
 libc.workspace = true
@@ -18,3 +19,4 @@ rustix = { workspace = true, features = ["termios", "stdio"] }
 tokio = { workspace = true, features = ["io-std"] }
 tokio-stream = "0.1"
 tonic.workspace = true
+tower = "0.5"

@@ -1,0 +1,74 @@
+//! Dialing axed over TCP, a Unix socket, or vsock.
+
+use std::io;
+use std::os::fd::{FromRawFd, OwnedFd};
+use std::time::Duration;
+
+use hyper_util::rt::TokioIo;
+use tonic::transport::{Channel, Endpoint};
+
+pub async fn channel(addr: &str) -> Result<Channel, String> {
+    if let Some(path) = addr.strip_prefix("unix://") {
+        let path = path.to_string();
+        return dial(move || {
+            let path = path.clone();
+            async move { tokio::net::UnixStream::connect(path).await }
+        })
+        .await
+        .map_err(|e| format!("connect {addr}: {e}"));
+    }
+    if let Some(rest) = addr.strip_prefix("vsock://") {
+        let (cid, port) = rest.split_once(':').ok_or_else(|| format!("{addr}: expected vsock://cid:port"))?;
+        let cid: u32 = cid.parse().map_err(|e| format!("vsock cid: {e}"))?;
+        let port: u32 = port.parse().map_err(|e| format!("vsock port: {e}"))?;
+        return dial(move || async move { vsock_connect(cid, port) }).await.map_err(|e| format!("connect {addr}: {e}"));
+    }
+    Endpoint::from_shared(addr.to_string())
+        .map_err(|e| format!("invalid address {addr}: {e}"))?
+        .connect_timeout(Duration::from_secs(5))
+        .tcp_nodelay(true)
+        .http2_keep_alive_interval(Duration::from_secs(20))
+        .connect()
+        .await
+        .map_err(|e| format!("connect {addr}: {e}"))
+}
+
+async fn dial<F, Fut>(connect: F) -> Result<Channel, tonic::transport::Error>
+where
+    F: Fn() -> Fut + Send + Clone + 'static,
+    Fut: std::future::Future<Output = io::Result<tokio::net::UnixStream>> + Send + 'static,
+{
+    // The URI is required by the API but unused: the connector picks the
+    // socket.
+    Endpoint::from_static("http://axed")
+        .connect_with_connector(tower::service_fn(move |_| {
+            let connect = connect.clone();
+            async move { connect().await.map(TokioIo::new) }
+        }))
+        .await
+}
+
+/// Connects a vsock stream. Tokio drives any stream socket through its Unix
+/// stream type, which only issues read, write and shutdown calls.
+fn vsock_connect(cid: u32, port: u32) -> io::Result<tokio::net::UnixStream> {
+    // SAFETY: plain socket syscalls; the fd is owned immediately.
+    let fd = unsafe {
+        let fd = libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let owned = OwnedFd::from_raw_fd(fd);
+        let mut addr: libc::sockaddr_vm = std::mem::zeroed();
+        addr.svm_family = libc::AF_VSOCK as libc::sa_family_t;
+        addr.svm_cid = cid;
+        addr.svm_port = port;
+        let len = std::mem::size_of::<libc::sockaddr_vm>() as libc::socklen_t;
+        if libc::connect(fd, (&raw const addr).cast(), len) < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        owned
+    };
+    let std = std::os::unix::net::UnixStream::from(fd);
+    std.set_nonblocking(true)?;
+    tokio::net::UnixStream::from_std(std)
+}

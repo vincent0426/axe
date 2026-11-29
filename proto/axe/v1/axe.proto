@@ -1,10 +1,17 @@
-// AXE native session API.
+// AXE native API.
 //
-// Processes started here are detached from the RPC that created them: they
-// keep running when clients disconnect, their output is retained in a bounded
-// per-process log addressed by byte offset, and any number of clients can
-// attach, replay and detach. Process ids are shared with process.v1, so
-// process.v1.WriteStdin, SendSignal and ResizeTTY work on these processes.
+// AXE runs processes, moves files and watches directories inside an
+// already-isolated sandbox (a container, gVisor, a Kata or Firecracker
+// microVM). It knows nothing about the platform around it: provider
+// protocols such as the Kubernetes Agent Sandbox API are adapters that map
+// onto this one.
+//
+// Processes are detached from the RPCs that touch them. Their output lives
+// in a bounded log addressed by byte offset, so a client that loses its
+// connection (always the case across a sandbox snapshot) reattaches and
+// continues from the last offset it saw. Process ids are opaque strings that
+// are never reused, and they belong to one daemon instance: after a cold
+// boot the instance id changes and old ids are unknown.
 
 syntax = "proto3";
 
@@ -12,58 +19,129 @@ package axe.v1;
 
 import "google/protobuf/duration.proto";
 import "google/protobuf/timestamp.proto";
-import "process/v1/process.proto";
 
-service Sessions {
-  // Spawn starts a detached process and returns once it is running.
-  rpc Spawn(SpawnRequest) returns (Process);
+// ---------------------------------------------------------------- Processes
 
-  // Attach replays retained output from an offset, then follows live output
-  // until the process finishes. The final event is always an ExitEvent unless
-  // the stream fails.
-  rpc Attach(AttachRequest) returns (stream AttachEvent);
+service Processes {
+  // Start launches a detached process and returns once it is running.
+  rpc Start(StartRequest) returns (Process);
 
-  // List returns every process the daemon tracks, running and retained.
+  // Run starts a process and streams its events in one call. The process is
+  // killed when the stream ends early unless detach is set.
+  rpc Run(RunRequest) returns (stream ProcessEvent);
+
+  // Exec runs a command to completion and returns its output, keeping a
+  // bounded prefix of each stream.
+  rpc Exec(ExecRequest) returns (ExecResponse);
+
+  // Attach replays retained output from an offset and then follows the
+  // process. The first event describes the process; the last, unless
+  // no_follow is set or the stream fails, is its exit.
+  rpc Attach(AttachRequest) returns (stream ProcessEvent);
+
+  // Wait returns the process once it has exited.
+  rpc Wait(ProcessRef) returns (Process);
+
+  rpc Get(ProcessRef) returns (Process);
   rpc List(ListRequest) returns (ListResponse);
 
-  // Signal delivers any signal number to a process or its whole process group.
+  // WriteInput writes to stdin. Naming the offset the bytes start at makes
+  // retries safe: bytes already accepted are acknowledged, not repeated.
+  rpc WriteInput(WriteInputRequest) returns (WriteInputResponse);
+
+  // StreamInput writes an ordered stream of stdin chunks. The first message
+  // names the process. For clients that cannot stream, use WriteInput.
+  rpc StreamInput(stream InputChunk) returns (WriteInputResponse);
+
+  // Signal delivers any signal number to the process group, or the leader.
   rpc Signal(SignalRequest) returns (SignalResponse);
 
-  // Remove forgets a finished process and frees its retained output.
-  // A running process is rejected with FAILED_PRECONDITION unless kill is set,
-  // in which case its process tree is killed first.
-  rpc Remove(RemoveRequest) returns (RemoveResponse);
+  rpc Resize(ResizeRequest) returns (ResizeResponse);
 
-  // Info reports daemon capabilities.
-  rpc Info(InfoRequest) returns (InfoResponse);
+  // Remove forgets a finished process. A running one is rejected with
+  // FAILED_PRECONDITION unless kill is set.
+  rpc Remove(RemoveRequest) returns (RemoveResponse);
+}
+
+message ProcessRef {
+  oneof ref {
+    string id = 1;
+    // Name of a running process.
+    string name = 2;
+  }
+}
+
+message Terminal {
+  uint32 cols = 1;
+  uint32 rows = 2;
 }
 
 message Limits {
-  // Hard memory ceiling in bytes. Uses cgroup memory.max when the daemon
-  // manages cgroups, otherwise RLIMIT_AS.
+  // Hard memory ceiling for the process tree in bytes. cgroup memory.max
+  // when the daemon manages cgroups, otherwise RLIMIT_AS per process.
   optional uint64 memory_bytes = 1;
   // CPU bandwidth in millicores (1000 = one CPU). Requires cgroups.
   optional uint32 cpu_millis = 2;
-  // Maximum number of tasks in the process tree. Uses cgroup pids.max when
-  // available, otherwise RLIMIT_NPROC.
+  // Most tasks in the tree: cgroup pids.max, otherwise RLIMIT_NPROC.
   optional uint32 max_tasks = 3;
-  // Maximum open file descriptors per process (RLIMIT_NOFILE).
+  // RLIMIT_NOFILE per process.
   optional uint64 open_files = 4;
-  // Wall-clock lifetime. The process tree is killed when it elapses.
+  // Kill the tree after this much running time. Time the sandbox spends
+  // suspended does not count.
   google.protobuf.Duration timeout = 5;
 }
 
-message SpawnRequest {
-  process.v1.ProcessConfig config = 1;
-  optional process.v1.PTY pty = 2;
-  Limits limits = 3;
-  // Bytes of combined output retained for replay. 0 selects the daemon
-  // default; values above the daemon maximum are rejected.
-  uint64 retain_bytes = 4;
-  // Free-form labels for clients to find their processes again.
-  map<string, string> labels = 5;
-  // Keep stdin open for WriteStdin. When false stdin is /dev/null.
-  bool stdin = 6;
+message Spec {
+  repeated string command = 1;
+  // Added to the daemon's environment.
+  map<string, string> env = 2;
+  // Working directory inside the daemon's root. Empty means the root.
+  string cwd = 3;
+  // Run on a pseudo-terminal of this size instead of pipes. Output is
+  // reported as stdout.
+  Terminal terminal = 4;
+  // Keep stdin open for WriteInput. Without it stdin is /dev/null.
+  // Terminals always have input.
+  bool stdin = 5;
+  Limits limits = 6;
+  // User to run as: a name from /etc/passwd, or "uid" or "uid:gid".
+  string user = 7;
+}
+
+message StartRequest {
+  Spec spec = 1;
+  // Unique among running processes; frees when the process exits. Starting
+  // a second process with a name in use fails with ALREADY_EXISTS.
+  string name = 2;
+  // Idempotency key. Repeating a start with the same request_id returns the
+  // process the first one created, for as long as the daemon remembers it.
+  string request_id = 3;
+  map<string, string> labels = 4;
+  // Output bytes retained for replay. 0 selects the daemon default.
+  uint64 retain_bytes = 5;
+}
+
+message RunRequest {
+  StartRequest start = 1;
+  // Keep the process running if the stream ends before it exits.
+  bool detach = 2;
+}
+
+message ExecRequest {
+  Spec spec = 1;
+  // Bytes kept from each stream; the rest is read and discarded. 0 selects
+  // the daemon's limit.
+  uint64 stdout_limit_bytes = 2;
+  uint64 stderr_limit_bytes = 3;
+}
+
+message ExecResponse {
+  Exit exit = 1;
+  bytes stdout = 2;
+  bytes stderr = 3;
+  bool stdout_truncated = 4;
+  bool stderr_truncated = 5;
+  google.protobuf.Duration elapsed = 6;
 }
 
 enum State {
@@ -75,51 +153,37 @@ enum State {
 message Exit {
   // Shell convention: the exit status, or 128 + signal number.
   int32 exit_code = 1;
-  // Set when the process was terminated by a signal.
   optional int32 signal = 2;
   bool timed_out = 3;
-  // Set when the process was killed by the memory limit.
   bool oom_killed = 4;
 }
 
 message Usage {
   google.protobuf.Duration user_cpu = 1;
   google.protobuf.Duration system_cpu = 2;
-  // Peak resident memory of the process tree in bytes.
   uint64 peak_memory_bytes = 3;
 }
 
 message Process {
-  int32 process_id = 1;
-  // Host pid of the process leader. 0 once reaped.
-  int32 pid = 2;
-  repeated string command = 3;
-  map<string, string> labels = 4;
-  State state = 5;
-  bool pty = 6;
-  google.protobuf.Timestamp started_at = 7;
-  google.protobuf.Timestamp exited_at = 8;
-  Exit exit = 9;
-  Usage usage = 10;
-  // Offset of the first retained output byte.
-  uint64 output_start = 11;
-  // Offset one past the last output byte written so far.
-  uint64 output_end = 12;
-  // The daemon instance this id belongs to. Ids are only meaningful within
-  // one instance; a cold boot starts a new one.
-  string instance_id = 13;
-}
-
-message AttachRequest {
-  int32 process_id = 1;
-  // Replay from this output offset. Unset replays everything retained.
-  optional uint64 from_offset = 2;
-  // When false (default) a slow reader applies backpressure to the process
-  // once the retention buffer fills. When true the reader never slows the
-  // process and is told about skipped bytes with a GapEvent instead.
-  bool lossy = 3;
-  // Stop after replaying retained output instead of following.
-  bool no_follow = 4;
+  string id = 1;
+  string name = 2;
+  // Host pid of the leader, 0 once it has been reaped.
+  int32 pid = 3;
+  repeated string command = 4;
+  map<string, string> labels = 5;
+  State state = 6;
+  bool terminal = 7;
+  google.protobuf.Timestamp started_at = 8;
+  google.protobuf.Timestamp exited_at = 9;
+  Exit exit = 10;
+  Usage usage = 11;
+  // Offset of the oldest retained output byte.
+  uint64 output_start = 12;
+  // Offset one past the newest output byte.
+  uint64 output_end = 13;
+  // Stdin bytes accepted so far.
+  uint64 stdin_offset = 14;
+  string instance_id = 15;
 }
 
 enum OutputStream {
@@ -128,28 +192,41 @@ enum OutputStream {
   OUTPUT_STREAM_STDERR = 2;
 }
 
-message OutputEvent {
+message Output {
   uint64 offset = 1;
   OutputStream stream = 2;
   bytes data = 3;
 }
 
-message GapEvent {
+// Bytes in [from_offset, to_offset) were evicted before this reader saw
+// them.
+message Gap {
   uint64 from_offset = 1;
   uint64 to_offset = 2;
 }
 
-message AttachEvent {
+message ProcessEvent {
   oneof event {
-    Process process = 1;
-    OutputEvent output = 2;
-    GapEvent gap = 3;
-    Process exit = 4;
+    Process started = 1;
+    Output output = 2;
+    Gap gap = 3;
+    Process exited = 4;
   }
 }
 
+message AttachRequest {
+  ProcessRef process = 1;
+  // Replay from this offset. Unset replays everything retained.
+  optional uint64 from_offset = 2;
+  // By default a slow reader backpressures the process once the retention
+  // buffer is full. A lossy reader never slows it and gets Gap events.
+  bool lossy = 3;
+  // Stop after replaying what is retained instead of following.
+  bool no_follow = 4;
+}
+
 message ListRequest {
-  // Only return processes carrying all of these labels.
+  // Only processes carrying all of these labels.
   map<string, string> labels = 1;
 }
 
@@ -157,38 +234,272 @@ message ListResponse {
   repeated Process processes = 1;
 }
 
+message WriteInputRequest {
+  ProcessRef process = 1;
+  bytes data = 2;
+  // Stdin offset the data starts at.
+  optional uint64 offset = 3;
+  // Close stdin after writing. On a terminal this sends end-of-file (^D).
+  bool eof = 4;
+}
+
+message WriteInputResponse {
+  uint64 offset = 1;
+}
+
+message InputChunk {
+  // Required on the first chunk only.
+  ProcessRef process = 1;
+  bytes data = 2;
+  bool eof = 3;
+}
+
 message SignalRequest {
-  int32 process_id = 1;
+  ProcessRef process = 1;
   int32 signal = 2;
-  // Deliver to the leader only instead of the whole process group.
   bool leader_only = 3;
 }
 
 message SignalResponse {}
 
+message ResizeRequest {
+  ProcessRef process = 1;
+  uint32 cols = 2;
+  uint32 rows = 3;
+}
+
+message ResizeResponse {}
+
 message RemoveRequest {
-  int32 process_id = 1;
+  ProcessRef process = 1;
   bool kill = 2;
 }
 
 message RemoveResponse {}
 
+// -------------------------------------------------------------------- Files
+
+// Paths are relative to the daemon's root; absolute paths under the root
+// are accepted. Resolution never leaves the root, even through symlinks.
+service Files {
+  rpc Stat(StatRequest) returns (FileInfo);
+  rpc List(ListDirRequest) returns (stream FileInfo);
+  rpc MakeDir(MakeDirRequest) returns (FileInfo);
+  rpc Move(TransferRequest) returns (TransferResponse);
+  rpc Copy(TransferRequest) returns (TransferResponse);
+  rpc Remove(RemovePathRequest) returns (RemovePathResponse);
+
+  // Read streams a file: the first message carries its metadata, the rest
+  // its bytes.
+  rpc Read(ReadRequest) returns (stream FileChunk);
+
+  // Write takes a header, data chunks, and a final commit. The file appears
+  // at its path only on commit; a stream that ends without one, for any
+  // reason, leaves nothing behind.
+  rpc Write(stream WriteChunk) returns (FileInfo);
+
+  // Watch streams changes under a directory. The first event is Started,
+  // sent once the watch is armed.
+  rpc Watch(WatchRequest) returns (stream WatchEvent);
+}
+
+enum FileKind {
+  FILE_KIND_UNSPECIFIED = 0;
+  FILE_KIND_FILE = 1;
+  FILE_KIND_DIRECTORY = 2;
+  // FIFOs, sockets and devices.
+  FILE_KIND_OTHER = 3;
+}
+
+message FileInfo {
+  // Path relative to the request (for List) or the name (for Stat).
+  string name = 1;
+  FileKind kind = 2;
+  uint64 size = 3;
+  // Permission bits.
+  uint32 mode = 4;
+  google.protobuf.Timestamp modified = 5;
+}
+
+message StatRequest {
+  string path = 1;
+}
+
+message ListDirRequest {
+  string path = 1;
+  // 1 lists direct children; 0 means unlimited.
+  uint32 depth = 2;
+}
+
+message MakeDirRequest {
+  string path = 1;
+  // Permission bits; 0 means 0755.
+  uint32 mode = 2;
+  bool parents = 3;
+}
+
+message TransferRequest {
+  string source = 1;
+  string destination = 2;
+  // Replace an existing file (never a directory).
+  bool overwrite = 3;
+}
+
+message TransferResponse {}
+
+message RemovePathRequest {
+  string path = 1;
+  bool recursive = 2;
+}
+
+message RemovePathResponse {}
+
+message ReadRequest {
+  string path = 1;
+  uint64 offset = 2;
+  // 0 reads to the end.
+  uint64 length = 3;
+}
+
+message FileChunk {
+  oneof chunk {
+    FileInfo info = 1;
+    bytes data = 2;
+  }
+}
+
+enum WriteMode {
+  // Atomically replace whatever is there.
+  WRITE_MODE_REPLACE = 0;
+  // Fail with FAILED_PRECONDITION if the path exists.
+  WRITE_MODE_CREATE_ONLY = 1;
+  // Append to the file, creating it if needed. Not atomic.
+  WRITE_MODE_APPEND = 2;
+}
+
+message WriteHeader {
+  string path = 1;
+  // Permission bits; 0 means 0644.
+  uint32 mode = 2;
+  WriteMode write_mode = 3;
+}
+
+message WriteCommit {
+  // When set, the commit fails unless exactly this many bytes arrived.
+  optional uint64 size = 1;
+}
+
+message WriteChunk {
+  oneof chunk {
+    WriteHeader header = 1;
+    bytes data = 2;
+    WriteCommit commit = 3;
+  }
+}
+
+message WatchRequest {
+  string path = 1;
+  bool recursive = 2;
+}
+
+enum ChangeKind {
+  CHANGE_KIND_UNSPECIFIED = 0;
+  CHANGE_KIND_CREATE = 1;
+  CHANGE_KIND_WRITE = 2;
+  CHANGE_KIND_REMOVE = 3;
+  // On the old path; the new path arrives as a CREATE when it lands inside
+  // the watched tree.
+  CHANGE_KIND_RENAME = 4;
+  CHANGE_KIND_CHMOD = 5;
+}
+
+message WatchEvent {
+  message Started {}
+  message Change {
+    ChangeKind kind = 1;
+    // Relative to the daemon's root.
+    string path = 2;
+  }
+  message Error {
+    string message = 1;
+    // A terminal error is the last event. Others (such as a kernel queue
+    // overflow, after which the client should rescan) leave the watch
+    // running.
+    bool terminal = 2;
+  }
+  oneof event {
+    Started started = 1;
+    Change change = 2;
+    Error error = 3;
+  }
+}
+
+// ------------------------------------------------------------------- System
+
+service System {
+  rpc Health(HealthRequest) returns (HealthResponse);
+  rpc Info(InfoRequest) returns (InfoResponse);
+
+  // Configure applies host-provided state at bind or after a resume: the
+  // wall clock (stepped when it is off by more than 50 ms) and entropy for
+  // the kernel pool. Setting resumed records a resume the clocks did not
+  // reveal.
+  rpc Configure(ConfigureRequest) returns (ConfigureResponse);
+
+  // Freeze stops (or resumes) every running process tree through its
+  // cgroup, as a quiesce point before a snapshot. Requires cgroups.
+  rpc Freeze(FreezeRequest) returns (FreezeResponse);
+}
+
+message HealthRequest {}
+
+message HealthResponse {
+  // False while shutting down.
+  bool ready = 1;
+  // The platform asked the daemon to stop (SIGTERM) while it is configured
+  // to keep running so the sandbox can be suspended instead.
+  bool eviction_pending = 2;
+}
+
 message InfoRequest {}
 
 message InfoResponse {
   string version = 1;
-  bool pid1 = 2;
-  bool subreaper = 3;
-  // Cgroup v2 directory the daemon manages, empty when cgroups are unavailable.
-  string cgroup = 4;
-  string root_dir = 5;
-  uint64 default_retain_bytes = 6;
-  uint64 max_retain_bytes = 7;
-  // Random id of this daemon's in-memory process table. It survives memory
-  // snapshot/restore and changes on a cold boot.
-  string instance_id = 8;
-  // Number of suspend/restore cycles detected since the instance started.
-  uint64 generation = 9;
-  // When recent resumes were detected, oldest first.
-  repeated google.protobuf.Timestamp resumed_at = 10;
+  string instance_id = 2;
+  // Suspend/restore cycles detected since the instance started.
+  uint64 generation = 3;
+  repeated google.protobuf.Timestamp resumed_at = 4;
+  bool pid1 = 5;
+  bool subreaper = 6;
+  // Cgroup v2 directory the daemon manages; empty without cgroups.
+  string cgroup = 7;
+  string root_dir = 8;
+  uint64 default_retain_bytes = 9;
+  uint64 max_retain_bytes = 10;
+  uint64 output_budget_bytes = 11;
+  uint32 max_processes = 12;
+}
+
+message ConfigureRequest {
+  google.protobuf.Timestamp wall_time = 1;
+  bytes entropy = 2;
+  bool resumed = 3;
+}
+
+message ConfigureResponse {
+  // How far the wall clock was stepped (positive: forward).
+  google.protobuf.Duration clock_correction = 1;
+  uint64 generation = 2;
+}
+
+message FreezeRequest {
+  // True freezes, false thaws.
+  bool frozen = 1;
+  // How long to wait for every tree to change state. 0 means 5 seconds.
+  google.protobuf.Duration timeout = 2;
+}
+
+message FreezeResponse {
+  uint32 changed = 1;
+  uint32 total = 2;
 }

@@ -1,9 +1,9 @@
 //! `process.v1.ProcessService`, the Agent Sandbox process API.
 //!
-//! Semantics follow sandboxd: a `Start` stream owns its process, and the
-//! process tree is killed if the client goes away before it exits. Process
-//! ids are shared with `axe.v1.Sessions`, so `WriteStdin`, `SendSignal`
-//! and `ResizeTTY` also reach detached processes.
+//! A thin translation onto the engine. Semantics follow sandboxd: a `Start`
+//! stream owns its process, and the process tree is killed if the client
+//! goes away before it exits. Process ids are the engine's small integer
+//! handles, which is what this protocol carries.
 
 use std::pin::Pin;
 use std::sync::Arc;
@@ -11,17 +11,13 @@ use std::time::{Duration, Instant};
 
 use futures::Stream;
 use axe::output::{Item, Stream as OutStream};
-use axe::{Command, Limits, Process, ProcessId, SpawnOptions, Status as ProcStatus, Stdio, WinSize};
+use axe::{Command, Limits, Process, ProcessId, SpawnOptions, Stdio, WinSize};
 use axe_proto::process::v1 as pb;
 use tonic::{Request, Response, Status};
 
 use crate::Daemon;
 use crate::errors::status;
-
-/// Bytes Execute buffers per stream when no limit is configured: the API
-/// promises complete output, but an unbounded buffer would let one command
-/// exhaust the daemon's memory.
-const EXECUTE_HARD_LIMIT: u64 = 256 << 20;
+use crate::exec::{self, EXECUTE_HARD_LIMIT, KillOnDrop, async_stream};
 
 #[derive(Debug, Clone, Default)]
 pub struct ExecutionPolicy {
@@ -118,36 +114,13 @@ impl ProcessService {
 pub fn command(daemon: &Daemon, config: Option<&pb::ProcessConfig>) -> Result<Command, Status> {
     let config =
         config.filter(|c| !c.command.is_empty()).ok_or_else(|| Status::invalid_argument("command is required"))?;
-    let cwd = match config.cwd.as_deref().filter(|c| !c.is_empty()) {
-        Some(cwd) => daemon.root.dir_path(cwd).map_err(|e| match e {
-            axe::Error::PermissionDenied(m) => Status::permission_denied(format!("cwd: {m}")),
-            axe::Error::NotFound(_) => Status::not_found(format!("cwd: path does not exist: {cwd}")),
-            axe::Error::InvalidArgument(_) | axe::Error::Conflict(_) => {
-                Status::invalid_argument(format!("cwd is not a directory: {cwd}"))
-            }
-            e => status(e),
-        })?,
-        None => daemon.root.path().to_path_buf(),
-    };
-    let mut cmd = Command::new(config.command.iter().cloned(), cwd);
+    let mut cmd = Command::new(config.command.iter().cloned(), exec::cwd(daemon, config.cwd.as_deref().unwrap_or(""))?);
     cmd.env = config.env_vars.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
     Ok(cmd)
 }
 
 pub fn lookup(daemon: &Daemon, id: i32) -> Result<Arc<Process>, Status> {
     daemon.supervisor.get(ProcessId(id)).ok_or_else(|| Status::not_found(format!("process {id} not found")))
-}
-
-/// Kills the process tree when dropped before the process finished. Ties a
-/// process's lifetime to the RPC that owns it.
-struct KillOnDrop(Arc<Process>);
-
-impl Drop for KillOnDrop {
-    fn drop(&mut self) {
-        if matches!(self.0.status(), ProcStatus::Running) {
-            self.0.kill_tree();
-        }
-    }
 }
 
 type StartStream = Pin<Box<dyn Stream<Item = Result<pb::StartResponse, Status>> + Send>>;
@@ -276,18 +249,9 @@ impl ProcessService {
             .spawn(cmd, SpawnOptions { attach: Some(true), ..SpawnOptions::default() })
             .map_err(status)?;
         let _guard = KillOnDrop(Arc::clone(&process));
-        let mut reader = reader.expect("attached spawn returns a reader");
+        let reader = reader.expect("attached spawn returns a reader");
         let cap = |limit: u64| if limit == 0 { EXECUTE_HARD_LIMIT } else { limit } as usize;
-        let mut out = Capture::new(cap(limits.stdout));
-        let mut err = Capture::new(cap(limits.stderr));
-        while let Some(item) = reader.next().await {
-            if let Item::Chunk(c) = item {
-                match c.stream {
-                    OutStream::Stdout => out.push(&c.data),
-                    OutStream::Stderr => err.push(&c.data),
-                }
-            }
-        }
+        let (out, err) = exec::capture(reader, cap(limits.stdout), cap(limits.stderr)).await;
         let exit = process.wait().await;
         let reason = if exit.timed_out {
             pb::ExecuteTerminationReason::TimeLimitExceeded
@@ -303,66 +267,5 @@ impl ProcessService {
             stdout_truncated: out.truncated,
             stderr_truncated: err.truncated,
         })
-    }
-}
-
-/// Keeps a prefix of a stream and remembers whether anything was dropped.
-struct Capture {
-    data: Vec<u8>,
-    limit: usize,
-    truncated: bool,
-}
-
-impl Capture {
-    fn new(limit: usize) -> Self {
-        Capture { data: Vec::new(), limit, truncated: false }
-    }
-
-    fn push(&mut self, chunk: &[u8]) {
-        let room = self.limit - self.data.len();
-        if chunk.len() > room {
-            self.truncated = true;
-        }
-        self.data.extend_from_slice(&chunk[..chunk.len().min(room)]);
-    }
-}
-
-/// A response stream driven by an async producer, with backpressure: the
-/// producer waits until the transport takes each message. The producer stops
-/// when the client goes away.
-pub fn async_stream<T, F, Fut>(produce: F) -> Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>
-where
-    T: Send + 'static,
-    F: FnOnce(Sender<T>) -> Fut + Send + 'static,
-    Fut: std::future::Future<Output = Result<(), Gone>> + Send + 'static,
-{
-    let (tx, rx) = tokio::sync::mpsc::channel(1);
-    tokio::spawn(async move {
-        let _ = produce(Sender(tx)).await;
-    });
-    Box::pin(tokio_stream::wrappers::ReceiverStream::new(rx))
-}
-
-/// The client hung up.
-pub struct Gone;
-
-pub struct Sender<T>(tokio::sync::mpsc::Sender<Result<T, Status>>);
-
-impl<T> Sender<T> {
-    pub async fn send(&self, item: T) -> Result<(), Gone> {
-        self.0.send(Ok(item)).await.map_err(|_| Gone)
-    }
-
-    pub async fn fail(&self, status: Status) {
-        let _ = self.0.send(Err(status)).await;
-    }
-
-    /// Runs `fut` unless the client hangs up first.
-    pub async fn until<F: std::future::Future>(&self, fut: F) -> Result<F::Output, Gone> {
-        tokio::select! {
-            biased;
-            v = fut => Ok(v),
-            () = self.0.closed() => Err(Gone),
-        }
     }
 }

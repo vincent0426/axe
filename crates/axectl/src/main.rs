@@ -1,5 +1,6 @@
-//! axectl: command-line client for axed.
+//! axectl: command-line client for axed's native API.
 
+mod connect;
 mod terminal;
 
 use std::io::Write;
@@ -7,21 +8,19 @@ use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use futures::StreamExt;
-use axe_proto::axe::v1 as kpb;
-use axe_proto::axe::v1::sessions_client::SessionsClient;
-use axe_proto::process::v1 as ppb;
-use axe_proto::process::v1::process_service_client::ProcessServiceClient;
-use axe_proto::watcher::v1 as wpb;
-use axe_proto::watcher::v1::file_watcher_service_client::FileWatcherServiceClient;
+use axe_proto::axe::v1 as pb;
+use axe_proto::axe::v1::files_client::FilesClient;
+use axe_proto::axe::v1::processes_client::ProcessesClient;
+use axe_proto::axe::v1::system_client::SystemClient;
 use tokio::io::AsyncReadExt;
 use tonic::metadata::MetadataValue;
 use tonic::service::Interceptor;
-use tonic::transport::{Channel, Endpoint};
+use tonic::transport::Channel;
 
 #[derive(Parser)]
 #[command(name = "axectl", version, about = "Control processes in a AXE sandbox")]
 struct Cli {
-    /// axed gRPC endpoint.
+    /// axed endpoint: http://host:port, unix:///path or vsock://cid:port.
     #[arg(long, env = "AXE_ADDR", default_value = "http://127.0.0.1:9090", global = true)]
     addr: String,
     /// Bearer token for axed.
@@ -32,7 +31,7 @@ struct Cli {
 }
 
 #[derive(clap::Args)]
-struct SpawnArgs {
+struct SpecArgs {
     /// Allocate a pseudo-terminal.
     #[arg(short = 't', long)]
     tty: bool,
@@ -40,8 +39,20 @@ struct SpawnArgs {
     #[arg(short, long = "env", value_parser = key_value)]
     env: Vec<(String, String)>,
     /// Working directory inside the sandbox root.
-    #[arg(short = 'w', long)]
-    cwd: Option<String>,
+    #[arg(short = 'w', long, default_value = "")]
+    cwd: String,
+    /// Run as this user (name, uid or uid:gid).
+    #[arg(short, long, default_value = "")]
+    user: String,
+    /// Kill the process tree after this much running time.
+    #[arg(long, value_parser = humantime::parse_duration)]
+    timeout: Option<Duration>,
+    /// Memory ceiling in bytes.
+    #[arg(long)]
+    memory: Option<u64>,
+    /// CPU limit in millicores (requires cgroups).
+    #[arg(long)]
+    cpus: Option<u32>,
     /// Command and arguments.
     #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
     command: Vec<String>,
@@ -49,28 +60,22 @@ struct SpawnArgs {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Run a detached process that survives disconnects. Prints its id.
+    /// Start a detached process that survives disconnects. Prints its id.
     Run {
         #[command(flatten)]
-        spawn: SpawnArgs,
+        spec: SpecArgs,
         /// Attach right away (Ctrl-P Ctrl-Q detaches).
         #[arg(short, long)]
         attach: bool,
         /// Keep stdin open for later attaches.
         #[arg(short, long)]
         interactive: bool,
+        /// Name, unique among running processes.
+        #[arg(long, default_value = "")]
+        name: String,
         /// Label, KEY=VALUE. Repeatable.
         #[arg(short, long = "label", value_parser = key_value)]
         label: Vec<(String, String)>,
-        /// Kill the process tree after this long.
-        #[arg(long, value_parser = humantime::parse_duration)]
-        timeout: Option<Duration>,
-        /// Memory ceiling in bytes.
-        #[arg(long)]
-        memory: Option<u64>,
-        /// CPU limit in millicores (requires cgroups).
-        #[arg(long)]
-        cpus: Option<u32>,
         /// Output bytes to retain for replay.
         #[arg(long, default_value_t = 0)]
         retain: u64,
@@ -78,11 +83,11 @@ enum Cmd {
     /// Run a process attached to this terminal; it dies if the client does.
     Exec {
         #[command(flatten)]
-        spawn: SpawnArgs,
+        spec: SpecArgs,
     },
-    /// Attach to a process: replay retained output, then follow it.
+    /// Attach to a process (id or name): replay output, then follow it.
     Attach {
-        id: i32,
+        process: String,
         /// Replay from this output offset instead of the oldest retained byte.
         #[arg(long)]
         from: Option<u64>,
@@ -93,9 +98,9 @@ enum Cmd {
         #[arg(short, long)]
         interactive: bool,
     },
-    /// Print retained output.
+    /// Print retained output of a process (id or name).
     Logs {
-        id: i32,
+        process: String,
         /// Keep following output until the process exits.
         #[arg(short, long)]
         follow: bool,
@@ -110,14 +115,16 @@ enum Cmd {
     },
     /// Send a signal to a process group.
     Kill {
-        id: i32,
+        process: String,
         /// Signal name or number.
         #[arg(short, long, default_value = "TERM")]
         signal: String,
     },
+    /// Wait for a process to exit and exit with its status.
+    Wait { process: String },
     /// Forget a finished process.
     Rm {
-        id: i32,
+        process: String,
         /// Kill it first if it is still running.
         #[arg(short, long)]
         force: bool,
@@ -130,7 +137,13 @@ enum Cmd {
         #[arg(short, long)]
         recursive: bool,
     },
-    /// Show daemon capabilities.
+    /// Freeze or thaw every process tree (requires cgroups).
+    Freeze {
+        /// Thaw instead of freezing.
+        #[arg(long)]
+        thaw: bool,
+    },
+    /// Show daemon state and capabilities.
     Info,
 }
 
@@ -138,6 +151,14 @@ fn key_value(s: &str) -> Result<(String, String), String> {
     s.split_once('=')
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .ok_or_else(|| format!("expected KEY=VALUE, got {s:?}"))
+}
+
+/// Process ids are 32 hex digits; anything else is a name.
+fn process_ref(s: &str) -> pb::ProcessRef {
+    let is_id = s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit());
+    pb::ProcessRef {
+        r#ref: Some(if is_id { pb::process_ref::Ref::Id(s.into()) } else { pb::process_ref::Ref::Name(s.into()) }),
+    }
 }
 
 #[derive(Clone)]
@@ -155,28 +176,22 @@ impl Interceptor for Auth {
 type Intercepted = tonic::service::interceptor::InterceptedService<Channel, Auth>;
 
 struct Clients {
-    sessions: SessionsClient<Intercepted>,
-    process: ProcessServiceClient<Intercepted>,
-    watcher: FileWatcherServiceClient<Intercepted>,
+    processes: ProcessesClient<Intercepted>,
+    files: FilesClient<Intercepted>,
+    system: SystemClient<Intercepted>,
 }
 
-async fn connect(cli: &Cli) -> Result<Clients, String> {
-    let channel = Endpoint::from_shared(cli.addr.clone())
-        .map_err(|e| format!("invalid address {}: {e}", cli.addr))?
-        .connect_timeout(Duration::from_secs(5))
-        .http2_keep_alive_interval(Duration::from_secs(20))
-        .connect()
-        .await
-        .map_err(|e| format!("connect {}: {e}", cli.addr))?;
+async fn clients(cli: &Cli) -> Result<Clients, String> {
+    let channel = connect::channel(&cli.addr).await?;
     let auth = match &cli.token {
         Some(t) => Some(format!("Bearer {t}").parse().map_err(|_| "token is not valid ASCII".to_string())?),
         None => None,
     };
     let auth = Auth(auth);
     Ok(Clients {
-        sessions: SessionsClient::with_interceptor(channel.clone(), auth.clone()),
-        process: ProcessServiceClient::with_interceptor(channel.clone(), auth.clone()),
-        watcher: FileWatcherServiceClient::with_interceptor(channel, auth),
+        processes: ProcessesClient::with_interceptor(channel.clone(), auth.clone()),
+        files: FilesClient::with_interceptor(channel.clone(), auth.clone()),
+        system: SystemClient::with_interceptor(channel, auth),
     })
 }
 
@@ -200,137 +215,172 @@ fn main() {
     std::process::exit(code.into());
 }
 
-fn config(spawn: &SpawnArgs) -> ppb::ProcessConfig {
-    ppb::ProcessConfig {
-        command: spawn.command.clone(),
-        env_vars: spawn.env.iter().cloned().collect(),
-        cwd: spawn.cwd.clone(),
+fn spec(a: &SpecArgs, stdin: bool) -> pb::Spec {
+    let terminal = a.tty.then(|| {
+        let (cols, rows) = terminal::size().unwrap_or((80, 24));
+        pb::Terminal { cols: cols as u32, rows: rows as u32 }
+    });
+    pb::Spec {
+        command: a.command.clone(),
+        env: a.env.iter().cloned().collect(),
+        cwd: a.cwd.clone(),
+        terminal,
+        stdin,
+        limits: Some(pb::Limits {
+            memory_bytes: a.memory,
+            cpu_millis: a.cpus,
+            timeout: a.timeout.and_then(|d| prost_types::Duration::try_from(d).ok()),
+            ..pb::Limits::default()
+        }),
+        user: a.user.clone(),
     }
 }
 
-fn pty(tty: bool) -> Option<ppb::Pty> {
-    tty.then(|| {
-        let (cols, rows) = terminal::size().unwrap_or((80, 24));
-        ppb::Pty { cols: cols as u32, rows: rows as u32 }
-    })
-}
-
 async fn run(cli: Cli) -> Result<u8, String> {
-    let mut c = connect(&cli).await?;
+    let mut c = clients(&cli).await?;
     match cli.command {
-        Cmd::Run { spawn, attach, interactive, label, timeout, memory, cpus, retain } => {
-            let limits = kpb::Limits {
-                memory_bytes: memory,
-                cpu_millis: cpus,
-                timeout: timeout.and_then(|d| prost_types::Duration::try_from(d).ok()),
-                ..kpb::Limits::default()
-            };
+        Cmd::Run { spec: s, attach, interactive, name, label, retain } => {
             let p = c
-                .sessions
-                .spawn(kpb::SpawnRequest {
-                    config: Some(config(&spawn)),
-                    pty: pty(spawn.tty),
-                    limits: Some(limits),
-                    retain_bytes: retain,
+                .processes
+                .start(pb::StartRequest {
+                    spec: Some(spec(&s, interactive || attach)),
+                    name,
+                    request_id: String::new(),
                     labels: label.into_iter().collect(),
-                    stdin: interactive || attach,
+                    retain_bytes: retain,
                 })
                 .await
                 .map_err(status)?
                 .into_inner();
             if !attach {
-                println!("{}", p.process_id);
+                println!("{}", p.id);
                 return Ok(0);
             }
-            eprintln!("axectl: attached to process {} (Ctrl-P Ctrl-Q detaches)", p.process_id);
-            attach_to(&mut c, p.process_id, None, false, true).await
+            eprintln!("axectl: attached to process {} (Ctrl-P Ctrl-Q detaches)", p.id);
+            attach_to(&mut c, &p.id, None, false, true).await
         }
-        Cmd::Exec { spawn } => exec(&mut c, &spawn).await,
-        Cmd::Attach { id, from, lossy, interactive } => attach_to(&mut c, id, from, lossy, interactive).await,
-        Cmd::Logs { id, follow, from } => {
+        Cmd::Exec { spec: s } => {
             let stream = c
-                .sessions
-                .attach(kpb::AttachRequest { process_id: id, from_offset: from, lossy: true, no_follow: !follow })
+                .processes
+                .run(pb::RunRequest {
+                    start: Some(pb::StartRequest { spec: Some(spec(&s, true)), ..Default::default() }),
+                    detach: false,
+                })
                 .await
                 .map_err(status)?
                 .into_inner();
-            // Reports its own success, like `docker logs`; `attach` is the
-            // command that exits with the process's status.
-            print_output(stream).await.map(|_| 0)
+            follow(&mut c, stream, true, false).await
+        }
+        Cmd::Attach { process, from, lossy, interactive } => {
+            attach_to(&mut c, &process, from, lossy, interactive).await
+        }
+        Cmd::Logs { process, follow: keep, from } => {
+            let mut stream = c
+                .processes
+                .attach(pb::AttachRequest {
+                    process: Some(process_ref(&process)),
+                    from_offset: from,
+                    lossy: true,
+                    no_follow: !keep,
+                })
+                .await
+                .map_err(status)?
+                .into_inner();
+            while let Some(ev) = stream.next().await {
+                print_event(ev.map_err(status)?);
+            }
+            // Reports its own success, like `docker logs`; `attach` and
+            // `wait` exit with the process's status.
+            Ok(0)
         }
         Cmd::Ps { label } => {
             let list = c
-                .sessions
-                .list(kpb::ListRequest { labels: label.into_iter().collect() })
+                .processes
+                .list(pb::ListRequest { labels: label.into_iter().collect() })
                 .await
                 .map_err(status)?
                 .into_inner();
             print_table(&list.processes);
             Ok(0)
         }
-        Cmd::Kill { id, signal } => {
+        Cmd::Kill { process, signal } => {
             let signal = parse_signal(&signal)?;
-            c.sessions
-                .signal(kpb::SignalRequest { process_id: id, signal, leader_only: false })
+            c.processes
+                .signal(pb::SignalRequest { process: Some(process_ref(&process)), signal, leader_only: false })
                 .await
                 .map_err(status)?;
             Ok(0)
         }
-        Cmd::Rm { id, force } => {
-            c.sessions.remove(kpb::RemoveRequest { process_id: id, kill: force }).await.map_err(status)?;
+        Cmd::Wait { process } => {
+            let p = c.processes.wait(process_ref(&process)).await.map_err(status)?.into_inner();
+            Ok(exit_code(&p))
+        }
+        Cmd::Rm { process, force } => {
+            c.processes
+                .remove(pb::RemoveRequest { process: Some(process_ref(&process)), kill: force })
+                .await
+                .map_err(status)?;
             Ok(0)
         }
         Cmd::Watch { path, recursive } => {
-            let mut stream =
-                c.watcher.watch_dir(wpb::WatchDirRequest { path, recursive }).await.map_err(status)?.into_inner();
+            let mut stream = c.files.watch(pb::WatchRequest { path, recursive }).await.map_err(status)?.into_inner();
             while let Some(ev) = stream.next().await {
-                let ev = ev.map_err(status)?;
-                let kind = wpb::FileEventType::try_from(ev.r#type).unwrap_or(wpb::FileEventType::Unspecified);
-                match kind {
-                    wpb::FileEventType::Error => println!("ERROR {}", ev.error),
-                    k => println!("{} {}", k.as_str_name().trim_start_matches("FILE_EVENT_TYPE_"), ev.path),
+                match ev.map_err(status)?.event {
+                    Some(pb::watch_event::Event::Change(ch)) => {
+                        let kind = pb::ChangeKind::try_from(ch.kind).unwrap_or(pb::ChangeKind::Unspecified);
+                        println!("{} {}", kind.as_str_name().trim_start_matches("CHANGE_KIND_"), ch.path);
+                    }
+                    Some(pb::watch_event::Event::Error(e)) => println!("ERROR {}", e.message),
+                    _ => {}
                 }
             }
             Ok(0)
         }
+        Cmd::Freeze { thaw } => {
+            let r =
+                c.system.freeze(pb::FreezeRequest { frozen: !thaw, timeout: None }).await.map_err(status)?.into_inner();
+            println!("{} of {} process trees {}", r.changed, r.total, if thaw { "thawed" } else { "frozen" });
+            Ok(0)
+        }
         Cmd::Info => {
-            let i = c.sessions.info(kpb::InfoRequest {}).await.map_err(status)?.into_inner();
+            let i = c.system.info(pb::InfoRequest {}).await.map_err(status)?.into_inner();
+            let h = c.system.health(pb::HealthRequest {}).await.map_err(status)?.into_inner();
             println!("version        {}", i.version);
             println!("instance       {}", i.instance_id);
             println!("generation     {}", i.generation);
+            println!("ready          {}", h.ready);
+            println!("eviction       {}", if h.eviction_pending { "pending" } else { "-" });
             println!("root           {}", i.root_dir);
             println!("pid1           {}", i.pid1);
             println!("subreaper      {}", i.subreaper);
             println!("cgroup         {}", if i.cgroup.is_empty() { "-" } else { &i.cgroup });
             println!("retain         {} (max {})", i.default_retain_bytes, i.max_retain_bytes);
+            println!("budget         {} bytes, {} processes", i.output_budget_bytes, i.max_processes);
             Ok(0)
         }
     }
 }
 
 fn status(s: tonic::Status) -> String {
-    format!("{}: {}", code_name(s.code()), s.message())
-}
-
-fn code_name(c: tonic::Code) -> &'static str {
-    match c {
+    let what = match s.code() {
         tonic::Code::NotFound => "not found",
         tonic::Code::InvalidArgument => "invalid argument",
         tonic::Code::PermissionDenied => "permission denied",
         tonic::Code::FailedPrecondition => "failed precondition",
+        tonic::Code::AlreadyExists => "already exists",
         tonic::Code::Unauthenticated => "unauthenticated",
         tonic::Code::Unavailable => "unavailable",
         tonic::Code::ResourceExhausted => "resource exhausted",
         _ => "error",
-    }
+    };
+    format!("{what}: {}", s.message())
 }
 
 fn parse_signal(s: &str) -> Result<i32, String> {
     if let Ok(n) = s.parse::<i32>() {
         return Ok(n);
     }
-    let name = s.trim_start_matches("SIG").to_ascii_uppercase();
-    Ok(match name.as_str() {
+    Ok(match s.trim_start_matches("SIG").to_ascii_uppercase().as_str() {
         "HUP" => libc::SIGHUP,
         "INT" => libc::SIGINT,
         "QUIT" => libc::SIGQUIT,
@@ -345,24 +395,27 @@ fn parse_signal(s: &str) -> Result<i32, String> {
     })
 }
 
-fn print_table(ps: &[kpb::Process]) {
-    println!("{:<6} {:<8} {:<10} {:<6} {:>10}  COMMAND", "ID", "PID", "STATE", "EXIT", "OUTPUT");
+fn exit_code(p: &pb::Process) -> u8 {
+    p.exit.as_ref().map(|e| e.exit_code.clamp(0, 255) as u8).unwrap_or(0)
+}
+
+fn print_table(ps: &[pb::Process]) {
+    println!("{:<32}  {:<12} {:<8} {:<10} {:<5} {:>9}  COMMAND", "ID", "NAME", "PID", "STATE", "EXIT", "OUTPUT");
     for p in ps {
-        let state = match kpb::State::try_from(p.state) {
-            Ok(kpb::State::Running) => "running",
-            Ok(kpb::State::Exited) => "exited",
+        let state = match (&p.exit, pb::State::try_from(p.state)) {
+            (Some(e), _) if e.oom_killed => "oom-killed",
+            (Some(e), _) if e.timed_out => "timed-out",
+            (_, Ok(pb::State::Running)) => "running",
+            (_, Ok(pb::State::Exited)) => "exited",
             _ => "?",
-        };
-        let state = match &p.exit {
-            Some(e) if e.oom_killed => "oom-killed",
-            Some(e) if e.timed_out => "timed-out",
-            _ => state,
         };
         let exit = p.exit.as_ref().map(|e| e.exit_code.to_string()).unwrap_or_else(|| "-".into());
         let pid = if p.pid > 0 { p.pid.to_string() } else { "-".into() };
+        let name = if p.name.is_empty() { "-" } else { &p.name };
         println!(
-            "{:<6} {:<8} {:<10} {:<6} {:>10}  {}",
-            p.process_id,
+            "{:<32}  {:<12} {:<8} {:<10} {:<5} {:>9}  {}",
+            p.id,
+            name,
             pid,
             state,
             exit,
@@ -372,85 +425,62 @@ fn print_table(ps: &[kpb::Process]) {
     }
 }
 
-/// Writes output events to stdout/stderr. Returns the exit code if the
-/// stream reported one.
-async fn print_output(mut stream: tonic::Streaming<kpb::AttachEvent>) -> Result<Option<u8>, String> {
-    let mut stdout = std::io::stdout();
-    let mut stderr = std::io::stderr();
-    while let Some(ev) = stream.next().await {
-        match ev.map_err(status)?.event {
-            Some(kpb::attach_event::Event::Output(o)) => {
-                if o.stream == kpb::OutputStream::Stderr as i32 {
-                    let _ = stderr.write_all(&o.data);
-                } else {
-                    let _ = stdout.write_all(&o.data);
-                    let _ = stdout.flush();
-                }
+/// Writes an output event to stdout or stderr. Returns the exit code when
+/// the event is the process's exit.
+fn print_event(ev: pb::ProcessEvent) -> Option<u8> {
+    match ev.event? {
+        pb::process_event::Event::Output(o) => {
+            if o.stream == pb::OutputStream::Stderr as i32 {
+                let _ = std::io::stderr().write_all(&o.data);
+            } else {
+                let mut out = std::io::stdout();
+                let _ = out.write_all(&o.data);
+                let _ = out.flush();
             }
-            Some(kpb::attach_event::Event::Gap(g)) => {
-                eprintln!("axectl: {} bytes of output were dropped", g.to_offset - g.from_offset);
-            }
-            Some(kpb::attach_event::Event::Exit(p)) => {
-                return Ok(p.exit.map(|e| e.exit_code.clamp(0, 255) as u8));
-            }
-            _ => {}
+            None
         }
+        pb::process_event::Event::Gap(g) => {
+            eprintln!("axectl: {} bytes of output were dropped", g.to_offset - g.from_offset);
+            None
+        }
+        pb::process_event::Event::Exited(p) => Some(exit_code(&p)),
+        pb::process_event::Event::Started(_) => None,
     }
-    Ok(None)
 }
 
-async fn exec(c: &mut Clients, spawn: &SpawnArgs) -> Result<u8, String> {
-    let raw = spawn.tty && terminal::is_tty();
-    let mut stream = c
-        .process
-        .start(ppb::StartRequest { config: Some(config(spawn)), pty: pty(spawn.tty) })
-        .await
-        .map_err(status)?
-        .into_inner();
-    let id = match stream.next().await {
-        Some(Ok(ppb::StartResponse { event: Some(ppb::start_response::Event::Init(i)) })) => i.process_id,
-        Some(Err(s)) => return Err(status(s)),
-        _ => return Err("stream ended before the process started".into()),
-    };
-    let _guard = raw.then(terminal::RawMode::enable).transpose().map_err(|e| format!("terminal: {e}"))?;
-    let input = tokio::spawn(forward_stdin(c.process.clone(), id, None, spawn.tty));
-    if spawn.tty {
-        tokio::spawn(forward_resize(c.process.clone(), id));
-    }
-    let mut stdout = std::io::stdout();
-    let mut stderr = std::io::stderr();
-    let mut code = 0;
-    while let Some(ev) = stream.next().await {
-        match ev.map_err(status)?.event {
-            Some(ppb::start_response::Event::Stdout(b)) => {
-                let _ = stdout.write_all(&b);
-                let _ = stdout.flush();
-            }
-            Some(ppb::start_response::Event::Stderr(b)) => {
-                let _ = stderr.write_all(&b);
-            }
-            Some(ppb::start_response::Event::Exit(e)) => code = e.exit_code.clamp(0, 255) as u8,
-            _ => {}
-        }
-    }
-    input.abort();
-    Ok(code)
-}
-
-async fn attach_to(c: &mut Clients, id: i32, from: Option<u64>, lossy: bool, interactive: bool) -> Result<u8, String> {
+async fn attach_to(
+    c: &mut Clients,
+    process: &str,
+    from: Option<u64>,
+    lossy: bool,
+    interactive: bool,
+) -> Result<u8, String> {
     let stream = c
-        .sessions
-        .attach(kpb::AttachRequest { process_id: id, from_offset: from, lossy, no_follow: false })
+        .processes
+        .attach(pb::AttachRequest { process: Some(process_ref(process)), from_offset: from, lossy, no_follow: false })
         .await
         .map_err(status)?
         .into_inner();
+    follow(c, stream, interactive, true).await
+}
+
+/// Follows a process event stream, forwarding stdin and terminal size when
+/// interactive. With `detachable`, Ctrl-P Ctrl-Q leaves the process running.
+async fn follow(
+    c: &mut Clients,
+    stream: tonic::Streaming<pb::ProcessEvent>,
+    interactive: bool,
+    detachable: bool,
+) -> Result<u8, String> {
     let mut stream = stream.peekable();
-    let is_pty = match std::pin::Pin::new(&mut stream).peek().await {
-        Some(Ok(kpb::AttachEvent { event: Some(kpb::attach_event::Event::Process(p)) })) => p.pty,
-        _ => false,
+    let started = match std::pin::Pin::new(&mut stream).peek().await {
+        Some(Ok(pb::ProcessEvent { event: Some(pb::process_event::Event::Started(p)) })) => p.clone(),
+        Some(Err(s)) => return Err(status(s.clone())),
+        _ => return Err("stream ended before the process was described".into()),
     };
-    let raw = interactive && is_pty && terminal::is_tty();
-    let _guard = raw.then(terminal::RawMode::enable).transpose().map_err(|e| format!("terminal: {e}"))?;
+    let target = pb::ProcessRef { r#ref: Some(pb::process_ref::Ref::Id(started.id.clone())) };
+    let raw = interactive && started.terminal && terminal::is_tty();
+    let guard = raw.then(terminal::RawMode::enable).transpose().map_err(|e| format!("terminal: {e}"))?;
     let (detach_tx, detach_rx) = tokio::sync::oneshot::channel();
     // Only an explicit Ctrl-P Ctrl-Q detaches; a dropped sender never does.
     let detached = async move {
@@ -459,39 +489,30 @@ async fn attach_to(c: &mut Clients, id: i32, from: Option<u64>, lossy: bool, int
         }
     };
     tokio::pin!(detached);
-    let input = interactive.then(|| tokio::spawn(forward_stdin(c.process.clone(), id, Some(detach_tx), is_pty)));
+    let input = interactive.then(|| {
+        tokio::spawn(forward_stdin(
+            c.processes.clone(),
+            target.clone(),
+            detachable.then_some(detach_tx),
+            started.terminal,
+        ))
+    });
     if raw {
-        tokio::spawn(forward_resize(c.process.clone(), id));
-        let _ = c.process.resize_tty(resize_request(id)).await;
+        tokio::spawn(forward_resize(c.processes.clone(), target.clone()));
+        let _ = c.processes.resize(resize_request(&target)).await;
     }
-    let mut stdout = std::io::stdout();
-    let mut stderr = std::io::stderr();
     let code = loop {
         let ev = tokio::select! {
             ev = stream.next() => ev,
             () = &mut detached => {
-                drop(_guard);
-                eprintln!("\r\naxectl: detached from process {id}");
+                drop(guard);
+                eprintln!("\r\naxectl: detached from process {}", started.id);
                 return Ok(0);
             }
         };
         let Some(ev) = ev else { break 0 };
-        match ev.map_err(status)?.event {
-            Some(kpb::attach_event::Event::Output(o)) => {
-                if o.stream == kpb::OutputStream::Stderr as i32 {
-                    let _ = stderr.write_all(&o.data);
-                } else {
-                    let _ = stdout.write_all(&o.data);
-                    let _ = stdout.flush();
-                }
-            }
-            Some(kpb::attach_event::Event::Gap(g)) => {
-                eprintln!("axectl: {} bytes of output were dropped", g.to_offset - g.from_offset);
-            }
-            Some(kpb::attach_event::Event::Exit(p)) => {
-                break p.exit.map(|e| e.exit_code.clamp(0, 255) as u8).unwrap_or(0);
-            }
-            _ => {}
+        if let Some(code) = print_event(ev.map_err(status)?) {
+            break code;
         }
     };
     if let Some(i) = input {
@@ -503,28 +524,22 @@ async fn attach_to(c: &mut Clients, id: i32, from: Option<u64>, lossy: bool, int
 const CTRL_P: u8 = 0x10;
 const CTRL_Q: u8 = 0x11;
 
-/// Forwards local stdin to the process. With `detach`, Ctrl-P Ctrl-Q ends
-/// the attachment instead of being forwarded. Without a terminal, EOF on
-/// local stdin closes the process's stdin.
+/// Forwards local stdin to the process, ending its input on local EOF.
 async fn forward_stdin(
-    mut client: ProcessServiceClient<Intercepted>,
-    id: i32,
-    detach: Option<tokio::sync::oneshot::Sender<()>>,
-    pty: bool,
+    mut client: ProcessesClient<Intercepted>,
+    target: pb::ProcessRef,
+    mut detach: Option<tokio::sync::oneshot::Sender<()>>,
+    terminal: bool,
 ) {
     let mut stdin = tokio::io::stdin();
     let mut buf = vec![0u8; 8192];
-    let mut detach = detach;
     let mut armed = false;
     loop {
         let n = match stdin.read(&mut buf).await {
             Ok(0) | Err(_) => {
-                if !pty {
-                    let eof = ppb::WriteStdinRequest {
-                        process_id: id,
-                        payload: Some(ppb::write_stdin_request::Payload::Eof(())),
-                    };
-                    let _ = client.write_stdin(eof).await;
+                if !terminal {
+                    let eof = pb::WriteInputRequest { process: Some(target.clone()), eof: true, ..Default::default() };
+                    let _ = client.write_input(eof).await;
                 }
                 return;
             }
@@ -557,25 +572,22 @@ async fn forward_stdin(
         if data.is_empty() {
             continue;
         }
-        let req = ppb::WriteStdinRequest {
-            process_id: id,
-            payload: Some(ppb::write_stdin_request::Payload::Input(data.into())),
-        };
-        if client.write_stdin(req).await.is_err() {
+        let req = pb::WriteInputRequest { process: Some(target.clone()), data: data.into(), ..Default::default() };
+        if client.write_input(req).await.is_err() {
             return;
         }
     }
 }
 
-fn resize_request(id: i32) -> ppb::ResizeTtyRequest {
+fn resize_request(target: &pb::ProcessRef) -> pb::ResizeRequest {
     let (cols, rows) = terminal::size().unwrap_or((80, 24));
-    ppb::ResizeTtyRequest { process_id: id, cols: cols as u32, rows: rows as u32 }
+    pb::ResizeRequest { process: Some(target.clone()), cols: cols as u32, rows: rows as u32 }
 }
 
-async fn forward_resize(mut client: ProcessServiceClient<Intercepted>, id: i32) {
+async fn forward_resize(mut client: ProcessesClient<Intercepted>, target: pb::ProcessRef) {
     let Ok(mut winch) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change()) else { return };
     while winch.recv().await.is_some() {
-        if client.resize_tty(resize_request(id)).await.is_err() {
+        if client.resize(resize_request(&target)).await.is_err() {
             return;
         }
     }

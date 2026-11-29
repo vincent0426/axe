@@ -20,6 +20,6 @@ pub mod supervisor;
 pub mod watch;
 
 pub use error::{Error, Result};
-pub use process::{Command, Exit, Limits, Process, ProcessId, Status, Stdio, WinSize};
+pub use process::{Command, Exit, Limits, Process, ProcessId, Status, Stdio, User, WinSize};
 pub use reaper::{ExitStatus, Usage};
 pub use supervisor::{Config, SpawnOptions, Supervisor};

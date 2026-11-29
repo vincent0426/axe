@@ -12,7 +12,7 @@ use tonic::{Request, Response, Status};
 
 use crate::Daemon;
 use crate::errors::status;
-use crate::process_service::async_stream;
+use crate::exec::async_stream;
 
 const BATCH_WINDOW: Duration = Duration::from_millis(250);
 

@@ -1,20 +1,25 @@
-//! Drives a real axed binary over gRPC.
+//! Drives a real axed binary over its native API and the sandboxd adapter.
 
 use std::net::TcpListener;
+use std::path::PathBuf;
 use std::process::{Child, Stdio};
 use std::time::Duration;
 
 use futures::StreamExt;
-use axe_proto::axe::v1 as kpb;
-use axe_proto::axe::v1::sessions_client::SessionsClient;
+use hyper_util::rt::TokioIo;
+use axe_proto::axe::v1 as pb;
+use axe_proto::axe::v1::files_client::FilesClient;
+use axe_proto::axe::v1::processes_client::ProcessesClient;
+use axe_proto::axe::v1::system_client::SystemClient;
 use axe_proto::process::v1 as ppb;
 use axe_proto::process::v1::process_service_client::ProcessServiceClient;
-use tonic::transport::Channel;
+use tonic::transport::{Channel, Endpoint};
 
 struct Daemon {
     child: Child,
     channel: Channel,
-    _root: tempfile::TempDir,
+    root: tempfile::TempDir,
+    socket: PathBuf,
 }
 
 impl Drop for Daemon {
@@ -24,57 +29,74 @@ impl Drop for Daemon {
     }
 }
 
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
-}
-
-async fn start() -> Daemon {
+async fn start(extra: &[&str]) -> Daemon {
     let root = tempfile::tempdir().unwrap();
-    let (grpc, rest) = (free_port(), free_port());
+    let socket = root.path().join("axed.sock");
+    // The test binds the gRPC socket and hands it over (`fd://`), so
+    // parallel tests can never race for a port and reach each other's daemon.
+    let grpc = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = grpc.local_addr().unwrap();
+    let fd = std::os::fd::AsRawFd::as_raw_fd(&grpc);
+    // SAFETY: clears close-on-exec on a descriptor we own so axed inherits it.
+    unsafe { libc::fcntl(fd, libc::F_SETFD, 0) };
     #[allow(clippy::zombie_processes, reason = "Daemon::drop waits")]
     let child = std::process::Command::new(env!("CARGO_BIN_EXE_axed"))
-        .args(["--listen-host", "127.0.0.1", "--cgroups", "off", "--log-format", "text"])
-        .args(["--grpc-port", &grpc.to_string(), "--rest-port", &rest.to_string()])
+        .args(["--cgroups", "off", "--log-format", "text", "--listen-host", "127.0.0.1"])
+        .args(["--rest-port", "0"])
+        .arg(format!("--listen=fd://{fd}"))
+        .arg(format!("--listen=unix://{}?auth=none", socket.display()))
+        .args(extra)
         .arg("--root-dir")
-        .arg(root.path())
+        .arg(root.path().join("ws"))
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    let endpoint = format!("http://127.0.0.1:{grpc}");
-    for _ in 0..100 {
-        if let Ok(channel) = Channel::from_shared(endpoint.clone()).unwrap().connect().await {
-            return Daemon { child, channel, _root: root };
+    drop(grpc);
+    let channel = Channel::from_shared(format!("http://{addr}")).unwrap().connect_lazy();
+    // The inherited socket accepts connections before axed runs, so only
+    // an answered call means the daemon is up, with every listener bound.
+    // Unauthenticated means it answered too.
+    for _ in 0..200 {
+        match SystemClient::new(channel.clone()).health(pb::HealthRequest {}).await {
+            Ok(_) => return Daemon { child, channel, root, socket },
+            Err(s) if s.code() == tonic::Code::Unauthenticated => return Daemon { child, channel, root, socket },
+            Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
     }
     panic!("axed did not start");
 }
 
-fn spawn_req(script: &str) -> kpb::SpawnRequest {
-    kpb::SpawnRequest {
-        config: Some(ppb::ProcessConfig {
-            command: vec!["sh".into(), "-c".into(), script.into()],
-            ..Default::default()
-        }),
-        ..Default::default()
-    }
+fn spec(script: &str) -> pb::Spec {
+    pb::Spec { command: vec!["sh".into(), "-c".into(), script.into()], ..Default::default() }
 }
 
-fn output(ev: &kpb::AttachEvent) -> Option<(u64, Vec<u8>)> {
+fn by_id(id: &str) -> pb::ProcessRef {
+    pb::ProcessRef { r#ref: Some(pb::process_ref::Ref::Id(id.into())) }
+}
+
+fn output(ev: &pb::ProcessEvent) -> Option<(u64, Vec<u8>)> {
     match &ev.event {
-        Some(kpb::attach_event::Event::Output(o)) => Some((o.offset, o.data.to_vec())),
+        Some(pb::process_event::Event::Output(o)) => Some((o.offset, o.data.to_vec())),
         _ => None,
     }
 }
 
 #[tokio::test]
 async fn detached_process_survives_disconnect_and_replays_from_offset() {
-    let d = start().await;
-    let mut sessions = SessionsClient::new(d.channel.clone());
-    let p = sessions.spawn(spawn_req("echo first; sleep 0.5; echo second; exit 4")).await.unwrap().into_inner();
+    let d = start(&[]).await;
+    let mut procs = ProcessesClient::new(d.channel.clone());
+    let p = procs
+        .start(pb::StartRequest {
+            spec: Some(spec("echo first; sleep 0.5; echo second; exit 4")),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(p.id.len(), 32, "ids are opaque 128-bit handles");
 
-    let mut first = sessions
-        .attach(kpb::AttachRequest { process_id: p.process_id, ..Default::default() })
+    let mut first = procs
+        .attach(pb::AttachRequest { process: Some(by_id(&p.id)), ..Default::default() })
         .await
         .unwrap()
         .into_inner();
@@ -88,8 +110,8 @@ async fn detached_process_survives_disconnect_and_replays_from_offset() {
     assert_eq!(seen, b"first\n");
     drop(first);
 
-    let mut again = sessions
-        .attach(kpb::AttachRequest { process_id: p.process_id, from_offset: Some(6), ..Default::default() })
+    let mut again = procs
+        .attach(pb::AttachRequest { process: Some(by_id(&p.id)), from_offset: Some(6), ..Default::default() })
         .await
         .unwrap()
         .into_inner();
@@ -100,24 +122,42 @@ async fn detached_process_survives_disconnect_and_replays_from_offset() {
             assert!(offset >= 6);
             rest.extend(data);
         }
-        if let Some(kpb::attach_event::Event::Exit(p)) = ev.event {
+        if let Some(pb::process_event::Event::Exited(p)) = ev.event {
             exit = p.exit;
         }
     }
     assert_eq!(rest, b"second\n");
     assert_eq!(exit.unwrap().exit_code, 4);
 
-    let listed = sessions.list(kpb::ListRequest::default()).await.unwrap().into_inner();
-    let record = listed.processes.iter().find(|x| x.process_id == p.process_id).unwrap();
-    assert_eq!(record.state, kpb::State::Exited as i32);
-    sessions.remove(kpb::RemoveRequest { process_id: p.process_id, kill: false }).await.unwrap();
-    let gone = sessions.attach(kpb::AttachRequest { process_id: p.process_id, ..Default::default() }).await;
-    assert_eq!(gone.unwrap_err().code(), tonic::Code::NotFound);
+    procs.remove(pb::RemoveRequest { process: Some(by_id(&p.id)), kill: false }).await.unwrap();
+    assert_eq!(procs.get(by_id(&p.id)).await.unwrap_err().code(), tonic::Code::NotFound);
 }
 
 #[tokio::test]
-async fn start_stream_disconnect_kills_the_process_tree() {
-    let d = start().await;
+async fn run_without_detach_kills_the_tree_when_the_stream_ends() {
+    let d = start(&[]).await;
+    let mut procs = ProcessesClient::new(d.channel.clone());
+    let run = pb::RunRequest {
+        start: Some(pb::StartRequest { spec: Some(spec("sleep 60 & echo $!; wait")), ..Default::default() }),
+        detach: false,
+    };
+    let mut stream = procs.run(run).await.unwrap().into_inner();
+    let mut line = Vec::new();
+    while let Some(ev) = stream.next().await {
+        if let Some((_, data)) = output(&ev.unwrap()) {
+            line.extend(data);
+            if line.ends_with(b"\n") {
+                break;
+            }
+        }
+    }
+    drop(stream);
+    assert_process_gone(String::from_utf8_lossy(&line).trim().parse().unwrap()).await;
+}
+
+#[tokio::test]
+async fn sandboxd_start_disconnect_kills_the_process_tree() {
+    let d = start(&[]).await;
     let mut process = ProcessServiceClient::new(d.channel.clone());
     let req = ppb::StartRequest {
         config: Some(ppb::ProcessConfig {
@@ -127,38 +167,48 @@ async fn start_stream_disconnect_kills_the_process_tree() {
         pty: None,
     };
     let mut stream = process.start(req).await.unwrap().into_inner();
-    let mut grandchild = None;
+    let mut line = Vec::new();
     while let Some(ev) = stream.next().await {
         if let Some(ppb::start_response::Event::Stdout(b)) = ev.unwrap().event {
-            grandchild = Some(String::from_utf8_lossy(&b).trim().parse::<i32>().unwrap());
-            break;
+            line.extend_from_slice(&b);
+            if line.ends_with(b"\n") {
+                break;
+            }
         }
     }
-    let grandchild = grandchild.unwrap();
     drop(stream);
+    assert_process_gone(String::from_utf8_lossy(&line).trim().parse().unwrap()).await;
+}
 
+async fn assert_process_gone(pid: i32) {
     for _ in 0..100 {
-        let alive = std::fs::read_to_string(format!("/proc/{grandchild}/stat")).is_ok_and(|s| !s.contains(") Z "));
+        let alive = std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| !s.contains(") Z "));
         if !alive {
             return;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    panic!("grandchild {grandchild} survived the client disconnect");
+    panic!("process {pid} survived the client disconnect");
 }
 
 #[tokio::test]
 async fn lossy_attach_reports_dropped_output() {
-    let d = start().await;
-    let mut sessions = SessionsClient::new(d.channel.clone());
-    let mut req = spawn_req("head -c 300000 /dev/zero");
-    req.retain_bytes = 65536;
-    let p = sessions.spawn(req).await.unwrap().into_inner();
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    let d = start(&[]).await;
+    let mut procs = ProcessesClient::new(d.channel.clone());
+    let p = procs
+        .start(pb::StartRequest {
+            spec: Some(spec("head -c 300000 /dev/zero")),
+            retain_bytes: 65536,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    procs.wait(by_id(&p.id)).await.unwrap();
 
-    let mut stream = sessions
-        .attach(kpb::AttachRequest {
-            process_id: p.process_id,
+    let mut stream = procs
+        .attach(pb::AttachRequest {
+            process: Some(by_id(&p.id)),
             from_offset: Some(0),
             lossy: true,
             ..Default::default()
@@ -166,15 +216,122 @@ async fn lossy_attach_reports_dropped_output() {
         .await
         .unwrap()
         .into_inner();
-    let mut gap = None;
-    let mut bytes = 0;
+    let (mut gap, mut bytes) = (None, 0);
     while let Some(ev) = stream.next().await {
         match ev.unwrap().event {
-            Some(kpb::attach_event::Event::Gap(g)) => gap = Some((g.from_offset, g.to_offset)),
-            Some(kpb::attach_event::Event::Output(o)) => bytes += o.data.len(),
+            Some(pb::process_event::Event::Gap(g)) => gap = Some((g.from_offset, g.to_offset)),
+            Some(pb::process_event::Event::Output(o)) => bytes += o.data.len(),
             _ => {}
         }
     }
     assert_eq!(gap, Some((0, 300000 - 65536)));
     assert_eq!(bytes, 65536);
+}
+
+fn header(path: &str) -> pb::WriteChunk {
+    pb::WriteChunk {
+        chunk: Some(pb::write_chunk::Chunk::Header(pb::WriteHeader { path: path.into(), ..Default::default() })),
+    }
+}
+
+fn data(b: &[u8]) -> pb::WriteChunk {
+    pb::WriteChunk { chunk: Some(pb::write_chunk::Chunk::Data(b.to_vec().into())) }
+}
+
+#[tokio::test]
+async fn streamed_writes_commit_atomically_and_reads_honour_offsets() {
+    let d = start(&[]).await;
+    let mut files = FilesClient::new(d.channel.clone());
+    let commit = pb::WriteChunk { chunk: Some(pb::write_chunk::Chunk::Commit(pb::WriteCommit { size: Some(11) })) };
+    let chunks = vec![header("dir/f.txt"), data(b"hello "), data(b"world"), commit];
+    let info = files.write(futures::stream::iter(chunks)).await.unwrap().into_inner();
+    assert_eq!(info.size, 11);
+
+    let mut read =
+        files.read(pb::ReadRequest { path: "dir/f.txt".into(), offset: 6, length: 0 }).await.unwrap().into_inner();
+    let mut body = Vec::new();
+    while let Some(c) = read.next().await {
+        if let Some(pb::file_chunk::Chunk::Data(d)) = c.unwrap().chunk {
+            body.extend_from_slice(&d);
+        }
+    }
+    assert_eq!(body, b"world");
+
+    // A client that vanishes mid-upload must leave nothing at the path.
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    tx.send(header("dir/partial")).await.unwrap();
+    tx.send(data(b"half")).await.unwrap();
+    let upload = tokio::spawn({
+        let mut files = files.clone();
+        async move { files.write(tokio_stream::wrappers::ReceiverStream::new(rx)).await }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    upload.abort();
+    let _ = upload.await;
+    drop(tx);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let left: Vec<_> =
+        std::fs::read_dir(d.root.path().join("ws/dir")).unwrap().flatten().map(|e| e.file_name()).collect();
+    assert_eq!(left, ["f.txt"], "an aborted upload left something behind");
+}
+
+#[tokio::test]
+async fn each_listener_applies_its_own_auth() {
+    let token = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(token.path(), "s3cret").unwrap();
+    let d = start(&["--auth-token-file", token.path().to_str().unwrap()]).await;
+
+    let tcp = SystemClient::new(d.channel.clone()).info(pb::InfoRequest {}).await;
+    assert_eq!(tcp.unwrap_err().code(), tonic::Code::Unauthenticated);
+
+    let path = d.socket.clone();
+    let unix = Endpoint::from_static("http://axed")
+        .connect_with_connector(tower::service_fn(move |_| {
+            let path = path.clone();
+            async move { tokio::net::UnixStream::connect(path).await.map(TokioIo::new) }
+        }))
+        .await
+        .unwrap();
+    let info = SystemClient::new(unix).info(pb::InfoRequest {}).await.expect("the unix listener has auth=none");
+    assert_eq!(info.into_inner().instance_id.len(), 32);
+}
+
+#[tokio::test]
+async fn serves_over_vsock() {
+    // SAFETY: probing for AF_VSOCK support; the fd is closed right away.
+    let probe = unsafe { libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM, 0) };
+    if probe < 0 {
+        eprintln!("skipping: no AF_VSOCK in this kernel");
+        return;
+    }
+    unsafe { libc::close(probe) };
+    let port = 20000 + (std::process::id() % 10000);
+    let _d = start(&[&format!("--listen=vsock://any:{port}?auth=none")]).await;
+    let channel = Endpoint::from_static("http://axed")
+        .connect_with_connector(tower::service_fn(move |_| async move { vsock_connect(1, port).map(TokioIo::new) }))
+        .await
+        .expect("connect over vsock loopback");
+    let health = SystemClient::new(channel).health(pb::HealthRequest {}).await.unwrap().into_inner();
+    assert!(health.ready);
+}
+
+fn vsock_connect(cid: u32, port: u32) -> std::io::Result<tokio::net::UnixStream> {
+    use std::os::fd::FromRawFd;
+    // SAFETY: plain socket syscalls on a descriptor owned immediately.
+    unsafe {
+        let fd = libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let std = std::os::unix::net::UnixStream::from_raw_fd(fd);
+        let mut addr: libc::sockaddr_vm = std::mem::zeroed();
+        addr.svm_family = libc::AF_VSOCK as libc::sa_family_t;
+        addr.svm_cid = cid;
+        addr.svm_port = port;
+        if libc::connect(fd, (&raw const addr).cast(), std::mem::size_of::<libc::sockaddr_vm>() as u32) < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        std.set_nonblocking(true)?;
+        tokio::net::UnixStream::from_std(std)
+    }
 }
