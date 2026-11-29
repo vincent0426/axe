@@ -4,6 +4,7 @@ description = "AXE protocol definitions: the native axe.v1 API, plus the Agent S
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]

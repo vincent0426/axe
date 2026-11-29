@@ -1,6 +1,6 @@
 # AXE design
 
-This document explains why AXE is built the way it is: the research behind the scope, the decisions that shape the code, and the alternatives that lost.
+This document explains why AXE is built the way it is: the problem it solves, what it leaves out, the decisions that shape the code, and the alternatives that lost.
 
 ## What problem AXE solves
 
@@ -30,10 +30,10 @@ Four parts, in dependency order:
 
 - `axe`, the engine. It supervises processes, keeps their output, tracks lifecycle across suspends, confines filesystem access, watches directories and applies limits. It has no network or protocol code and can be embedded directly.
 - `axe.v1`, the native API (`proto/axe/v1`), served by `axed/src/native`. It is self-contained: it imports no other project's types.
-- Adapters (`axed/src/adapters`), thin translations of other projects' protocols onto the engine. Kubernetes Agent Sandbox is the first. An adapter maps wire formats and error codes; semantics live in the engine.
+- Adapters (`axed/src/adapters`), thin translations of other projects' protocols onto the engine. Kubernetes Agent Sandbox and Agent Substrate have one each. An adapter maps wire formats and error codes; semantics live in the engine.
 - `axed` and `axectl`, the daemon and CLI.
 
-The survey also produced a list of things AXE deliberately does not build. They belong to the provider, a higher layer, or an ordinary process:
+AXE deliberately does not build these. They belong to the provider, a higher layer, or an ordinary process:
 
 - Code interpreters and Jupyter contexts. A kernel is a process.
 - Persistent shell sessions with command injection. Detached processes with PTYs replace them without shell-parsing hazards.
@@ -49,17 +49,17 @@ The survey also produced a list of things AXE deliberately does not build. They 
 
 ### The engine is the product; protocols are adapters
 
-The first version of axed served sandboxd's protocol and a native API that borrowed sandboxd's message types. That made Kubernetes Agent Sandbox an architectural dependency. Now the engine defines the semantics, `axe.v1` is self-contained, and sandboxd's protocol is an adapter that can be switched off (`--agent-sandbox=false`). Its quirks, such as a `Start` stream owning its process, are adapter behavior: native `Run` offers the same lifetime explicitly (`detach: false`), and native `Start` is detached.
+The engine defines the semantics, `axe.v1` is self-contained, and sandboxd's protocol is an adapter that can be switched off (`--agent-sandbox=false`). A native API built on sandboxd's message types would have made Kubernetes Agent Sandbox an architectural dependency. Its quirks, such as a `Start` stream owning its process, are adapter behavior: native `Run` offers the same lifetime explicitly (`detach: false`), and native `Start` is detached.
 
 Two adapters exist: Kubernetes Agent Sandbox (sandboxd) and Agent Substrate's guest API (`ateenv.v1alpha`). The second needed nothing from the engine but per-stream offsets on output chunks, which confirms the engine is protocol-neutral rather than shaped around sandboxd. E2B's `envd` protocol is the obvious third: E2B's SDKs speak it and CubeSandbox reimplements it. It is deferred, not rejected. It needs a Connect-RPC server (unary, server- and client-streaming over HTTP/1.1 and HTTP/2) plus envd's REST surface and pid-and-tag identity, and CubeSandbox already ships a Rust implementation of the protocol. The value an envd adapter adds over that is AXE's engine underneath it, which is worth building when a provider wants it.
 
 ### One output log per process, addressed by byte offset
 
-Each process has one log holding stdout and stderr interleaved in write order. Every byte has an absolute offset. A client that reconnects passes the offset after the last byte it saw and gets exactly the rest, or a gap event naming the range that was evicted. The log keeps the newest `retain_bytes` (default 1 MiB). Memory grows only with actual output, and pumps read into a per-thread scratch buffer, so an idle process holds no output buffer at all.
+Each process has one log holding stdout and stderr interleaved in write order. Every byte has an absolute offset. A client that reconnects passes the offset after the last byte it saw and gets exactly the rest, or a gap event naming the range that was evicted. The log keeps the newest `--retain` bytes (default 1 MiB). Memory grows only with actual output, and pumps read into a per-thread scratch buffer, so an idle process holds no output buffer at all.
 
 A reader is either lossless or lossy. A lossless reader pins the bytes it has not read: when the log is full, the writer waits, the pipe fills, and the process blocks on `write`. That is the backpressure a terminal gives, and attached runs use it so they never drop output. A lossy reader never slows the process and gets gap events instead. With no lossless readers attached, a detached process never blocks on output.
 
-Every process reserves its retention from a global budget (`--output-budget-bytes`) and a slot from a process cap until it is forgotten. A new process evicts the oldest finished records to fit and is refused when running processes fill the budget, so output memory is bounded however many processes clients start.
+Every process reserves its retention from a global budget (`--output-budget`) and a slot from a process cap until it is forgotten. A new process evicts the oldest finished records to fit and is refused when running processes fill the budget, so output memory is bounded however many processes clients start.
 
 The alternative was a bounded channel per subscriber. It would duplicate every byte per reader and cannot replay history to a late reader.
 
@@ -103,7 +103,7 @@ axed often runs as PID 1 next to code it must assume is hostile, and its release
 - **No blocking on swapped files.** Copies open sources non-blocking and recheck the type after opening, so a file swapped for a FIFO is refused, not read forever. Watches are added through the descriptor resolution produced, never by reopening a path.
 - **Nothing leaks into children.** At startup axed marks every inherited descriptor close-on-exec, so a supervised process cannot accept on an `fd://` listener or read anything else axed was handed.
 - **Clients cannot exhaust descriptors.** All listeners share one connection cap of half the descriptor limit; excess connections wait in the kernel backlog. A gRPC connection must deliver the HTTP/2 preface and its first frame within 10 seconds, counted in bytes so trickling does not help, and HTTP/2 keepalive covers it after that. REST runs on hyper's header-read timeout, set by `--http-idle-timeout`, which starts each time a connection waits for a request: it closes idle keep-alive connections and trickled headers but never a request being processed. Writes stuck that long and uploads stalled that long also close the connection. Concurrent watches share one limit across protocols.
-- **Buffered output is bounded twice.** Retained output draws from `--output-budget-bytes`; unary `Execute` and `Exec` responses, which must be buffered whole, draw from a second budget of the same size, keep a prefix of the output when it runs out, and report truncation instead of waiting.
+- **Buffered output is bounded twice.** Retained output draws from `--output-budget`; unary `Execute` and `Exec` responses, which must be buffered whole, draw from a second budget of the same size, keep a prefix of the output when it runs out, and report truncation instead of waiting.
 - **Exits clean up everything.** When a process that is not kept exits, whatever it left running dies with its cgroup (or process group), and the cgroup is removed. Cgroup removal happens on the blocking pool after the registry lock is released, so cleanup never stalls spawning.
 
 ### Errors map once, at the edge

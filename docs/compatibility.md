@@ -1,6 +1,6 @@
 # Compatibility with sandboxd
 
-axed's Agent Sandbox adapter (`crates/axed/src/adapters/agent_sandbox`, on by default, off with `--agent-sandbox=false`) implements the Kubernetes Agent Sandbox runtime API as defined by `packages/sandboxd` in kubernetes-sigs/agent-sandbox. The protos in `proto/process` and `proto/watcher` are copied unchanged, the upstream Go and Python SDKs pass their conformance suites unmodified (`conformance/`), and `conformance/kind/run.sh` runs upstream's two example templates on kind with only the image swapped, driven by upstream's Go client example and the TypeScript SDK, with identical results for sandboxd and axed. This page lists every place where axed intentionally behaves differently. Anything not listed here is a bug.
+axed's Agent Sandbox adapter (`crates/axed/src/adapters/agent_sandbox`, on by default, off with `--agent-sandbox=false`) implements the Kubernetes Agent Sandbox runtime API as defined by `packages/sandboxd` in kubernetes-sigs/agent-sandbox. The protos in `proto/process` and `proto/watcher` are copied unchanged, the upstream Go and Python SDKs pass their conformance suites unmodified (`tests/run.sh go`, `tests/run.sh python`), and `tests/run.sh kind` runs upstream's two example templates on kind with only the image swapped, driven by upstream's Go client example and the TypeScript SDK, with identical results for sandboxd and axed. This page lists every place where axed intentionally behaves differently. Anything not listed here is a bug.
 
 ## Processes
 
@@ -35,4 +35,4 @@ axed takes sandboxd's command line as Go parses it: every sandboxd flag with the
 ## Additions
 
 - axed also serves AXE's native API, `axe.v1`, on every listener. It is a separate API with its own process ids; the adapter's integer ids address the same processes only through the adapter's own RPCs.
-- New flags: `--listen`, `--agent-sandbox`, `--on-sigterm`, `--cgroups`, `--retain-bytes`, `--max-retain-bytes`, `--max-finished`, `--output-budget-bytes`, `--max-processes` and `--log-format`. `--rest-port 0` lets the kernel pick a port.
+- New flags: `--listen`, `--agent-sandbox`, `--on-sigterm`, `--cgroups`, `--retain`, `--max-retain`, `--max-finished`, `--output-budget`, `--max-processes` and `--log-format`. `--rest-port 0` lets the kernel pick a port.
