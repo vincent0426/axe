@@ -49,9 +49,8 @@ Agent Substrate (github.com/agent-substrate/substrate) multiplexes many suspende
 - Memory restores are transparent, and detached processes with offset replay are the model the platform assumes: clients reconnect and continue.
 - A cold-boot fallback starts a new axed instance. `instance_id` changes and old process ids are unknown, so no client mistakes a new process for an old one.
 - `--on-sigterm=stay` satisfies the eviction contract: axed keeps running and reports `eviction_pending` through `System.Health`.
-- Point the template's wakeup probe at a axed endpoint (for example the Agent Sandbox `/v1/health`).
-
-Substrate's own guest API (`ateenv.v1alpha`) is not implemented; it is a candidate for a second adapter.
+- `--agent-substrate` serves Substrate's guest API, `ateenv.v1alpha`, so axed can replace `ate-env-guest`. Substrate's own guest tests pass against it (`conformance/run-substrate.sh`, 22 tests). Three tests that configure server-side policies axed does not have (a concurrency cap, a log size cap, a default timeout) are skipped.
+- `ate-env-guest` serves its wakeup probe, `GET /readyz`, on its gRPC port. axed does not; point the template's wakeup probe at the Agent Sandbox adapter's `GET /v1/health` on `--rest-port` instead.
 
 ## CRIU
 

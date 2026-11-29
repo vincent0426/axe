@@ -37,7 +37,8 @@ Against upstream sandboxd, both as production builds in identical pinned contain
 | Linux containers (runc) | Tested | Unit, integration and SDK conformance suites |
 | gVisor | Tested, including checkpoint/restore | `portability/gvisor.sh`, `portability/gvisor-checkpoint.sh` |
 | Kata Containers, Firecracker | vsock transport tested on loopback; not yet run inside a real microVM | `crates/axed/tests/daemon.rs` |
-| Kubernetes Agent Sandbox | Drop-in for sandboxd; upstream Go and Python SDKs pass unmodified | `conformance/` |
+| Kubernetes Agent Sandbox | Drop-in for sandboxd; upstream Go and Python SDKs pass unmodified | `conformance/run-go.sh`, `conformance/run-python.sh` |
+| Agent Substrate | Drop-in guest (`--agent-substrate`); Substrate's own guest tests pass | `conformance/run-substrate.sh` |
 
 [docs/portability.md](docs/portability.md) covers each platform in detail, including Agent Substrate.
 
@@ -45,7 +46,7 @@ Against upstream sandboxd, both as production builds in identical pinned contain
 
 - `crates/axe` is the engine: supervisor, output log, reaper, lifecycle, confined filesystem, watcher, cgroups. It knows nothing about networks or protocols, and can be embedded directly.
 - `crates/axe-proto` holds the protocols: `proto/axe/v1` is AXE's native API, and `proto/process` and `proto/watcher` are the Agent Sandbox protos, copied unchanged.
-- `crates/axed` is the daemon. `native/` serves `axe.v1`; `adapters/agent_sandbox/` is a thin translation of the sandboxd API onto the engine.
+- `crates/axed` is the daemon. `native/` serves `axe.v1`; `adapters/` holds thin translations of other projects' protocols onto the engine: the Kubernetes Agent Sandbox API (sandboxd) and Agent Substrate's guest API (`ateenv.v1alpha`).
 - `crates/axectl` is the CLI.
 
 AXE targets Linux. On other systems, build and test inside the dev container with `scripts/dev`.
@@ -104,6 +105,7 @@ axectl info
 | `--max-finished` | `256` | Finished processes kept for reattach before the oldest is forgotten. |
 | `--on-sigterm` | `shutdown` | `stay` keeps running and reports `eviction_pending`, so the platform can suspend the sandbox instead of losing it. SIGINT always shuts down. |
 | `--agent-sandbox` | `true` | Serve the Kubernetes Agent Sandbox API: its gRPC services on every listener and its REST API on `--rest-port`. |
+| `--agent-substrate` | `false` | Serve Agent Substrate's guest API (`ateenv.v1alpha`) on every listener. |
 | `--log-format` | `json` | `json` or `text`. Set the level with `AXE_LOG`. |
 
 With `--agent-sandbox`, every sandboxd flag is accepted with the same meaning (`--grpc-port`, `--rest-port`, `--listen-host`, `--metadata-env-prefix`, `--shutdown-timeout`, `--stream-chunk-size`, the `--execute-*` limits). [docs/compatibility.md](docs/compatibility.md) lists every intentional difference from sandboxd.
@@ -118,6 +120,7 @@ AXE is not an isolation boundary; the sandbox around it is. Within that boundary
 scripts/dev cargo test --workspace     # Linux container via Docker
 conformance/run-go.sh                  # upstream Agent Sandbox Go SDK against axed
 conformance/run-python.sh              # upstream Agent Sandbox Python SDK against axed
+conformance/run-substrate.sh           # Agent Substrate's guest tests against axed
 portability/gvisor.sh                  # engine and daemon under gVisor
 portability/gvisor-checkpoint.sh       # gVisor checkpoint/restore end to end
 bench/run.sh                           # comparative benchmark against sandboxd
@@ -127,4 +130,4 @@ bench/run.sh                           # comparative benchmark against sandboxd
 
 ## License
 
-Apache License 2.0. `proto/process` and `proto/watcher` are copyright The Kubernetes Authors under the same license.
+Apache License 2.0. `proto/process` and `proto/watcher` are copyright The Kubernetes Authors, and `proto/ateenv` is copyright Google LLC, under the same license.
