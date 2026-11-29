@@ -382,3 +382,35 @@ async fn file_downloads_on_one_connection_carry_the_file_bytes() {
     assert!(got[1] == data, "full download differs from the file");
     assert!(got[2] == data[1_000_000..=2_100_000], "range download differs from the file");
 }
+
+/// The test hands axed its gRPC socket as `fd://`; a supervised process
+/// must not inherit it, or it could accept axed's clients.
+#[tokio::test]
+async fn supervised_processes_inherit_only_stdio() {
+    let d = start(&[]).await;
+    let out = ProcessesClient::new(d.channel.clone())
+        .exec(pb::ExecRequest { spec: Some(spec("ls /proc/$$/fd")), ..Default::default() })
+        .await
+        .unwrap()
+        .into_inner();
+    let fds: Vec<String> = String::from_utf8(out.stdout.to_vec()).unwrap().split_whitespace().map(Into::into).collect();
+    assert_eq!(fds, ["0", "1", "2"], "the shell sees descriptors beyond stdio");
+}
+
+#[tokio::test]
+async fn idle_rest_connections_are_closed() {
+    use std::io::Read;
+    let d = start(&["--http-idle-timeout", "1s"]).await;
+    let port = d.rest_port;
+    let read = tokio::task::spawn_blocking(move || {
+        let mut tcp = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let started = std::time::Instant::now();
+        let n = tcp.read(&mut [0; 16]);
+        (n.map_err(|e| e.kind()), started.elapsed())
+    })
+    .await
+    .unwrap();
+    assert_eq!(read.0, Ok(0), "axed should close the idle connection");
+    assert!(read.1 < Duration::from_secs(5), "closed after {:?}", read.1);
+}

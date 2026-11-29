@@ -13,6 +13,7 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, ready};
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::connect_info::Connected;
@@ -20,6 +21,8 @@ use axum::serve::IncomingStream;
 use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncWrite, Interest, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
+
+use crate::listen::{ConnectionLimit, Guarded, Timeout};
 
 const CHUNK: usize = 1 << 20;
 
@@ -44,7 +47,7 @@ pub struct Regions(Arc<Mutex<VecDeque<Region>>>);
 
 impl Connected<IncomingStream<'_, Listener>> for Regions {
     fn connect_info(stream: IncomingStream<'_, Listener>) -> Self {
-        stream.io().regions.clone()
+        stream.io().get_ref().regions.clone()
     }
 }
 
@@ -68,20 +71,25 @@ pub fn body(regions: Regions, file: File, start: u64, len: u64) -> Body {
     Body::from_stream(chunks)
 }
 
-pub struct Listener(pub TcpListener);
+pub struct Listener {
+    pub tcp: TcpListener,
+    pub limit: ConnectionLimit,
+    pub idle_timeout: Duration,
+}
 
 impl axum::serve::Listener for Listener {
-    type Io = Conn;
+    type Io = Guarded<Conn>;
     type Addr = SocketAddr;
 
-    async fn accept(&mut self) -> (Conn, SocketAddr) {
-        let (tcp, addr) = axum::serve::Listener::accept(&mut self.0).await;
+    async fn accept(&mut self) -> (Guarded<Conn>, SocketAddr) {
+        let slot = self.limit.acquire().await;
+        let (tcp, addr) = axum::serve::Listener::accept(&mut self.tcp).await;
         drop(tcp.set_nodelay(true));
-        (Conn { tcp, regions: Regions::default() }, addr)
+        (Guarded::new(Conn { tcp, regions: Regions::default() }, slot, Timeout::Idle(self.idle_timeout)), addr)
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.0.local_addr()
+        self.tcp.local_addr()
     }
 }
 

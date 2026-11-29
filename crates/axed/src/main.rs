@@ -159,6 +159,9 @@ pub struct Daemon {
 fn main() {
     let args = Args::parse();
     init_logging(args.log_format);
+    if let Err(e) = cloexec_inherited() {
+        tracing::warn!(error = %e, "could not mark inherited descriptors close-on-exec; supervised processes may inherit them");
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_name("axed")
@@ -255,12 +258,15 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         }
         false => None,
     };
+    let limit = listen::ConnectionLimit::from_rlimit();
     let mut servers = tokio::task::JoinSet::new();
     let mut endpoints = Vec::new();
     for (l, acceptor) in acceptors {
         let token = if l.auth { token.clone() } else { auth::Token::default() };
         let router = grpc_router(&daemon, token, args.agent_sandbox, args.agent_substrate)?;
-        servers.spawn(router.serve_with_incoming_shutdown(acceptor.incoming(), wait_for(shutdown_rx.clone())));
+        servers.spawn(
+            router.serve_with_incoming_shutdown(acceptor.incoming(limit.clone()), wait_for(shutdown_rx.clone())),
+        );
         endpoints.push(l.endpoint.to_string());
     }
     let mut rest_task = if let Some(rest_listener) = rest_listener {
@@ -270,6 +276,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             Arc::clone(&daemon),
             token,
             args.http_idle_timeout,
+            limit,
             wait_for(shutdown_rx),
         )))
     } else {
@@ -370,6 +377,26 @@ fn grpc_router(
             .add_service(FileSystemServiceServer::with_interceptor(FileSystemService::new(d()), auth));
     }
     Ok(router)
+}
+
+/// Marks every descriptor above stderr close-on-exec. Whatever started axed
+/// may have left descriptors open, sockets included, and supervised
+/// processes must not inherit them. axed still uses its own, `fd://`
+/// listeners among them; close-on-exec only stops them crossing an exec.
+fn cloexec_inherited() -> std::io::Result<()> {
+    // SAFETY: close_range with CLOSE_RANGE_CLOEXEC closes nothing; it only sets a flag.
+    if unsafe { libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, libc::CLOSE_RANGE_CLOEXEC) } == 0 {
+        return Ok(());
+    }
+    // Kernels before 5.11, and gVisor, lack the flag.
+    for entry in std::fs::read_dir("/proc/self/fd")? {
+        let Some(fd) = entry?.file_name().to_str().and_then(|n| n.parse::<i32>().ok()).filter(|fd| *fd > 2) else {
+            continue;
+        };
+        // SAFETY: F_SETFD on a descriptor number; one that closed meanwhile just fails with EBADF.
+        unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+    }
+    Ok(())
 }
 
 fn nonzero(d: Duration) -> Option<Duration> {

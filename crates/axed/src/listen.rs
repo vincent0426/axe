@@ -11,12 +11,16 @@ use std::net::SocketAddr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use futures::Stream;
 use tokio::io::unix::AsyncFd;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::time::{Instant, Sleep};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Endpoint {
@@ -110,6 +114,9 @@ impl Endpoint {
                 // SAFETY: the operator handed this descriptor to us; we own it now.
                 let owned = unsafe { OwnedFd::from_raw_fd(*fd) };
                 set_nonblocking(&owned)?;
+                // Inherited descriptors stay open across exec; without this
+                // every supervised process could accept our clients.
+                rustix::io::fcntl_setfd(&owned, rustix::io::FdFlags::CLOEXEC)?;
                 Acceptor::Raw(register(owned)?)
             }
         })
@@ -187,12 +194,19 @@ impl Acceptor {
     }
 
     /// Connections as a stream, skipping per-connection accept errors so one
-    /// bad client cannot stop the listener.
-    pub fn incoming(self) -> impl Stream<Item = io::Result<Conn>> + Send {
-        futures::stream::unfold(self, |acceptor| async move {
+    /// bad client cannot stop the listener. Each connection holds a slot of
+    /// `limit` and is closed if it sends nothing for `FIRST_BYTE_TIMEOUT`.
+    pub fn incoming(self, limit: ConnectionLimit) -> impl Stream<Item = io::Result<Guarded<Conn>>> + Send {
+        futures::stream::unfold((self, limit), |(acceptor, limit)| async move {
             loop {
+                let permit = limit.acquire().await;
                 match acceptor.accept().await {
-                    Ok(c) => return Some((Ok(c), acceptor)),
+                    Ok(c) => {
+                        return Some((
+                            Ok(Guarded::new(c, permit, Timeout::FirstByte(FIRST_BYTE_TIMEOUT))),
+                            (acceptor, limit),
+                        ));
+                    }
                     Err(e) => {
                         tracing::debug!(error = %e, "accept failed");
                         if matches!(e.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) {
@@ -210,9 +224,139 @@ pub enum Conn {
     Unix(UnixStream),
 }
 
-impl tonic::transport::server::Connected for Conn {
+impl tonic::transport::server::Connected for Guarded<Conn> {
     type ConnectInfo = ();
     fn connect_info(&self) -> Self::ConnectInfo {}
+}
+
+/// gRPC clients start with the HTTP/2 preface at once; HTTP/2 keepalive
+/// pings cover idle connections after that.
+const FIRST_BYTE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Caps open client connections across every listener, so clients cannot
+/// take the descriptors that spawning processes and opening files need.
+/// Connections beyond it wait in the kernel's accept backlog.
+#[derive(Clone)]
+pub struct ConnectionLimit(Arc<Semaphore>);
+
+impl ConnectionLimit {
+    /// Half the descriptor limit, leaving the rest for processes and files.
+    pub fn from_rlimit() -> Self {
+        let soft = rustix::process::getrlimit(rustix::process::Resource::Nofile).current.unwrap_or(1 << 16);
+        Self::new((soft / 2).clamp(16, 1 << 16) as usize)
+    }
+
+    pub fn new(connections: usize) -> Self {
+        Self(Arc::new(Semaphore::new(connections)))
+    }
+
+    pub async fn acquire(&self) -> OwnedSemaphorePermit {
+        Arc::clone(&self.0).acquire_owned().await.expect("the connection semaphore is never closed")
+    }
+}
+
+pub enum Timeout {
+    /// Close unless the client sends something within this long.
+    FirstByte(Duration),
+    /// Close after this long without reading or writing anything.
+    Idle(Duration),
+}
+
+/// A connection holding a slot of its listener's [`ConnectionLimit`], closed
+/// with `TimedOut` when its [`Timeout`] passes.
+pub struct Guarded<C> {
+    inner: C,
+    _slot: OwnedSemaphorePermit,
+    idle: Option<Duration>,
+    deadline: Option<Pin<Box<Sleep>>>,
+}
+
+impl<C> Guarded<C> {
+    pub fn new(inner: C, slot: OwnedSemaphorePermit, timeout: Timeout) -> Self {
+        let (idle, first) = match timeout {
+            Timeout::FirstByte(d) => (None, d),
+            Timeout::Idle(d) => (Some(d), d),
+        };
+        Self { inner, _slot: slot, idle, deadline: Some(Box::pin(tokio::time::sleep(first))) }
+    }
+
+    pub fn get_ref(&self) -> &C {
+        &self.inner
+    }
+
+    fn progressed(&mut self) {
+        match (self.idle, &mut self.deadline) {
+            (Some(d), Some(sleep)) => sleep.as_mut().reset(Instant::now() + d),
+            _ => self.deadline = None,
+        }
+    }
+
+    fn expired(&mut self, cx: &mut Context<'_>) -> bool {
+        self.deadline.as_mut().is_some_and(|sleep| sleep.as_mut().poll(cx).is_ready())
+    }
+}
+
+fn timed_out() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "connection idle too long")
+}
+
+impl<C: AsyncRead + Unpin> AsyncRead for Guarded<C> {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        match Pin::new(&mut self.inner).poll_read(cx, buf) {
+            Poll::Ready(r) => {
+                if buf.filled().len() > before {
+                    self.progressed();
+                }
+                Poll::Ready(r)
+            }
+            Poll::Pending if self.expired(cx) => Poll::Ready(Err(timed_out())),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl<C: AsyncWrite + Unpin> Guarded<C> {
+    fn track(&mut self, cx: &mut Context<'_>, r: Poll<io::Result<usize>>) -> Poll<io::Result<usize>> {
+        match r {
+            Poll::Ready(Ok(n)) if n > 0 => {
+                if self.idle.is_some() {
+                    self.progressed();
+                }
+                Poll::Ready(Ok(n))
+            }
+            Poll::Pending if self.expired(cx) => Poll::Ready(Err(timed_out())),
+            r => r,
+        }
+    }
+}
+
+impl<C: AsyncWrite + Unpin> AsyncWrite for Guarded<C> {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        let r = Pin::new(&mut self.inner).poll_write(cx, buf);
+        self.track(cx, r)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let r = Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
+        self.track(cx, r)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
 }
 
 impl AsyncRead for Conn {

@@ -23,6 +23,7 @@ use tokio::net::TcpListener;
 use super::sendfile;
 use crate::Daemon;
 use crate::auth::{TOKEN_HEADER, Token};
+use crate::listen::ConnectionLimit;
 use crate::timefmt::rfc3339;
 
 const MAX_LISTING_ENTRIES: usize = 10_000;
@@ -33,7 +34,8 @@ pub async fn serve(
     listener: TcpListener,
     daemon: Arc<Daemon>,
     token: Token,
-    _idle_timeout: Duration,
+    idle_timeout: Duration,
+    limit: ConnectionLimit,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
     let app = Router::new()
@@ -45,9 +47,12 @@ pub async fn serve(
         .layer(DefaultBodyLimit::disable())
         .layer(middleware::from_fn_with_state(token, authenticate))
         .with_state(daemon);
-    axum::serve(sendfile::Listener(listener), app.into_make_service_with_connect_info::<sendfile::Regions>())
-        .with_graceful_shutdown(shutdown)
-        .await
+    axum::serve(
+        sendfile::Listener { tcp: listener, limit, idle_timeout },
+        app.into_make_service_with_connect_info::<sendfile::Regions>(),
+    )
+    .with_graceful_shutdown(shutdown)
+    .await
 }
 
 struct ApiError(StatusCode, &'static str, String);
