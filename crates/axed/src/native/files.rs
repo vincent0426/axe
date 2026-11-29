@@ -42,6 +42,11 @@ fn info(e: Entry) -> pb::FileInfo {
     }
 }
 
+/// Native paths are relative to the root, or absolute under it.
+fn inside(root: &Root, path: &str) -> Result<(), Status> {
+    root.reject_outside(path).map_err(status)
+}
+
 /// Runs a blocking filesystem call off the async runtime.
 async fn blocking<T: Send + 'static>(
     root: &Arc<Root>,
@@ -59,11 +64,13 @@ impl pb::files_server::Files for Files {
 
     async fn stat(&self, req: Request<pb::StatRequest>) -> Result<Response<pb::FileInfo>, Status> {
         let path = req.into_inner().path;
+        inside(&self.daemon.root, &path)?;
         Ok(Response::new(info(blocking(&self.daemon.root, move |r| r.stat(&path)).await?)))
     }
 
     async fn list(&self, req: Request<pb::ListDirRequest>) -> Result<Response<Self::ListStream>, Status> {
         let req = req.into_inner();
+        inside(&self.daemon.root, &req.path)?;
         let depth = (req.depth != 0).then_some(req.depth as usize);
         let entries = blocking(&self.daemon.root, move |r| r.list(&req.path, depth, LIST_LIMIT)).await?;
         Ok(Response::new(async_stream(move |tx| async move {
@@ -76,6 +83,7 @@ impl pb::files_server::Files for Files {
 
     async fn make_dir(&self, req: Request<pb::MakeDirRequest>) -> Result<Response<pb::FileInfo>, Status> {
         let req = req.into_inner();
+        inside(&self.daemon.root, &req.path)?;
         let mode = if req.mode == 0 { 0o755 } else { req.mode & 0o7777 };
         let e = blocking(&self.daemon.root, move |r| {
             r.mkdir(&req.path, mode, req.parents)?;
@@ -87,6 +95,8 @@ impl pb::files_server::Files for Files {
 
     async fn r#move(&self, req: Request<pb::TransferRequest>) -> Result<Response<pb::TransferResponse>, Status> {
         let req = req.into_inner();
+        inside(&self.daemon.root, &req.source)?;
+        inside(&self.daemon.root, &req.destination)?;
         blocking(&self.daemon.root, move |r| r.transfer(&req.source, &req.destination, Transfer::Move, req.overwrite))
             .await?;
         Ok(Response::new(pb::TransferResponse {}))
@@ -94,6 +104,8 @@ impl pb::files_server::Files for Files {
 
     async fn copy(&self, req: Request<pb::TransferRequest>) -> Result<Response<pb::TransferResponse>, Status> {
         let req = req.into_inner();
+        inside(&self.daemon.root, &req.source)?;
+        inside(&self.daemon.root, &req.destination)?;
         blocking(&self.daemon.root, move |r| r.transfer(&req.source, &req.destination, Transfer::Copy, req.overwrite))
             .await?;
         Ok(Response::new(pb::TransferResponse {}))
@@ -101,12 +113,14 @@ impl pb::files_server::Files for Files {
 
     async fn remove(&self, req: Request<pb::RemovePathRequest>) -> Result<Response<pb::RemovePathResponse>, Status> {
         let req = req.into_inner();
+        inside(&self.daemon.root, &req.path)?;
         blocking(&self.daemon.root, move |r| r.remove(&req.path, req.recursive)).await?;
         Ok(Response::new(pb::RemovePathResponse {}))
     }
 
     async fn read(&self, req: Request<pb::ReadRequest>) -> Result<Response<Self::ReadStream>, Status> {
         let req = req.into_inner();
+        inside(&self.daemon.root, &req.path)?;
         let path = req.path.clone();
         let (mut file, entry) = match blocking(&self.daemon.root, move |r| r.open(&path)).await? {
             Opened::File(f, e) => (f, e),
@@ -158,6 +172,7 @@ impl pb::files_server::Files for Files {
             Some(Err(e)) => return Err(e),
             _ => return Err(Status::invalid_argument("the first message must be a header")),
         };
+        inside(&self.daemon.root, &header.path)?;
         let mode = if header.mode == 0 { 0o644 } else { header.mode & 0o7777 };
         let path = header.path.clone();
         let sink = match pb::WriteMode::try_from(header.write_mode).unwrap_or(pb::WriteMode::Replace) {
@@ -236,6 +251,7 @@ impl pb::files_server::Files for Files {
 
     async fn watch(&self, req: Request<pb::WatchRequest>) -> Result<Response<Self::WatchStream>, Status> {
         let req = req.into_inner();
+        inside(&self.daemon.root, &req.path)?;
         let mut watcher = Watcher::new(&self.daemon.root, &req.path, req.recursive).map_err(status)?;
         let mut shutdown = self.daemon.shutdown.clone();
         Ok(Response::new(async_stream(move |tx| async move {

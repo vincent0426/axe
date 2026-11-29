@@ -3,6 +3,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "../../proto/process/v1/process.proto",
         "../../proto/watcher/v1/watcher.proto",
         "../../proto/axe/v1/axe.proto",
+        "../../proto/ateenv/v1alpha/guest.proto",
     ];
     for p in &protos {
         println!("cargo:rerun-if-changed={p}");

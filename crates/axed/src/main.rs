@@ -65,6 +65,9 @@ struct Args {
     /// on every listener and its REST API on --rest-port.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     agent_sandbox: bool,
+    /// Serve Agent Substrate's guest API (ateenv.v1alpha) on every listener.
+    #[arg(long)]
+    agent_substrate: bool,
     /// What SIGTERM does.
     #[arg(long, value_enum, default_value = "shutdown")]
     on_sigterm: OnSigterm,
@@ -249,7 +252,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let mut endpoints = Vec::new();
     for (l, acceptor) in acceptors {
         let token = if l.auth { token.clone() } else { auth::Token::default() };
-        let router = grpc_router(&daemon, token, args.agent_sandbox)?;
+        let router = grpc_router(&daemon, token, args.agent_sandbox, args.agent_substrate)?;
         servers.spawn(router.serve_with_incoming_shutdown(acceptor.incoming(), wait_for(shutdown_rx.clone())));
         endpoints.push(l.endpoint.to_string());
     }
@@ -272,6 +275,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         version = env!("CARGO_PKG_VERSION"),
         listen = ?endpoints,
         agent_sandbox = args.agent_sandbox,
+        agent_substrate = args.agent_substrate,
         root = %daemon.root.path().display(),
         instance = supervisor.lifecycle().instance(),
         pid1 = std::process::id() == 1,
@@ -327,6 +331,7 @@ fn grpc_router(
     daemon: &Arc<Daemon>,
     token: auth::Token,
     agent_sandbox: bool,
+    agent_substrate: bool,
 ) -> Result<tonic::transport::server::Router, Box<dyn std::error::Error>> {
     let reflection = tonic_reflection::server::Builder::configure()
         .register_encoded_file_descriptor_set(axe_proto::FILE_DESCRIPTOR_SET)
@@ -348,8 +353,16 @@ fn grpc_router(
             ))
             .add_service(FileWatcherServiceServer::with_interceptor(
                 agent_sandbox::watcher::WatcherService::new(d()),
-                auth,
+                auth.clone(),
             ));
+    }
+    if agent_substrate {
+        use adapters::agent_substrate::{FileSystemService, ProcessService};
+        use axe_proto::ateenv::v1alpha::file_system_service_server::FileSystemServiceServer;
+        use axe_proto::ateenv::v1alpha::process_service_server::ProcessServiceServer as SubstrateProcessServer;
+        router = router
+            .add_service(SubstrateProcessServer::with_interceptor(ProcessService::new(d()), auth.clone()))
+            .add_service(FileSystemServiceServer::with_interceptor(FileSystemService::new(d()), auth));
     }
     Ok(router)
 }
