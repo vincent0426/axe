@@ -81,17 +81,17 @@ up
 k info
 
 echo "==> processes, PTYs, limits and tree kill inside the microVM"
-k info | grep -q '^pid1 *true' || fail "axed is not PID 1"
+grep -q '^pid1 *true' <<<"$(k info)" || fail "axed is not PID 1"
 echo "guest cgroup controllers: $(k exec -- cat /sys/fs/cgroup/cgroup.subtree_control)"
-k info | grep -q '^cgroup *-' && fail "axed did not take the guest's cgroup v2 hierarchy"
+grep -q '^cgroup *-' <<<"$(k info)" && fail "axed did not take the guest's cgroup v2 hierarchy"
 id=$(k run -- sh -c 'echo hi; sleep 0.5; echo bye')
 k wait "$id" >/dev/null
 [ "$(k logs "$id")" = "$(printf 'hi\nbye')" ] || fail "logs: $(k logs "$id")"
 [ "$(k attach --from 3 "$id")" = bye ] || fail "attach from offset 3"
-k exec -t -- tty | grep -q '^/dev/pts/' || fail "no pseudo-terminal"
+grep -q '^/dev/pts/' <<<"$(k exec -t -- tty)" || fail "no pseudo-terminal"
 id=$(k run --memory 33554432 -- sh -c 'x=$(yes | head -c 200000000); echo survived')
 k wait "$id" >/dev/null || true
-k ps | grep -q "^$id .*oom-killed" || fail "memory limit not enforced: $(k ps | grep "^$id")"
+grep -q "^$id .*oom-killed" <<<"$(k ps)" || fail "memory limit not enforced: $(grep "^$id" <<<"$(k ps)")"
 id=$(k run -- sh -c 'sleep 300 & sleep 300 & wait')
 sleep 0.5
 k rm -f "$id"
@@ -117,13 +117,13 @@ echo "detected by clocks alone: generation $(k info | awk '/^generation/{print $
 resumed=$(k resumed)
 echo "after axectl resumed: $resumed"
 [ "$(echo "$resumed" | awk '{print $2}' | tr -d ,)" -ge 1 ] || fail "resume not recorded"
-k ps | grep -q "^$id .*running" || fail "detached process did not survive"
+grep -q "^$id .*running" <<<"$(k ps)" || fail "detached process did not survive"
 sleep 2
 after=$(k logs "$id" | wc -l)
 [ "$after" -gt "$before" ] || fail "process stopped producing output ($before -> $after lines)"
 [ "$(k logs --from 0 "$id" | sed -n 1p)" = "tick 0" ] || fail "replay from offset 0"
-for _ in $(seq 40); do k ps | grep -q "^$id .*timed-out" && break; sleep 1; done
-k ps | grep -q "^$id .*timed-out" || fail "timeout never fired"
+for _ in $(seq 40); do grep -q "^$id .*timed-out" <<<"$(k ps)" && break; sleep 1; done
+grep -q "^$id .*timed-out" <<<"$(k ps)" || fail "timeout never fired"
 ticks=$(k logs "$id" | wc -l)
 echo "timed out after $ticks one-second ticks of a 20s limit, with ${freeze}s stopped"
 [ "$ticks" -ge 18 ] || fail "stopped time counted against the timeout"
