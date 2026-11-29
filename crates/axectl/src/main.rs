@@ -181,6 +181,10 @@ async fn connect(cli: &Cli) -> Result<Clients, String> {
 }
 
 fn main() {
+    // Rust ignores SIGPIPE; restore the default so `axectl ps | head` exits
+    // quietly instead of panicking on a closed stdout.
+    // SAFETY: called before any threads start.
+    unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
     let cli = Cli::parse();
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio runtime");
     let code = match runtime.block_on(run(cli)) {
