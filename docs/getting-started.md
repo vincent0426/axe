@@ -1,4 +1,7 @@
-# Getting started
+---
+title: "Getting started"
+description: "Replace sandboxd, run the daemon with axectl, or embed the engine in your own program."
+---
 
 Three ways to use AXE, from least to most work:
 
@@ -118,7 +121,7 @@ axectl info                   # daemon version, limits and capabilities
 
 ## Embed the engine
 
-`crates/axe` is a library: link it into your own agent and skip the daemon. [`examples/embed.rs`](../crates/axe/examples/embed.rs) runs a command, streams its output and works with a confined workspace:
+`crates/axe` is a library: link it into your own agent and skip the daemon. [`examples/embed.rs`](https://github.com/vincent0426/axe/blob/main/crates/axe/examples/embed.rs) runs a command, streams its output and works with a confined workspace:
 
 ```sh
 cargo run -p axe --example embed               # on Linux

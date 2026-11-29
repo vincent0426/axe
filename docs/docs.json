@@ -1,0 +1,42 @@
+{
+  "$schema": "https://mintlify.com/docs.json",
+  "theme": "mint",
+  "name": "AXE",
+  "colors": {
+    "primary": "#DD5516",
+    "light": "#F0703A",
+    "dark": "#B8440F"
+  },
+  "logo": {
+    "light": "/assets/axe-logo-light.png",
+    "dark": "/assets/axe-logo-dark.png"
+  },
+  "favicon": "/assets/favicon.png",
+  "navigation": {
+    "groups": [
+      {
+        "group": "Get started",
+        "pages": ["index", "getting-started"]
+      },
+      {
+        "group": "Reference",
+        "pages": ["configuration", "compatibility", "portability"]
+      },
+      {
+        "group": "Internals",
+        "pages": ["design", "benchmark"]
+      }
+    ]
+  },
+  "navbar": {
+    "primary": {
+      "type": "github",
+      "href": "https://github.com/vincent0426/axe"
+    }
+  },
+  "footer": {
+    "socials": {
+      "github": "https://github.com/vincent0426/axe"
+    }
+  }
+}

@@ -1,4 +1,7 @@
-# Compatibility with sandboxd
+---
+title: "Compatibility with sandboxd"
+description: "Every place axed intentionally behaves differently from sandboxd."
+---
 
 axed's Agent Sandbox adapter (`crates/axed/src/adapters/agent_sandbox`, on by default, off with `--agent-sandbox=false`) implements the Kubernetes Agent Sandbox runtime API as defined by `packages/sandboxd` in kubernetes-sigs/agent-sandbox. The protos in `proto/process` and `proto/watcher` are copied unchanged, the upstream Go and Python SDKs pass their conformance suites unmodified (`tests/run.sh go`, `tests/run.sh python`), and `tests/run.sh kind` runs upstream's two example templates on kind with only the image swapped, driven by upstream's Go client example and the TypeScript SDK, with identical results for sandboxd and axed. This page lists every place where axed intentionally behaves differently. Anything not listed here is a bug.
 

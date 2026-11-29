@@ -1,4 +1,7 @@
-# AXE design
+---
+title: "Design"
+description: "How AXE works, the decisions behind it, and what it leaves out on purpose."
+---
 
 This document explains why AXE is built the way it is: the problem it solves, what it leaves out, the decisions that shape the code, and the alternatives that lost.
 

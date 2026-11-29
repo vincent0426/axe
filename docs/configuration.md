@@ -1,4 +1,7 @@
-# Configuration
+---
+title: "Configuration"
+description: "Every axed flag, the sandboxd-compatible flags, and the axectl commands."
+---
 
 `axed --help` prints every flag. Sizes take a byte count or a binary unit (`64KiB`, `1MiB`, `2GiB`). Durations use Go's syntax (`500ms`, `1.5s`, `1h30m`), and `0` turns a limit off.
 

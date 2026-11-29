@@ -9,7 +9,7 @@
 
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
-[Quickstart](#quickstart) · [Getting started](docs/getting-started.md) · [Design](docs/design.md) · [Configuration](docs/configuration.md) · [Benchmark](bench/RESULTS.md) · [Security](SECURITY.md)
+[Quickstart](#quickstart) · [Getting started](docs/getting-started.md) · [Design](docs/design.md) · [Configuration](docs/configuration.md) · [Benchmark](docs/benchmark.md) · [Security](SECURITY.md)
 
 </div>
 
@@ -94,7 +94,7 @@ Compared with sandboxd, both built for production and run on the same machine:
 | 64 MiB download | 12.8 ms | 12.8 ms |
 | 64 MiB upload | 39.7 ms | 28.8 ms |
 
-sandboxd is still faster at uploads. [The benchmark write-up](bench/RESULTS.md) explains how these were measured and why.
+sandboxd is still faster at uploads. [The benchmark write-up](docs/benchmark.md) explains how these were measured and why.
 
 ## Platform support
 
@@ -116,7 +116,7 @@ sandboxd is still faster at uploads. [The benchmark write-up](bench/RESULTS.md) 
 - [Configuration](docs/configuration.md): every flag, and the `axectl` commands.
 - [Compatibility with sandboxd](docs/compatibility.md): every place AXE behaves differently.
 - [Portability](docs/portability.md): platform requirements and test coverage.
-- [Benchmark](bench/RESULTS.md): method, results and the experiments behind them.
+- [Benchmark](docs/benchmark.md): method, results and the experiments behind them.
 - [Native API](proto/axe/v1/axe.proto): AXE's own gRPC services.
 
 ## Development

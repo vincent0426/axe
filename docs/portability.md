@@ -1,4 +1,7 @@
-# Portability
+---
+title: "Portability"
+description: "What AXE needs from Linux, and how each platform was tested."
+---
 
 AXE runs inside a sandbox it did not create. This page says, platform by platform, what AXE needs from the environment, what has been verified and how, and what is still unverified.
 
