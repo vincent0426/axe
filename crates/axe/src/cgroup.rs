@@ -54,14 +54,14 @@ impl Cgroups {
         }
         let available =
             fs::read_to_string(base.join("cgroup.controllers")).context(|| "read cgroup.controllers".into())?;
-        let enable: Vec<String> = CONTROLLERS
-            .iter()
-            .filter(|c| available.split_whitespace().any(|a| a == **c))
-            .map(|c| format!("+{c}"))
-            .collect();
-        if !enable.is_empty() {
-            fs::write(base.join("cgroup.subtree_control"), enable.join(" "))
-                .context(|| format!("enable controllers in {}", base.display()))?;
+        // One write per controller: a kernel can refuse one (the cpu
+        // controller, under some real-time scheduling configurations) and the
+        // others still work.
+        let control = base.join("cgroup.subtree_control");
+        for c in CONTROLLERS.iter().filter(|c| available.split_whitespace().any(|a| a == **c)) {
+            if let Err(e) = fs::write(&control, format!("+{c}")) {
+                tracing::warn!(controller = c, error = %e, "cgroup controller unavailable; limits that need it will fail");
+            }
         }
         Ok(Cgroups { base })
     }

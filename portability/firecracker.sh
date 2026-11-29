@@ -42,7 +42,7 @@ cat > "$root/init" <<'EOF'
 #!/bin/sh
 mount -t proc proc /proc
 mount -t sysfs sys /sys
-mount -t devtmpfs dev /dev
+mountpoint -q /dev || mount -t devtmpfs dev /dev
 mkdir -p /dev/pts && mount -t devpts devpts /dev/pts
 mount -t cgroup2 cgroup2 /sys/fs/cgroup
 mount -t tmpfs tmp /tmp
@@ -82,6 +82,7 @@ k info
 
 echo "==> processes, PTYs, limits and tree kill inside the microVM"
 k info | grep -q '^pid1 *true' || fail "axed is not PID 1"
+echo "guest cgroup controllers: $(k exec -- cat /sys/fs/cgroup/cgroup.subtree_control)"
 k info | grep -q '^cgroup *-' && fail "axed did not take the guest's cgroup v2 hierarchy"
 id=$(k run -- sh -c 'echo hi; sleep 0.5; echo bye')
 k wait "$id" >/dev/null
