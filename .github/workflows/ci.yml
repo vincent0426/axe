@@ -1,8 +1,7 @@
 name: ci
 
+# Manual only: run with `gh workflow run ci` or from the Actions tab.
 on:
-  push:
-  pull_request:
   workflow_dispatch:
 
 concurrency:

@@ -135,7 +135,7 @@ scripts/dev cargo test -p axed --test stress -- --ignored --test-threads=1   # f
 bench/run.sh                           # comparative benchmark against sandboxd
 ```
 
-`.github/workflows/ci.yml` runs all of these except the benchmark on every push; `bench.yml` runs the benchmark on demand. GitHub's Linux runners expose `/dev/kvm`, which the Firecracker test needs. Shared runners are noisy, so trust the benchmark's axed-to-sandboxd ratios and its memory and CPU figures there, not absolute latency.
+`.github/workflows/ci.yml` runs all of these except the benchmark, and `bench.yml` runs the benchmark. Both run only when triggered by hand (`gh workflow run ci`, or the Actions tab). GitHub's Linux runners expose `/dev/kvm`, which the Firecracker test needs. Shared runners are noisy, so trust the benchmark's axed-to-sandboxd ratios and its memory and CPU figures there, not absolute latency.
 
 [docs/design.md](docs/design.md) explains the design and what AXE leaves out on purpose.
 
