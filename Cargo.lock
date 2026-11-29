@@ -657,6 +657,7 @@ dependencies = [
  "clap",
  "futures",
  "humantime",
+ "hyper-util",
  "axe-proto",
  "libc",
  "prost-types",
@@ -664,6 +665,7 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tonic",
+ "tower",
 ]
 
 [[package]]
@@ -677,10 +679,12 @@ dependencies = [
  "hex",
  "httpdate",
  "humantime",
+ "hyper-util",
  "axe",
  "axe-proto",
  "libc",
  "prost-types",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",

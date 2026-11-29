@@ -9,8 +9,6 @@ axed's Agent Sandbox adapter (`crates/axed/src/adapters/agent_sandbox`, on by de
 | `Execute` output with no configured limit | Buffered without bound | Capped at 256 MiB per stream; exceeding it returns `RESOURCE_EXHAUSTED`, the same code sandboxd uses for policy truncation | One command must not exhaust daemon memory |
 | Default `--stream-chunk-size` | 4096 bytes | 64 KiB maximum read; chunks are whatever one read returns | Fewer messages for bulk output. Clients never depend on chunk boundaries |
 | `TERM` for PTY processes | Inherited only | Set to `xterm-256color` when neither the request nor the daemon environment sets it | Interactive programs misbehave without `TERM` |
-| `WriteStdin` on a detached process started with `stdin: false` | Not applicable | `FAILED_PRECONDITION` | The process has no stdin pipe |
-| `SendSignal` on a finished but retained process | Not applicable (record already gone, `NOT_FOUND`) | Succeeds as a no-op | Detached records outlive their process |
 
 ## Filesystem REST API
 
