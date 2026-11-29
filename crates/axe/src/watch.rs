@@ -75,7 +75,8 @@ pub struct Watcher {
 impl Watcher {
     /// Starts watching the directory at `request`.
     pub fn new(root: &Root, request: &str, recursive: bool) -> Result<Self> {
-        let host = root.dir_path(request)?;
+        let dir = root.open_directory(request)?;
+        let host = std::fs::read_link(proc_path(&dir)).map_err(|e| Error::io("resolve watch directory", e))?;
         let rel = host
             .strip_prefix(root.path())
             .map_err(|_| Error::PermissionDenied("watch path escapes the root".into()))?;
@@ -94,8 +95,6 @@ impl Watcher {
             done: false,
             pending: Vec::new(),
         };
-        let dir = rustix::fs::open(&host, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())
-            .map_err(|e| Error::io("open watch directory", e.into()))?;
         w.top = w.add(&dir, rel.clone()).map_err(|e| Error::io("watch directory", e.into()))?;
         if recursive {
             let mut failures = Vec::new();

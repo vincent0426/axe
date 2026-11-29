@@ -338,13 +338,18 @@ impl Root {
 
     /// The host path of a directory, for use as a working directory.
     pub fn dir_path(&self, request: &str) -> Result<PathBuf> {
+        let dir = self.open_directory(request)?;
+        std::fs::read_link(format!("/proc/self/fd/{}", dir.as_raw_fd())).map_err(|e| Error::io("resolve directory", e))
+    }
+
+    /// Opens the directory at `request` for reading.
+    pub(crate) fn open_directory(&self, request: &str) -> Result<OwnedFd> {
         let loc = self.locate(request, Final::Follow, false)?;
         let st = stat_located(&loc)?.ok_or_else(|| Error::NotFound(format!("path does not exist: {request}")))?;
         if FileType::from_raw_mode(st.st_mode) != FileType::Directory {
             return Err(Error::InvalidArgument(format!("not a directory: {request}")));
         }
-        let dir = open_dir(&loc)?;
-        std::fs::read_link(format!("/proc/self/fd/{}", dir.as_raw_fd())).map_err(|e| Error::io("resolve directory", e))
+        open_dir(&loc)
     }
 
     /// Starts writing a file. Data goes to an unnamed file that appears at
