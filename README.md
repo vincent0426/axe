@@ -7,7 +7,7 @@ Every agent platform ships its own version of this layer: E2B's `envd`, the Kata
 ## Highlights
 
 - **Drop-in for sandboxd.** Swap the image in an Agent Sandbox template and change nothing else. The upstream Go, Python and TypeScript SDKs pass unmodified.
-- **Small.** 4.6 MiB of memory at idle against sandboxd's 30 MiB, and 17 KiB per tracked process against 51 KiB.
+- **Small.** 4.6 MiB of memory at idle against sandboxd's 30 MiB, and 17 KiB per tracked process against 49 KiB.
 - **Processes outlive their clients.** Output is kept in a bounded log addressed by byte offset, so a client that reconnects, for example after a snapshot restore, continues from the last byte it saw.
 - **Snapshot-aware.** Resumes are detected, and timeouts count running time, so a sandbox suspended for an hour does not wake up to kill its jobs.
 - **Safe with untrusted code.** Paths cannot be redirected outside the root, uploads are invisible until complete, and memory, processes and connections are all bounded.
@@ -41,18 +41,19 @@ axectl run -t -a -- bash               # interactive shell
 
 ## Performance
 
-Against upstream sandboxd on a GitHub Actions runner, both as static production builds, median of 5 alternating runs ([details](bench/RESULTS.md)):
+Against upstream sandboxd on a GitHub Actions runner, both as static production builds, median of 5 alternating runs ([method and details](bench/RESULTS.md)):
 
 | | axed | sandboxd |
 | --- | --- | --- |
-| Memory at idle | 4.6 MiB | 30.0 MiB |
-| Memory per tracked process | 16.6 KiB | 50.7 KiB |
-| Threads with 100 processes running | 4 | 105 |
-| Startup | 4.2 ms | 15.6 ms |
-| `Execute` latency, median / p99 | 0.61 / 0.81 ms | 0.68 / 2.13 ms |
-| `Execute` throughput, 16 clients | 2,005/s | 1,627/s |
-| Output streaming, 4 streams | 821 MB/s | 330 MB/s |
-| 64 MiB download | 10.2 ms | 10.4 ms |
+| Memory at idle | 4.6 MiB | 30.4 MiB |
+| Memory per tracked process | 17.0 KiB | 49.1 KiB |
+| Threads with 100 processes running | 5 | 105 |
+| Startup | 2.8 ms | 11.5 ms |
+| `Execute` latency, median / p99 | 0.41 / 0.60 ms | 0.56 / 1.43 ms |
+| `Execute` throughput, 16 clients | 3,896/s | 3,293/s |
+| Output streaming, 4 streams | 1,531 MB/s | 760 MB/s |
+| 64 MiB download | 12.8 ms | 12.8 ms |
+| 64 MiB upload | 39.7 ms | 28.8 ms |
 | Binary size | 6.1 MB | 40.5 MB |
 
 ## Where it runs
