@@ -27,6 +27,7 @@ use axe_proto::process::v1::process_service_server::ProcessServiceServer;
 use axe_proto::watcher::v1::file_watcher_service_server::FileWatcherServiceServer;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
+use tokio_stream::StreamExt as _;
 use tokio_stream::wrappers::TcpListenerStream;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -222,7 +223,10 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         .add_service(reflection);
 
     let stopped = wait_for(shutdown_rx.clone());
-    let mut grpc_task = tokio::spawn(grpc.serve_with_incoming_shutdown(TcpListenerStream::new(grpc_listener), stopped));
+    let mut grpc_task = tokio::spawn(grpc.serve_with_incoming_shutdown(
+        TcpListenerStream::new(grpc_listener).map(|r| r.inspect(|s| drop(s.set_nodelay(true)))),
+        stopped,
+    ));
     let mut rest_task = tokio::spawn(rest::serve(
         rest_listener,
         Arc::clone(&daemon),

@@ -43,6 +43,8 @@ pub async fn serve(
         .layer(DefaultBodyLimit::disable())
         .layer(middleware::from_fn_with_state(token, authenticate))
         .with_state(daemon);
+    use axum::serve::ListenerExt as _;
+    let listener = listener.tap_io(|tcp| drop(tcp.set_nodelay(true)));
     axum::serve(listener, app).with_graceful_shutdown(shutdown).await
 }
 
