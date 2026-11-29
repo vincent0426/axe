@@ -468,7 +468,10 @@ async fn upload_body(req: Request, stall: Option<Duration>) -> Result<BodyStream
     })))
 }
 
-async fn within<F: std::future::Future>(limit: Option<Duration>, f: F) -> Result<F::Output, tokio::time::error::Elapsed> {
+async fn within<F: std::future::Future>(
+    limit: Option<Duration>,
+    f: F,
+) -> Result<F::Output, tokio::time::error::Elapsed> {
     match limit {
         Some(limit) => tokio::time::timeout(limit, f).await,
         None => Ok(f.await),

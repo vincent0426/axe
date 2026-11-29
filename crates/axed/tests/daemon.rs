@@ -598,7 +598,8 @@ async fn idle_rest_connections_are_closed() {
 #[tokio::test]
 async fn sandboxd_command_lines_start_axed() {
     use std::io::{Read, Write};
-    let d = start(&["-http-idle-timeout=0", "-shutdown-timeout=1.5s", "-zap-devel", "-zap-time-encoding=iso8601"]).await;
+    let d =
+        start(&["-http-idle-timeout=0", "-shutdown-timeout=1.5s", "-zap-devel", "-zap-time-encoding=iso8601"]).await;
     let port = d.rest_port;
     let reply = tokio::task::spawn_blocking(move || {
         let mut tcp = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();

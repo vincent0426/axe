@@ -140,7 +140,8 @@ mod tests {
 
     #[test]
     fn single_dash_long_flags_become_double_dash() {
-        let got = normalize(["axed", "-root-dir=/w", "-V", "--grpc-port", "1", "-zap-devel", "--", "-x"].map(OsString::from));
+        let got =
+            normalize(["axed", "-root-dir=/w", "-V", "--grpc-port", "1", "-zap-devel", "--", "-x"].map(OsString::from));
         let want = ["axed", "--root-dir=/w", "-V", "--grpc-port", "1", "--zap-devel", "--", "-x"];
         assert_eq!(got, want.map(OsString::from));
     }
