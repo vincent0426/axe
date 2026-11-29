@@ -118,10 +118,14 @@ impl Capture {
 
     /// Output past the limit, or past what the shared budget has left, is
     /// dropped. Dropping instead of waiting keeps concurrent executions from
-    /// deadlocking on each other's buffers.
+    /// deadlocking on each other's buffers. Once anything is dropped nothing
+    /// more is kept, so the capture is always a prefix of the stream.
     fn push(&mut self, chunk: &[u8]) {
-        let room = (self.limit - self.data.len()).min(chunk.len());
-        let granted = u32::try_from(room).ok().and_then(|n| self.budget.try_acquire_many(n).ok());
+        if self.truncated {
+            return;
+        }
+        let room = (self.limit - self.data.len()).min(chunk.len()).min(self.budget.available_permits());
+        let granted = u32::try_from(room).ok().filter(|n| *n > 0).and_then(|n| self.budget.try_acquire_many(n).ok());
         let kept = match granted {
             Some(p) => {
                 match self.permit.as_mut() {
@@ -219,5 +223,21 @@ impl<T> Sender<T> {
             v = fut => Ok(v),
             () = self.0.closed() => Err(Gone),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_capture_cut_short_by_the_budget_stays_a_prefix() {
+        let budget: &'static Semaphore = Box::leak(Box::new(Semaphore::new(10)));
+        let mut c = Capture::new(0, budget);
+        c.push(b"01234567");
+        c.push(b"89abc");
+        c.push(b"d");
+        assert_eq!(c.data, b"0123456789");
+        assert!(c.truncated);
     }
 }
