@@ -18,17 +18,18 @@ AXE does not provision, isolate, schedule or orchestrate sandboxes. It runs insi
 
 ## Measured
 
-Against upstream sandboxd, both as production builds in identical pinned containers. Each figure is the median of 7 alternating runs with every result verified ([bench/RESULTS.md](bench/RESULTS.md)):
+Against upstream sandboxd, both as production builds in identical pinned containers. Each figure is the median of 7 alternating runs with every result verified, on a loaded machine where memory and CPU figures are reliable and latency figures indicate direction ([bench/RESULTS.md](bench/RESULTS.md)):
 
 | | axed | sandboxd |
 | --- | --- | --- |
-| Idle memory (RSS) | 3.15 MiB | 31.0 MiB |
-| Memory per tracked process | 21.8 KiB | 69.4 KiB |
-| Startup to healthy | 16.9 ms | 156 ms |
-| Unary `Execute` p50 | 0.36 ms | 0.57 ms |
-| Daemon CPU per `Execute` | 150 µs | 340 µs |
-| Daemon CPU per GiB streamed | 0.65 s | 2.04 s |
-| Binary size | 3.7 MB | 37.9 MB |
+| Idle memory (RSS) | 3.64 MiB | 30.9 MiB |
+| Memory per tracked process | 21.6 KiB | 70.1 KiB |
+| Startup to healthy | 11.0 ms | 171 ms |
+| Unary `Execute` p50 | 0.31 ms | 0.42 ms |
+| Daemon CPU per `Execute` | 140 µs | 300 µs |
+| Daemon CPU per GiB streamed | 0.47 s | 1.5 s |
+| REST GET of 64 MiB | 21.3 ms | 26.4 ms (no measurable difference) |
+| Binary size | 4.2 MB | 37.9 MB |
 
 ## Where it runs
 
