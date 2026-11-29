@@ -166,7 +166,7 @@ impl pb::process_service_server::ProcessService for ProcessService {
     }
 
     async fn execute(&self, req: Request<pb::ExecuteRequest>) -> Result<Response<pb::ExecuteResponse>, Status> {
-        let limits = self.daemon.policy.resolve(None)?;
+        let limits = self.daemon.agent_sandbox.policy.resolve(None)?;
         let r = self.run(req.into_inner().config, limits).await?;
         if r.termination_reason == pb::ExecuteTerminationReason::TimeLimitExceeded as i32 {
             return Err(Status::resource_exhausted(
@@ -186,7 +186,7 @@ impl pb::process_service_server::ProcessService for ProcessService {
         req: Request<pb::ExecuteWithLimitsRequest>,
     ) -> Result<Response<pb::ExecuteWithLimitsResponse>, Status> {
         let req = req.into_inner();
-        let limits = self.daemon.policy.resolve(Some(&req))?;
+        let limits = self.daemon.agent_sandbox.policy.resolve(Some(&req))?;
         Ok(Response::new(self.run(req.config, limits).await?))
     }
 

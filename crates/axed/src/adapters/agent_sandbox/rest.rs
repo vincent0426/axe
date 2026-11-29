@@ -139,7 +139,7 @@ async fn metadata(State(d): State<Arc<Daemon>>, method: Method) -> Response {
     }
     let env: std::collections::BTreeMap<String, String> = std::env::vars_os()
         .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
-        .filter(|(k, _)| k.starts_with(&d.metadata_env_prefix))
+        .filter(|(k, _)| k.starts_with(&d.agent_sandbox.metadata_env_prefix))
         .filter(|(k, _)| {
             let upper = k.to_uppercase();
             !SENSITIVE.iter().any(|s| upper.contains(s))

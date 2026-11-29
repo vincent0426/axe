@@ -149,11 +149,10 @@ enum LogFormat {
 pub struct Daemon {
     pub supervisor: Arc<Supervisor>,
     pub root: Arc<Root>,
-    pub policy: agent_sandbox::process::ExecutionPolicy,
     pub ready: AtomicBool,
     pub eviction_pending: AtomicBool,
     pub started: Instant,
-    pub metadata_env_prefix: String,
+    pub agent_sandbox: agent_sandbox::Settings,
     pub shutdown: watch::Receiver<bool>,
     pub watches: watching::WatchSlots,
 }
@@ -229,14 +228,16 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let daemon = Arc::new(Daemon {
         supervisor: Arc::clone(&supervisor),
         root,
-        policy,
         ready: AtomicBool::new(true),
         eviction_pending: AtomicBool::new(false),
         started: Instant::now(),
-        metadata_env_prefix: if args.metadata_env_prefix.is_empty() {
-            "SANDBOX_".into()
-        } else {
-            args.metadata_env_prefix
+        agent_sandbox: agent_sandbox::Settings {
+            policy,
+            metadata_env_prefix: if args.metadata_env_prefix.is_empty() {
+                "SANDBOX_".into()
+            } else {
+                args.metadata_env_prefix
+            },
         },
         shutdown: shutdown_rx.clone(),
         watches: watching::WatchSlots::new(64),
