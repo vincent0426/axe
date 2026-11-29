@@ -128,25 +128,21 @@ impl Registry {
     fn evict_oldest(&mut self) -> Option<Leftover> {
         while let Some(old) = self.finished.pop_front() {
             if let Some(e) = self.forget(old) {
-                return Some(Leftover { process: e.process, group: false });
+                return Some(Leftover(e.process));
             }
         }
         None
     }
 }
 
-/// A forgotten process whose descendants and cgroup may still exist.
-/// `group` also kills its process group: safe only right after the leader
-/// exits, before its pid could name someone else's group.
+/// A forgotten process whose cgroup, and whatever still runs in it, may
+/// remain.
 #[derive(Debug)]
-struct Leftover {
-    process: Arc<Process>,
-    group: bool,
-}
+struct Leftover(Arc<Process>);
 
 impl Leftover {
     fn bury(self) {
-        self.process.bury(self.group);
+        self.0.bury();
     }
 }
 
@@ -285,7 +281,8 @@ impl Supervisor {
         if finished_early && !opts.keep {
             reg.release(retain);
             drop(reg);
-            bury(vec![Leftover { process: Arc::clone(&process), group: true }]);
+            process.kill_leftover_group();
+            bury(vec![Leftover(Arc::clone(&process))]);
             return Ok((process, reader));
         }
         reg.insert(Entry { process: Arc::clone(&process), keep: opts.keep, retired: false, retain });
@@ -310,7 +307,8 @@ impl Supervisor {
             Some(e) if e.retired => {}
             Some(e) if !e.keep => {
                 if let Some(e) = reg.forget(id) {
-                    leftovers.push(Leftover { process: e.process, group: true });
+                    e.process.kill_leftover_group();
+                    leftovers.push(Leftover(e.process));
                 }
             }
             Some(e) => {
@@ -384,7 +382,7 @@ impl Supervisor {
             reg.forget(id);
             reg.finished.retain(|&p| p != id);
         }
-        let leftover = Leftover { process, group: false };
+        let leftover = Leftover(process);
         let _ = tokio::task::spawn_blocking(move || leftover.bury()).await;
         Ok(())
     }
@@ -411,12 +409,7 @@ impl Supervisor {
             }
             wait_all(running.iter().map(|p| p.wait())).await;
         }
-        let leftovers: Vec<_> = self
-            .lock()
-            .processes
-            .values()
-            .map(|e| Leftover { process: Arc::clone(&e.process), group: false })
-            .collect();
+        let leftovers: Vec<_> = self.lock().processes.values().map(|e| Leftover(Arc::clone(&e.process))).collect();
         let _ = tokio::task::spawn_blocking(move || leftovers.into_iter().for_each(Leftover::bury)).await;
     }
 }

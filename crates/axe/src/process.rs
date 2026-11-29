@@ -331,12 +331,21 @@ impl Process {
     /// Ends what a finished process left behind: its cgroup with everything
     /// still in it, and with `group`, its process group. Blocks while killed
     /// tasks leave the cgroup.
-    pub(crate) fn bury(&self, group: bool) {
-        if let Some(cg) = &self.cgroup {
-            cg.destroy();
-        } else if group {
+    /// Kills what an exited leader left in its process group. Call it right
+    /// after the exit, before the leader's pid could name another group.
+    /// With a cgroup, [`Process::bury`] reaches those processes instead.
+    pub(crate) fn kill_leftover_group(&self) {
+        if self.cgroup.is_none() {
             // SAFETY: plain kill syscall; ESRCH once the group is empty.
             unsafe { libc::kill(-self.pid, libc::SIGKILL) };
+        }
+    }
+
+    /// Kills everything left in the cgroup and removes it. Blocks while the
+    /// killed tasks exit.
+    pub(crate) fn bury(&self) {
+        if let Some(cg) = &self.cgroup {
+            cg.destroy();
         }
     }
 }
