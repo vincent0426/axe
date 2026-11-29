@@ -10,7 +10,7 @@ rust-version.workspace = true
 bytes.workspace = true
 flate2 = "1"
 libc.workspace = true
-rustix.workspace = true
+rustix = { workspace = true, features = ["time"] }
 tar = { version = "0.4", default-features = false }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt", "net", "io-util", "sync", "time", "macros"] }

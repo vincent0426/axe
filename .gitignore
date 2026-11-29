@@ -3,3 +3,4 @@ conformance/.cache/
 bench/.build/
 portability/.cache/
 __pycache__/
+.claude/

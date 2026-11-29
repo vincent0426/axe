@@ -22,6 +22,8 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, SystemTime};
 
+use crate::{Error, Result};
+
 /// How often the background sampler looks at the clocks.
 const TICK: Duration = Duration::from_secs(1);
 /// A sampler that slept this much longer than [`TICK`] was frozen, not
@@ -70,6 +72,38 @@ struct State {
     generation: u64,
     frozen: Duration,
     resumes: VecDeque<Resume>,
+}
+
+/// How far [`Lifecycle::set_wall_clock`] moved the clock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClockStep {
+    pub by: Duration,
+    pub forward: bool,
+}
+
+/// Credits `bytes` to the kernel entropy pool, so clones of one snapshot
+/// stop sharing random state on kernels without VM generation ids. Needs
+/// `CAP_SYS_ADMIN`.
+pub fn add_entropy(bytes: &[u8]) -> Result<()> {
+    // struct rand_pool_info { int entropy_count; int buf_size; __u32 buf[]; }
+    let mut info = Vec::with_capacity(8 + bytes.len());
+    info.extend_from_slice(&((bytes.len() * 8) as i32).to_ne_bytes());
+    info.extend_from_slice(&(bytes.len() as i32).to_ne_bytes());
+    info.extend_from_slice(bytes);
+    info.resize(info.len().next_multiple_of(4), 0);
+    let random =
+        std::fs::OpenOptions::new().write(true).open("/dev/random").map_err(|e| Error::io("open /dev/random", e))?;
+    const RNDADDENTROPY: libc::c_ulong = 0x4008_5203;
+    // SAFETY: the buffer is a well-formed rand_pool_info for this ioctl.
+    let rc = unsafe { libc::ioctl(std::os::fd::AsRawFd::as_raw_fd(&random), RNDADDENTROPY as _, info.as_ptr()) };
+    if rc != 0 {
+        let e = std::io::Error::last_os_error();
+        return Err(match e.raw_os_error() {
+            Some(libc::EPERM) => Error::PermissionDenied("adding entropy needs CAP_SYS_ADMIN".into()),
+            _ => Error::io("RNDADDENTROPY", e),
+        });
+    }
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -175,13 +209,30 @@ impl Lifecycle {
         s.record(Duration::ZERO)
     }
 
-    /// Runs `step`, which sets the wall clock, without the step itself
-    /// looking like a resume.
-    pub fn step_wall_clock<T>(&self, step: impl FnOnce() -> T) -> T {
+    /// Steps `CLOCK_REALTIME` to `to` if it is off by more than `tolerance`,
+    /// without the step itself looking like a resume. After a restore the
+    /// guest clock is wherever the snapshot left it; the platform knows the
+    /// real time. Needs `CAP_SYS_TIME`.
+    pub fn set_wall_clock(&self, to: SystemTime, tolerance: Duration) -> Result<Option<ClockStep>> {
         let mut s = self.lock();
-        let r = step();
+        let step = match to.duration_since(SystemTime::now()) {
+            Ok(by) => ClockStep { by, forward: true },
+            Err(e) => ClockStep { by: e.duration(), forward: false },
+        };
+        if step.by <= tolerance {
+            return Ok(None);
+        }
+        let since = to
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_err(|_| Error::InvalidArgument("wall time precedes 1970".into()))?;
+        let ts = rustix::time::Timespec { tv_sec: since.as_secs() as i64, tv_nsec: since.subsec_nanos().into() };
+        rustix::time::clock_settime(rustix::time::ClockId::Realtime, ts).map_err(|e| match e {
+            rustix::io::Errno::PERM => Error::PermissionDenied("setting the clock needs CAP_SYS_TIME".into()),
+            e => Error::io("clock_settime", e.into()),
+        })?;
         s.last = Sample::now();
-        r
+        tracing::info!(step_ms = step.by.as_millis() as u64, forward = step.forward, "wall clock stepped");
+        Ok(Some(step))
     }
 
     pub fn run_now(&self) -> RunInstant {

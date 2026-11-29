@@ -59,18 +59,18 @@ impl pb::system_server::System for System {
         let mut correction = None;
         if let Some(t) = req.wall_time {
             let host = SystemTime::try_from(t).map_err(|_| Status::invalid_argument("wall_time is out of range"))?;
-            correction = life.step_wall_clock(|| step_clock(host))?;
+            correction = life.set_wall_clock(host, CLOCK_TOLERANCE).map_err(status)?;
         }
         if !req.entropy.is_empty() {
-            add_entropy(&req.entropy)?;
+            axe::lifecycle::add_entropy(&req.entropy).map_err(status)?;
         }
         if req.resumed {
             life.resumed();
         }
         Ok(Response::new(pb::ConfigureResponse {
-            clock_correction: correction.and_then(|(d, forward)| {
-                let mut d = prost_types::Duration::try_from(d).ok()?;
-                if !forward {
+            clock_correction: correction.and_then(|step| {
+                let mut d = prost_types::Duration::try_from(step.by).ok()?;
+                if !step.forward {
                     d.seconds = -d.seconds;
                     d.nanos = -d.nanos;
                 }
@@ -89,52 +89,4 @@ impl pb::system_server::System for System {
             sup.set_frozen(req.frozen, timeout.unwrap_or(Duration::from_secs(5))).await.map_err(status)? as u32;
         Ok(Response::new(pb::FreezeResponse { changed, total }))
     }
-}
-
-/// Steps CLOCK_REALTIME to `host` if it is off by more than the tolerance.
-/// Returns the size of the step and whether it went forward.
-fn step_clock(host: SystemTime) -> Result<Option<(Duration, bool)>, Status> {
-    let now = SystemTime::now();
-    let (off, forward) = match host.duration_since(now) {
-        Ok(d) => (d, true),
-        Err(e) => (e.duration(), false),
-    };
-    if off <= CLOCK_TOLERANCE {
-        return Ok(None);
-    }
-    let since =
-        host.duration_since(SystemTime::UNIX_EPOCH).map_err(|_| Status::invalid_argument("wall_time precedes 1970"))?;
-    let ts = rustix::time::Timespec { tv_sec: since.as_secs() as i64, tv_nsec: since.subsec_nanos().into() };
-    rustix::time::clock_settime(rustix::time::ClockId::Realtime, ts).map_err(|e| match e {
-        rustix::io::Errno::PERM => Status::permission_denied("setting the clock needs CAP_SYS_TIME"),
-        e => Status::internal(format!("clock_settime: {e}")),
-    })?;
-    tracing::info!(step_ms = off.as_millis() as u64, "wall clock stepped by Configure");
-    Ok(Some((off, forward)))
-}
-
-/// Credits `bytes` to the kernel entropy pool, so snapshot clones stop
-/// sharing random state on kernels without VM generation ids.
-fn add_entropy(bytes: &[u8]) -> Result<(), Status> {
-    // struct rand_pool_info { int entropy_count; int buf_size; __u32 buf[]; }
-    let mut info = Vec::with_capacity(8 + bytes.len());
-    info.extend_from_slice(&((bytes.len() * 8) as i32).to_ne_bytes());
-    info.extend_from_slice(&(bytes.len() as i32).to_ne_bytes());
-    info.extend_from_slice(bytes);
-    info.resize(info.len().next_multiple_of(4), 0);
-    let random = std::fs::OpenOptions::new()
-        .write(true)
-        .open("/dev/random")
-        .map_err(|e| Status::internal(format!("open /dev/random: {e}")))?;
-    const RNDADDENTROPY: libc::c_ulong = 0x4008_5203;
-    // SAFETY: the buffer is a well-formed rand_pool_info for this ioctl.
-    let rc = unsafe { libc::ioctl(std::os::fd::AsRawFd::as_raw_fd(&random), RNDADDENTROPY as _, info.as_ptr()) };
-    if rc != 0 {
-        let e = std::io::Error::last_os_error();
-        return Err(match e.raw_os_error() {
-            Some(libc::EPERM) => Status::permission_denied("adding entropy needs CAP_SYS_ADMIN"),
-            _ => Status::internal(format!("RNDADDENTROPY: {e}")),
-        });
-    }
-    Ok(())
 }
