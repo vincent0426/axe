@@ -9,10 +9,10 @@
 # Env: FIRECRACKER_VERSION, GUEST_KERNEL (a key under Firecracker's CI bucket),
 # FREEZE_SECONDS (default 15).
 set -euo pipefail
-repo="$(cd "$(dirname "$0")/.." && pwd)"
+repo="$(cd "$(dirname "$0")/../.." && pwd)"
 freeze="${FREEZE_SECONDS:-15}"
 arch="$(uname -m)"
-cache="$repo/portability/.cache/firecracker"
+cache="$repo/tests/.cache/firecracker"
 work="$(mktemp -d "${TMPDIR:-/tmp}/axe-fc.XXXXXX")"
 mkdir -p "$cache"
 
@@ -76,7 +76,7 @@ api "$work/api" PUT drives/rootfs "{\"drive_id\":\"rootfs\",\"path_on_host\":\"$
 api "$work/api" PUT machine-config '{"vcpu_count":2,"mem_size_mib":512}'
 api "$work/api" PUT vsock "{\"guest_cid\":3,\"uds_path\":\"$work/vsock\"}"
 api "$work/api" PUT actions '{"action_type":"InstanceStart"}'
-python3 "$repo/portability/vsock_proxy.py" "$work/axe.sock" "$work/vsock" 1024 &
+python3 "$repo/tests/firecracker/vsock_proxy.py" "$work/axe.sock" "$work/vsock" 1024 &
 up
 k info
 

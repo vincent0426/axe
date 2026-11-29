@@ -9,10 +9,10 @@
 #
 # Env: GVISOR_RELEASE (default "latest"), FREEZE_SECONDS (default 15).
 set -euo pipefail
-repo="$(cd "$(dirname "$0")/.." && pwd)"
+repo="$(cd "$(dirname "$0")/../.." && pwd)"
 release="${GVISOR_RELEASE:-latest}"
 freeze="${FREEZE_SECONDS:-15}"
-cache="$repo/portability/.cache"
+cache="$repo/tests/.cache"
 gv="$cache/gvisor-$release"
 arch="$(docker info --format '{{.Architecture}}')"
 case "$arch" in arm64|aarch64) arch=aarch64 ;; *) arch=x86_64 ;; esac

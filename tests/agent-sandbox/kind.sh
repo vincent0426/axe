@@ -7,7 +7,7 @@
 # only the image reference, and is driven by upstream's Go client example and
 # by sdk-e2e.ts through the TypeScript SDK.
 #
-#   conformance/kind/run.sh <upstream checkout> <kind cluster> [sides...]
+#   tests/run.sh kind <upstream checkout> <kind cluster> [sides...]
 # sides default to "sandboxd axed".
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"

@@ -7,9 +7,9 @@
 #
 # Env: GVISOR_RELEASE (default "latest"), GVISOR_DIR (download cache).
 set -euo pipefail
-repo="$(cd "$(dirname "$0")/.." && pwd)"
+repo="$(cd "$(dirname "$0")/../.." && pwd)"
 release="${GVISOR_RELEASE:-latest}"
-gv="${GVISOR_DIR:-$repo/portability/.cache/gvisor-$release}"
+gv="${GVISOR_DIR:-$repo/tests/.cache/gvisor-$release}"
 arch="$(docker info --format '{{.Architecture}}')"
 case "$arch" in arm64|aarch64) arch=aarch64 ;; *) arch=x86_64 ;; esac
 
@@ -18,8 +18,8 @@ if [ ! -x "$gv/runsc" ]; then
   curl -sfL "https://storage.googleapis.com/gvisor/releases/release/$release/$arch/gvisor.tar.bz2" | tar xjf - -C "$gv"
 fi
 
-AXE_DEV_DOCKER_ARGS="--privileged -v $gv:/gv -v $repo/portability:/p" "$repo/scripts/dev" bash -euo pipefail -c '
-  out=/src/target/portability; mkdir -p $out
+AXE_DEV_DOCKER_ARGS="--privileged -v $gv:/gv -v $repo/tests/gvisor:/p" "$repo/scripts/dev" bash -euo pipefail -c '
+  out=/src/target/tests-gvisor; mkdir -p $out
   cargo build -q -p axed -p axectl
   cp target/debug/axed target/debug/axectl $out/
   cargo test -q -p axe --no-run --message-format=json 2>/dev/null \

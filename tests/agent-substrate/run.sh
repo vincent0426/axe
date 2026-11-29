@@ -14,9 +14,9 @@ set -euo pipefail
 PINNED_COMMIT=28041b5a9b4a6bbcae3e09bf2a8e3bbbf2f7d1f2
 UPSTREAM_URL=https://github.com/agent-substrate/env.git
 here="$(cd "$(dirname "$0")" && pwd)"
-repo="$(cd "$here/.." && pwd)"
+repo="$(cd "$here/../.." && pwd)"
 work="${AXE_CONFORMANCE_WORK:-$(mktemp -d "${TMPDIR:-/tmp}/axe-substrate.XXXXXX")}"
-src="${ENV_SRC:-$here/.cache/env}"
+src="${ENV_SRC:-$repo/tests/.cache/env}"
 if [ ! -d "$src/.git" ]; then
   git clone -q "$UPSTREAM_URL" "$src"
 fi
@@ -26,7 +26,7 @@ mkdir -p "$work/env"
 git -C "$src" archive "${PINNED_COMMIT:0:7}" | tar -x -C "$work/env"
 
 for pkg in process filesystem; do
-  sed "s/^package PACKAGE/package $pkg/" "$here/substrate/axe_dial_test.go" > "$work/env/guest/$pkg/axe_dial_test.go"
+  sed "s/^package PACKAGE/package $pkg/" "$here/axe_dial_test.go" > "$work/env/guest/$pkg/axe_dial_test.go"
 done
 # Redirect the setup helpers; the tests themselves are untouched.
 python3 - "$work/env/guest" <<'PY'

@@ -1,7 +1,7 @@
 """AXE conformance suite for the agent-sandbox Python SDK (k8s_agent_sandbox).
 
 Drives the unmodified SDK, installed from the pinned agent-sandbox checkout
-(see conformance/run-python.sh), against an external axed.
+(see tests/agent-sandbox/python.sh), against an external axed.
 
 Bootstrap is the only non-public seam: the SDK always resolves its sandboxd
 endpoint through a Kubernetes helper, so ``Sandbox``/``AsyncSandbox`` get a

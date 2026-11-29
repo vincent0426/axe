@@ -25,7 +25,7 @@ PINNED_COMMIT=36756fec635f943e578436665c225c748f4de0c1
 UPSTREAM_URL=https://github.com/kubernetes-sigs/agent-sandbox.git
 
 here="$(cd "$(dirname "$0")" && pwd)"
-repo="$(cd "$here/.." && pwd)"
+repo="$(cd "$here/../.." && pwd)"
 work="${AXE_CONFORMANCE_WORK:-$(mktemp -d "${TMPDIR:-/tmp}/axe-conformance.XXXXXX")}"
 mkdir -p "$work"
 work="$(cd "$work" && pwd)"
@@ -45,7 +45,7 @@ cleanup() {
 trap cleanup EXIT
 
 # --- 1. upstream checkout at the pinned commit -------------------------------
-src="${AGENT_SANDBOX_SRC:-$here/.cache/agent-sandbox}"
+src="${AGENT_SANDBOX_SRC:-$repo/tests/.cache/agent-sandbox}"
 if ! git -C "$src" cat-file -e "$PINNED_COMMIT^{commit}" 2>/dev/null; then
   if [ -d "$src/.git" ] || git -C "$src" rev-parse --git-dir >/dev/null 2>&1; then
     log "fetching $PINNED_COMMIT into $src"
@@ -61,7 +61,7 @@ rm -rf "$tree"
 mkdir -p "$tree"
 log "exporting agent-sandbox@${PINNED_COMMIT:0:12} to $tree"
 git -C "$src" archive "$PINNED_COMMIT" | tar -x -C "$tree"
-cp "$here/go/axe_conformance_test.go" "$tree/clients/go/sandbox/axe_conformance_test.go"
+cp "$here/axe_conformance_test.go" "$tree/clients/go/sandbox/axe_conformance_test.go"
 
 # --- 2. build axed ------------------------------------------------------------
 if [ "${SKIP_BUILD:-0}" != 1 ]; then

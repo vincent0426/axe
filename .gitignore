@@ -1,6 +1,5 @@
 target/
-conformance/.cache/
 bench/.build/
-portability/.cache/
+tests/.cache/
 __pycache__/
 .claude/

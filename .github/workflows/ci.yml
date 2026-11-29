@@ -37,14 +37,14 @@ jobs:
         suite: [go, python, substrate]
     steps:
       - uses: actions/checkout@v5
-      - run: conformance/run-${{ matrix.suite }}.sh
+      - run: tests/run.sh ${{ matrix.suite }}
 
   gvisor:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
-      - run: portability/gvisor.sh
-      - run: portability/gvisor-checkpoint.sh
+      - run: tests/run.sh gvisor
+      - run: tests/run.sh gvisor-checkpoint
 
   firecracker:
     runs-on: ubuntu-24.04
@@ -56,4 +56,4 @@ jobs:
             | sudo tee /etc/udev/rules.d/99-kvm.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
-      - run: portability/firecracker.sh
+      - run: tests/run.sh firecracker

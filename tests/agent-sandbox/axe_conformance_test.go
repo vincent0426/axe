@@ -1,7 +1,7 @@
 // AXE conformance suite for the agent-sandbox Go SDK.
 //
 // This file is copied into clients/go/sandbox of an agent-sandbox checkout
-// (pinned commit in conformance/run-go.sh) and drives the real SDK against an
+// (pinned commit in tests/agent-sandbox/go.sh) and drives the real SDK against an
 // external axed. Every test goes through public SDK methods; only the
 // connection bootstrap reuses the package-internal helper the upstream
 // sandboxd tests use (newReadySandboxdTestSandboxWith + SetGRPCTarget).
