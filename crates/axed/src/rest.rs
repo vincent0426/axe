@@ -25,6 +25,7 @@ use crate::auth::{TOKEN_HEADER, Token};
 use crate::timefmt::rfc3339;
 
 const MAX_LISTING_ENTRIES: usize = 10_000;
+const DOWNLOAD_CHUNK: usize = 1 << 20;
 const EXTRACT_LIMITS: ExtractLimits = ExtractLimits { max_entries: 100_000, max_bytes: 1 << 30 };
 
 pub async fn serve(
@@ -359,10 +360,13 @@ async fn serve_file(headers: &HeaderMap, file: std::fs::File, entry: &Entry) -> 
         }
     };
     let mut file = tokio::fs::File::from_std(file);
+    // Every read is a hop to the blocking pool; large reads keep a
+    // multi-megabyte download to a few dozen hops instead of thousands.
+    file.set_max_buf_size(DOWNLOAD_CHUNK);
     if start > 0 {
         file.seek(SeekFrom::Start(start)).await.map_err(|e| Error::io("seek", e))?;
     }
-    let stream = tokio_util::io::ReaderStream::with_capacity(file.take(len), 64 << 10);
+    let stream = tokio_util::io::ReaderStream::with_capacity(file.take(len), DOWNLOAD_CHUNK);
     Ok(base.status(status).header(header::CONTENT_LENGTH, len).body(Body::from_stream(stream)).expect("valid response"))
 }
 
