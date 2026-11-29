@@ -24,7 +24,7 @@ AXE builds that core once, correctly, as a library and a daemon a provider can a
 
 ## Scope
 
-AXE is the execution layer, not the sandbox platform. It does not provision, isolate, schedule, orchestrate, snapshot, or route traffic to sandboxes. It runs inside one that already exists and leaves those jobs to the platform.
+AXE is the execution layer, not the sandbox platform. It does not provision, isolate, schedule, orchestrate, snapshot, or route traffic to sandboxes; whatever runs it keeps those jobs. The engine assumes no deployment topology: it can be linked into a host agent, run as a sandbox guest's PID 1, or sit in a sidecar. axed is one way to deploy it, not the boundary of the design.
 
 Four parts, in dependency order:
 
@@ -42,7 +42,7 @@ The survey also produced a list of things AXE deliberately does not build. They 
 - Guest plumbing: network setup, hotplug, mounts, CA bundles, filesystem freeze, memory compaction.
 - Polling watcher APIs. A stream with overflow-and-rescan is cheaper.
 - Unbounded on-disk output spools.
-- Survival across a axed restart, and live binary upgrade. Inside a sandbox axed is usually PID 1, and when PID 1 exits the kernel kills the whole PID namespace, so per-process shims would cost memory for a case that cannot occur. Durability here means surviving client disconnects and sandbox snapshots, the failures that actually happen.
+- Survival across an axed restart, and live binary upgrade. Inside a sandbox axed is usually PID 1, and when PID 1 exits the kernel kills the whole PID namespace, so per-process shims would cost memory for a case that cannot occur. Durability here means surviving client disconnects and sandbox snapshots, the failures that actually happen.
 - TLS. axed expects pod isolation, NetworkPolicy, a mesh, vsock or a Unix socket in front of it, and offers bearer-token auth per listener.
 
 ## Decisions
@@ -94,6 +94,17 @@ Containers and gVisor reach their guest daemon over TCP. Kata and Firecracker gu
 ### Cgroups when delegated, process groups otherwise
 
 With a writable cgroup v2 subtree, axed moves itself into a `axed` leaf, enables the `cpu`, `memory` and `pids` controllers, and gives every process its own cgroup. That buys a kill that reaches every descendant (`cgroup.kill`), memory, CPU and task limits for the whole tree, OOM detection, freezing, and accounting that includes reparented grandchildren. Memory limits also set `memory.swap.max=0`; without it the kernel swaps past `memory.max` instead of enforcing it, which a test caught. Without delegation, AXE kills the process group plus every descendant it can find through `/proc`, and maps limits to rlimits. CPU limits and freezing need cgroups and are refused otherwise. axed refuses to take over a cgroup shared with other processes unless it is PID 1.
+
+### Untrusted code cannot take the daemon down
+
+axed often runs as PID 1 next to code it must assume is hostile, and its release build aborts on panic, so a crash ends the sandbox. Everything sandboxed code controls is treated as input:
+
+- **No reachable panics.** File times before 1970 or after 9999 are reported, not unwrapped. Directory walks (list, copy, recursive remove, process descendants) use explicit stacks, so a tree thousands of levels deep cannot overflow the stack, and path resolution refuses paths more than 256 directories deep, because it holds a descriptor per level.
+- **No blocking on swapped files.** Copies open sources non-blocking and recheck the type after opening, so a file swapped for a FIFO is refused, not read forever. Watches are added through the descriptor resolution produced, never by reopening a path.
+- **Nothing leaks into children.** At startup axed marks every inherited descriptor close-on-exec, so a supervised process cannot accept on an `fd://` listener or read anything else axed was handed.
+- **Clients cannot exhaust descriptors.** All listeners share one connection cap of half the descriptor limit; excess connections wait in the kernel backlog. REST connections close after `--http-idle-timeout` without traffic, and gRPC connections close if they send nothing for 10 seconds, after which HTTP/2 keepalive covers them. Concurrent watches share one limit across protocols.
+- **Buffered output is bounded twice.** Retained output draws from `--output-budget-bytes`; unary `Execute` and `Exec` responses, which must be buffered whole, draw from a second budget of the same size and report truncation when it runs out instead of waiting.
+- **Exits clean up everything.** When a process that is not kept exits, whatever it left running dies with its cgroup (or process group), and the cgroup is removed. Cgroup removal happens on the blocking pool after the registry lock is released, so cleanup never stalls spawning.
 
 ### Errors map once, at the edge
 

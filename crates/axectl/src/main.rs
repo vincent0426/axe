@@ -18,7 +18,7 @@ use tonic::service::Interceptor;
 use tonic::transport::Channel;
 
 #[derive(Parser)]
-#[command(name = "axectl", version, about = "Control processes in a AXE sandbox")]
+#[command(name = "axectl", version, about = "Control processes and files through the AXE daemon")]
 struct Cli {
     /// axed endpoint: http://host:port, unix:///path or vsock://cid:port.
     #[arg(long, env = "AXE_ADDR", default_value = "http://127.0.0.1:9090", global = true)]

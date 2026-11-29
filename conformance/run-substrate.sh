@@ -3,7 +3,7 @@
 # against axed's ateenv adapter.
 #
 # The upstream test bodies are unchanged. Only their two setup helpers are
-# redirected: when AXE_BIN is set they start a axed with the root the test
+# redirected: when AXE_BIN is set they start an axed with the root the test
 # asks for and dial it over a Unix socket instead of an in-process server.
 # Tests that configure server-side policy axed does not have (process
 # concurrency caps, log size caps, a default timeout) are skipped.

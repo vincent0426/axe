@@ -13,7 +13,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 )
 
-// axeConn starts a axed serving Agent Substrate's guest API with root as
+// axeConn starts an axed serving Agent Substrate's guest API with root as
 // its sandbox root and returns a connection to it over a Unix socket. It is
 // used instead of the in-process server when AXE_BIN is set.
 func axeConn(t *testing.T, root string) *grpc.ClientConn {
