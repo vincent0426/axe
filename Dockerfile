@@ -1,6 +1,6 @@
 # Two images:
-#   docker build -t axed .                  sandboxd's runtime image, with axed in its place
-#   docker build -t axed:static --target static .   the static binaries alone, to COPY into any image
+#   docker build -t axe .                         sandboxd's runtime image, with axed in its place
+#   docker build -t axe:static --target static .  the static binaries alone, to COPY into any image
 FROM rust:1-alpine AS build
 RUN apk add --no-cache musl-dev
 WORKDIR /src

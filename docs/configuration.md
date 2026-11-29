@@ -42,18 +42,21 @@ With `--agent-sandbox`, axed takes sandboxd's command line as Go parses it, sing
 
 ## axectl
 
-`axectl` reads `AXE_ADDR` (default `http://127.0.0.1:9090`; also `unix:///path` and `vsock://cid:port`) and `AXE_TOKEN`.
+`axectl` talks to axed's gRPC port. It reads `AXE_ADDR` (default `127.0.0.1:9090`; also `unix:///path` and `vsock://cid:port`) and `AXE_TOKEN`, or the `--addr` and `--token` flags.
 
-```sh
-axectl run --name build -l job=ci -- make -j8   # start detached; prints the process id
-axectl logs -f build                            # replay and follow; Ctrl-C leaves it running
-axectl attach --from 4096 build                 # resume from a byte offset
-axectl run -t -a -- bash                        # interactive shell; Ctrl-P Ctrl-Q detaches
-axectl exec -- ls -la                           # tied to this client
-axectl wait build                               # exits with the process's status
-axectl ps -l job=ci
-axectl watch -r src
-axectl freeze                                   # quiesce before a snapshot; --thaw after
-axectl resumed                                  # after a restore: host wall time, entropy, new generation
-axectl info
-```
+| Command | Does |
+| --- | --- |
+| `run [-t] [-a] [--name N] [-l K=V] -- CMD...` | Start a process that keeps running after the client exits. Prints its id. `-t` allocates a terminal, `-a` attaches. |
+| `exec -- CMD...` | Run attached; the process stops if the client disconnects. |
+| `attach [-i] [--from OFFSET] PROC` | Replay output, then follow it. `-i` forwards stdin. Ctrl-P Ctrl-Q detaches. |
+| `logs [-f] [--from OFFSET] PROC` | Print retained output; `-f` follows it. |
+| `ps [-l K=V]` | List processes with their status and bytes written. |
+| `kill [-s SIGNAL] PROC` | Signal the process group; `TERM` by default. |
+| `wait PROC` | Wait for the process and exit with its exit code. |
+| `rm PROC` | Forget a finished process. |
+| `watch [-r] DIR` | Stream file changes under a workspace directory. |
+| `freeze [--thaw]` | Pause every process before a snapshot (needs cgroups). |
+| `resumed` | After a snapshot restore: send the host's time and fresh entropy. |
+| `info` | Daemon version, limits and capabilities. |
+
+`PROC` is an id, or a name: the running process with that name, or after it exits, the most recent one. `axectl` exits with the process's exit code where there is one, and with 125 when `axectl` itself fails. [Getting started](getting-started.md#run-the-daemon) shows a full session.

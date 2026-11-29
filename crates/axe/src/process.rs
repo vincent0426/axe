@@ -61,7 +61,8 @@ pub struct Limits {
     pub timeout: Option<Duration>,
 }
 
-/// What to run. `cwd` must already be validated by the caller.
+/// What to run. `cwd` is used as given; resolve a client's directory with
+/// [`Root::dir_path`](crate::fs::Root::dir_path) so it cannot leave the root.
 #[derive(Debug, Clone)]
 pub struct Command {
     pub argv: Vec<String>,
@@ -187,6 +188,9 @@ impl Process {
         &self.output
     }
 
+    /// A reader of this process's output from byte offset `from`, or from
+    /// the oldest retained byte with `None`. A `lossless` reader holds back
+    /// the process instead of missing output; a lossy one gets gap items.
     pub fn reader(&self, from: Option<u64>, lossless: bool) -> Reader {
         self.output.reader(from, lossless)
     }

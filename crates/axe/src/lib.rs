@@ -5,6 +5,59 @@
 //! pipes or PTYs, keeping their output replayable after clients disconnect,
 //! reaping orphans, enforcing limits, and confining filesystem access to a
 //! root directory. Isolation itself is the job of the surrounding runtime.
+//!
+//! # Quickstart
+//!
+//! Run a command, stream its output as it arrives, and use a confined
+//! workspace. `examples/embed.rs` is the same program, runnable with
+//! `cargo run -p axe --example embed`.
+//!
+//! ```no_run
+//! use std::io::{Read, Write};
+//! use axe::fs::{Opened, Root, WriteMode};
+//! use axe::output::Item;
+//! use axe::{Command, Config, SpawnOptions, Supervisor};
+//!
+//! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
+//! // Every path a client names resolves inside this directory.
+//! let root = Root::new("/workspace")?;
+//! // `None`: no cgroups. Pass `axe::cgroup::Cgroups::setup(..)` to get
+//! // whole-tree kill, memory and CPU limits.
+//! let supervisor = Supervisor::new(Config::default(), None);
+//!
+//! let command = Command::new(["sh", "-c", "echo hello; exit 3"], root.dir_path(".")?);
+//! let options = SpawnOptions { attach: Some(true), keep: true, ..SpawnOptions::default() };
+//! let (process, reader) = supervisor.spawn(command, options)?;
+//! let mut reader = reader.expect("attach returns a reader");
+//! while let Some(item) = reader.next().await {
+//!     if let Item::Chunk(chunk) = item {
+//!         print!("{}", String::from_utf8_lossy(&chunk.data));
+//!     }
+//! }
+//! println!("exit code {}", process.wait().await.status.code());
+//!
+//! // Files appear only when committed; `..` cannot leave the root.
+//! let mut upload = root.create("notes/hello.txt", 0o644, WriteMode::Replace)?;
+//! upload.file().write_all(b"hello")?;
+//! upload.commit()?;
+//! if let Opened::File(mut file, _) = root.open("notes/hello.txt")? {
+//!     let mut text = String::new();
+//!     file.read_to_string(&mut text)?;
+//! }
+//! assert!(root.open("../etc/passwd").is_err());
+//!
+//! supervisor.shutdown(std::time::Duration::from_secs(5)).await;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! # The engine owns `wait`
+//!
+//! AXE reaps every child of the process with `wait4(-1)` from one thread,
+//! and registers the process as a child subreaper so orphaned grandchildren
+//! come back to it. A program that embeds AXE must not wait for children
+//! itself: `std::process::Child::wait` and `tokio::process` would race with
+//! the reaper. Start every process through [`Supervisor::spawn`].
 
 #[cfg(not(target_os = "linux"))]
 compile_error!("axe targets Linux");

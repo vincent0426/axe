@@ -1,12 +1,15 @@
 <div align="center">
 
-# AXE
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/axe-logo-dark.png">
+  <img alt="AXE" src="docs/assets/axe-logo-light.png" width="300">
+</picture>
 
 **The Agent Execution Engine: runs processes and files inside agent sandboxes.**
 
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
-[Quickstart](#quickstart) · [Design](docs/design.md) · [Configuration](docs/configuration.md) · [Benchmark](bench/RESULTS.md) · [Security](SECURITY.md)
+[Quickstart](#quickstart) · [Getting started](docs/getting-started.md) · [Design](docs/design.md) · [Configuration](docs/configuration.md) · [Benchmark](bench/RESULTS.md) · [Security](SECURITY.md)
 
 </div>
 
@@ -67,6 +70,16 @@ axectl logs -f build                   # replay its output and follow it
 axectl run -t -a -- bash               # open an interactive shell
 ```
 
+### Embed the engine
+
+Link `crates/axe` into your own agent instead of running the daemon. [`examples/embed.rs`](crates/axe/examples/embed.rs) is a complete program:
+
+```sh
+cargo run -p axe --example embed
+```
+
+[Getting started](docs/getting-started.md) walks through all three, with a Docker setup for `axectl`, the sandboxd API at a glance, and what embedding requires.
+
 ## Performance
 
 Compared with sandboxd, both built for production and run on the same machine:
@@ -99,6 +112,7 @@ sandboxd is still faster at uploads. [The benchmark write-up](bench/RESULTS.md) 
 ## Documentation
 
 - [Design](docs/design.md): how AXE works, and what it leaves out on purpose.
+- [Getting started](docs/getting-started.md): replace sandboxd, run the daemon, or embed the engine.
 - [Configuration](docs/configuration.md): every flag, and the `axectl` commands.
 - [Compatibility with sandboxd](docs/compatibility.md): every place AXE behaves differently.
 - [Portability](docs/portability.md): platform requirements and test coverage.
