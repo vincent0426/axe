@@ -308,6 +308,40 @@ async fn failed_launches_leave_no_cgroup_behind() {
     assert_eq!(cg.process_cgroups(), Vec::<String>::new());
 }
 
+async fn exec_with_escaped_child_leaves_nothing(cgroup: Option<&TestCgroup>) {
+    let d = start_in(cgroup, &[]).await;
+    let mut procs = ProcessesClient::new(d.channel.clone());
+    let mut pids = Vec::new();
+    for _ in 0..5 {
+        let r = procs
+            .exec(pb::ExecRequest {
+                spec: Some(spec("sleep 1000 >/dev/null 2>&1 & echo $!; exit 0")),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        pids.push(String::from_utf8_lossy(&r.stdout).trim().parse::<i32>().unwrap());
+    }
+    for pid in pids {
+        assert_process_gone(pid).await;
+    }
+    if let Some(cg) = cgroup {
+        settle("an exec left its cgroup behind", || cg.process_cgroups().is_empty()).await;
+    }
+}
+
+#[tokio::test]
+async fn exec_kills_children_that_outlive_the_leader() {
+    exec_with_escaped_child_leaves_nothing(None).await;
+}
+
+#[tokio::test]
+async fn exec_kills_children_that_outlive_the_leader_in_a_cgroup() {
+    let Some(cg) = TestCgroup::new() else { return };
+    exec_with_escaped_child_leaves_nothing(Some(&cg)).await;
+}
+
 async fn assert_process_gone(pid: i32) {
     for _ in 0..100 {
         let alive = std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| !s.contains(") Z "));
@@ -316,7 +350,7 @@ async fn assert_process_gone(pid: i32) {
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    panic!("process {pid} survived the client disconnect");
+    panic!("process {pid} survived its owner");
 }
 
 #[tokio::test]

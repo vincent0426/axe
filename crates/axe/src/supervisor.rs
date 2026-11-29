@@ -284,6 +284,8 @@ impl Supervisor {
         let finished_early = !matches!(process.status(), Status::Running);
         if finished_early && !opts.keep {
             reg.release(retain);
+            drop(reg);
+            bury(vec![Leftover { process: Arc::clone(&process), group: true }]);
             return Ok((process, reader));
         }
         reg.insert(Entry { process: Arc::clone(&process), keep: opts.keep, retired: false, retain });
@@ -299,14 +301,17 @@ impl Supervisor {
     }
 
     /// Runs once per finished process, whichever of spawn and the exit
-    /// callback sees the exit first. A kept record may evict older ones;
-    /// returns what to bury once the lock is released.
+    /// callback sees the exit first. A record that is not kept is forgotten
+    /// with everything its process left running; a kept one may evict older
+    /// records. Returns what to bury once the lock is released.
     fn retire(&self, reg: &mut Registry, id: ProcessId) -> Vec<Leftover> {
         let mut leftovers = Vec::new();
         match reg.processes.get_mut(&id) {
             Some(e) if e.retired => {}
             Some(e) if !e.keep => {
-                reg.forget(id);
+                if let Some(e) = reg.forget(id) {
+                    leftovers.push(Leftover { process: e.process, group: true });
+                }
             }
             Some(e) => {
                 e.retired = true;
