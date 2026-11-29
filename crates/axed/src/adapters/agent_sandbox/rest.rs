@@ -454,18 +454,25 @@ fn parse_mode(v: Option<&str>, default: u32) -> Result<u32, ApiError> {
 type BodyStream = std::pin::Pin<Box<dyn Stream<Item = std::io::Result<bytes::Bytes>> + Send>>;
 
 /// The upload body, failing once the client sends nothing for `stall`.
-async fn upload_body(req: Request, stall: Duration) -> Result<BodyStream, ApiError> {
-    let body = tokio::time::timeout(stall, file_part(req))
+async fn upload_body(req: Request, stall: Option<Duration>) -> Result<BodyStream, ApiError> {
+    let body = within(stall, file_part(req))
         .await
         .map_err(|_| ApiError::bad("upload stalled before the file part began"))??;
     Ok(Box::pin(futures::stream::unfold(Some(body), move |body| async move {
         let mut body = body?;
-        match tokio::time::timeout(stall, body.next()).await {
+        match within(stall, body.next()).await {
             Ok(Some(item)) => Some((item, Some(body))),
             Ok(None) => None,
             Err(_) => Some((Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "upload stalled")), None)),
         }
     })))
+}
+
+async fn within<F: std::future::Future>(limit: Option<Duration>, f: F) -> Result<F::Output, tokio::time::error::Elapsed> {
+    match limit {
+        Some(limit) => tokio::time::timeout(limit, f).await,
+        None => Ok(f.await),
+    }
 }
 
 /// The upload body: raw, or the `file` part of a multipart form.

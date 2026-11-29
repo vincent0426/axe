@@ -33,7 +33,7 @@ use clap::Parser;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
-use crate::adapters::agent_sandbox;
+use crate::adapters::agent_sandbox::{self, flags};
 use crate::listen::{Endpoint, Listen};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -74,7 +74,7 @@ struct Args {
     #[arg(long, value_enum, default_value = "shutdown")]
     on_sigterm: OnSigterm,
     /// Interface for the default listeners. Use 127.0.0.1 for loopback only.
-    #[arg(long, default_value = "0.0.0.0")]
+    #[arg(long, default_value = "0.0.0.0", value_parser = flags::listen_host)]
     listen_host: IpAddr,
     /// Port of the default gRPC listener.
     #[arg(long, default_value_t = 9090, value_parser = clap::value_parser!(u16).range(1..))]
@@ -89,18 +89,18 @@ struct Args {
     #[arg(long, default_value = "SANDBOX_")]
     metadata_env_prefix: String,
     /// Bound on graceful shutdown.
-    #[arg(long, default_value = "10s", value_parser = humantime::parse_duration)]
+    #[arg(long, default_value = "10s", value_parser = flags::duration)]
     shutdown_timeout: Duration,
     /// Close REST connections that wait this long for a request, have
     /// writes stuck this long, or stall an upload this long.
-    #[arg(long, default_value = "60s", value_parser = humantime::parse_duration)]
+    #[arg(long, default_value = "60s", value_parser = flags::duration)]
     http_idle_timeout: Duration,
     /// Largest stdout/stderr chunk read from a process. 0 selects 64 KiB.
     #[arg(long, default_value_t = 0)]
     stream_chunk_size: usize,
-    #[arg(long, default_value = "0s", value_parser = humantime::parse_duration)]
+    #[arg(long, default_value = "0s", value_parser = flags::duration)]
     execute_default_time_limit: Duration,
-    #[arg(long, default_value = "0s", value_parser = humantime::parse_duration)]
+    #[arg(long, default_value = "0s", value_parser = flags::duration)]
     execute_max_time_limit: Duration,
     #[arg(long, default_value_t = 0)]
     execute_default_stdout_limit_bytes: u64,
@@ -135,9 +135,25 @@ struct Args {
     /// Most processes tracked at once, running or finished.
     #[arg(long, default_value_t = 1024)]
     max_processes: usize,
-    /// Log format.
-    #[arg(long, value_enum, default_value = "json")]
-    log_format: LogFormat,
+    /// Log format. Defaults to json, or text under --zap-devel or
+    /// --zap-encoder=console.
+    #[arg(long, value_enum)]
+    log_format: Option<LogFormat>,
+    /// sandboxd's development logging: text output at debug level.
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true",
+          default_value_t = false, value_parser = clap::builder::BoolishValueParser::new())]
+    zap_devel: bool,
+    #[arg(long, value_enum)]
+    zap_encoder: Option<flags::ZapEncoder>,
+    /// debug, info, warn, error, or a verbosity number (higher logs more).
+    #[arg(long, value_parser = flags::zap_level)]
+    zap_log_level: Option<tracing::Level>,
+    /// Accepted for sandboxd compatibility; has no effect.
+    #[arg(long = "zap-stacktrace-level", hide = true, value_parser = ["debug", "info", "warn", "error", "dpanic", "panic", "fatal"])]
+    _zap_stacktrace_level: Option<String>,
+    /// Accepted for sandboxd compatibility; has no effect.
+    #[arg(long = "zap-time-encoding", hide = true, value_parser = ["epoch", "millis", "nano", "iso8601", "rfc3339", "rfc3339nano"])]
+    _zap_time_encoding: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -159,8 +175,8 @@ pub struct Daemon {
 }
 
 fn main() {
-    let args = Args::parse();
-    init_logging(args.log_format);
+    let args = Args::parse_from(agent_sandbox::flags::normalize(std::env::args_os()));
+    init_logging(&args);
     if let Err(e) = cloexec_inherited() {
         tracing::warn!(error = %e, "could not mark inherited descriptors close-on-exec; supervised processes may inherit them");
     }
@@ -175,9 +191,19 @@ fn main() {
     }
 }
 
-fn init_logging(format: LogFormat) {
-    let filter = tracing_subscriber::EnvFilter::try_from_env("AXE_LOG").unwrap_or_else(|_| "info".into());
-    let builder = tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr);
+fn init_logging(args: &Args) {
+    let devel_level = args.zap_devel.then_some(tracing::Level::DEBUG);
+    let level = args.zap_log_level.or(devel_level).unwrap_or(tracing::Level::INFO);
+    let format = args.log_format.unwrap_or(match (args.zap_encoder, args.zap_devel) {
+        (Some(flags::ZapEncoder::Console), _) | (None, true) => LogFormat::Text,
+        _ => LogFormat::Json,
+    });
+    let filter = tracing_subscriber::EnvFilter::try_from_env("AXE_LOG")
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(level.as_str()));
+    let builder = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()));
     match format {
         LogFormat::Json => builder.json().init(),
         LogFormat::Text => builder.init(),
@@ -239,7 +265,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 args.metadata_env_prefix
             },
-            idle_timeout: args.http_idle_timeout,
+            idle_timeout: nonzero(args.http_idle_timeout),
         },
         shutdown: shutdown_rx.clone(),
         watches: watching::WatchSlots::new(64),

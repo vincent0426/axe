@@ -593,6 +593,26 @@ async fn idle_rest_connections_are_closed() {
     assert!(read.1 < Duration::from_secs(5), "closed after {:?}", read.1);
 }
 
+/// sandboxd's flags in Go's syntax, including an idle timeout of 0, which
+/// means no limit.
+#[tokio::test]
+async fn sandboxd_command_lines_start_axed() {
+    use std::io::{Read, Write};
+    let d = start(&["-http-idle-timeout=0", "-shutdown-timeout=1.5s", "-zap-devel", "-zap-time-encoding=iso8601"]).await;
+    let port = d.rest_port;
+    let reply = tokio::task::spawn_blocking(move || {
+        let mut tcp = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        tcp.write_all(b"GET /v1/health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrap();
+        let mut reply = String::new();
+        tcp.read_to_string(&mut reply).unwrap();
+        reply
+    })
+    .await
+    .unwrap();
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+}
+
 #[tokio::test]
 async fn native_watches_share_the_daemon_watch_limit() {
     let d = start(&[]).await;

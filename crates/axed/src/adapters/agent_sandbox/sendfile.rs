@@ -65,7 +65,7 @@ pub fn body(regions: Regions, file: File, start: u64, len: u64) -> Body {
 pub struct Listener {
     pub tcp: TcpListener,
     pub limit: ConnectionLimit,
-    pub idle: Duration,
+    pub idle: Option<Duration>,
 }
 
 impl Listener {

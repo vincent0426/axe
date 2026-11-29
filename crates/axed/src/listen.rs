@@ -262,8 +262,8 @@ pub enum Timeout {
     Http2Handshake(Duration),
     /// REST: the first byte must arrive within this long (hyper times each
     /// request head after that), and writes may not stay stuck longer, which
-    /// means the client stopped reading.
-    Http(Duration),
+    /// means the client stopped reading. `None` for no limit.
+    Http(Option<Duration>),
 }
 
 const PREFACE: usize = 24;
@@ -286,13 +286,13 @@ pub struct Guarded<C> {
 impl<C> Guarded<C> {
     pub fn new(inner: C, slot: OwnedSemaphorePermit, timeout: Timeout) -> Self {
         let (open_within, handshake, write_stall) = match timeout {
-            Timeout::Http2Handshake(d) => (d, true, None),
-            Timeout::Http(d) => (d, false, Some(d)),
+            Timeout::Http2Handshake(d) => (Some(d), true, None),
+            Timeout::Http(d) => (d, false, d),
         };
         Self {
             inner,
             _slot: slot,
-            opening: Some(Box::pin(tokio::time::sleep(open_within))),
+            opening: open_within.map(|d| Box::pin(tokio::time::sleep(d))),
             handshake,
             seen: 0,
             frame_len: [0; 3],

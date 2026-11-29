@@ -28,6 +28,10 @@ axed's Agent Sandbox adapter (`crates/axed/src/adapters/agent_sandbox`, on by de
 | --- | --- | --- | --- |
 | Detecting removal of the watched directory | Watches the parent directory | Uses the directory's own `IN_DELETE_SELF` and `IN_MOVE_SELF` | No events from siblings, no parent watch to maintain |
 
+## Command line
+
+axed takes sandboxd's command line as Go parses it: every sandboxd flag with the same defaults, single-dash flags (`-root-dir`), Go durations (`1.5s`, `0`), hostnames and the empty string for `--listen-host`, `--version`, and controller-runtime's `--zap-devel`, `--zap-encoder` and `--zap-log-level`. `--zap-stacktrace-level` and `--zap-time-encoding` are accepted and have no effect. `--http-idle-timeout=0` disables the idle limit, as in sandboxd. `AXE_LOG` (a tracing filter) overrides the zap level.
+
 ## Additions
 
 - axed also serves AXE's native API, `axe.v1`, on every listener. It is a separate API with its own process ids; the adapter's integer ids address the same processes only through the adapter's own RPCs.
