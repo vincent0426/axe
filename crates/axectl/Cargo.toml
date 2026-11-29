@@ -1,6 +1,6 @@
 [package]
 name = "axectl"
-description = "Command-line client for axed"
+description = "Command-line client for the AXE daemon"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

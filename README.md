@@ -1,10 +1,14 @@
 # AXE
 
-Lightweight, durable execution infrastructure for Linux sandboxes.
+AXE, the Agent Execution Engine, is a portable, embeddable execution primitive for agent infrastructure. It starts processes and keeps them running, streams and replays their output, gives them terminals, moves and watches files, and bounds what all of it costs.
 
-Every sandbox platform runs an agent inside the sandbox to start processes, stream their output, move files and watch directories: E2B's `envd`, the Kata agent, microsandbox's `agentd`, OpenSandbox's `execd`, Kubernetes Agent Sandbox's `sandboxd`, Agent Substrate's guest. Each reimplements the same core, and each gets different parts of it wrong. AXE is that core, built once: an embeddable Rust library and a small daemon that any sandbox provider can drop in, whatever does the isolation.
+Every agent platform rebuilds this layer: E2B's `envd`, the Kata agent, microsandbox's `agentd`, OpenSandbox's `execd`, Kubernetes Agent Sandbox's `sandboxd`, Agent Substrate's guest. Each gets different parts of it wrong. AXE is that layer built once, for other projects to adopt instead of reinventing.
 
-AXE does not provision, isolate, schedule or orchestrate sandboxes. It runs inside one that already exists, a container, a gVisor sandbox, or a Kata or Firecracker microVM, and leaves those jobs to the platform around it.
+- **The engine is a library.** `crates/axe` has no network, protocol, provider or orchestrator in it. Link it into a host agent, a sandbox guest, a CI runner or a test harness.
+- **The daemon is one way to deploy it.** `axed` wraps the engine with a native gRPC API and thin adapters for other projects' protocols, served over TCP, Unix sockets, vsock or inherited descriptors. Run it as a microVM's PID 1, as a container sidecar, or on a host.
+- **It interoperates rather than replaces.** `axed` is a drop-in for sandboxd and for Agent Substrate's guest, and their upstream clients pass unmodified. Adding another protocol means writing an adapter, not a new runtime.
+
+AXE does not provision, isolate, schedule or orchestrate. Whatever does those jobs, a container runtime, gVisor, Firecracker, Kata or a plain host, stays in charge of them.
 
 ## What it does
 
@@ -18,22 +22,22 @@ AXE does not provision, isolate, schedule or orchestrate sandboxes. It runs insi
 
 ## Measured
 
-Against upstream sandboxd, both as static production builds in one pinned container image, on a GitHub Actions runner (x86_64, 2 vCPUs: one for the daemon, one for the load generator). Each figure is the median of 5 alternating runs; every run had zero errors and verified output, and every row below separates the two daemons in all 5 runs (exact Mann-Whitney p = 0.008). Runners vary in hardware between jobs, so compare the columns, not these numbers with another run ([bench/RESULTS.md](bench/RESULTS.md)):
+Against upstream sandboxd, both as static production builds in one pinned container image, on a GitHub Actions runner (x86_64, 2 vCPUs: one for the daemon, one for the load generator; run 46255421621). Each figure is the median of 5 alternating runs; every run had zero errors and verified output, and every row below except REST GET separates the two daemons in all 5 runs (exact Mann-Whitney p = 0.008). Runners vary in hardware between jobs, so compare the columns, not these numbers with another run ([bench/RESULTS.md](bench/RESULTS.md)):
 
 | | axed | sandboxd |
 | --- | --- | --- |
-| Idle memory (RSS) | 4.4 MiB | 30.2 MiB |
-| Memory per tracked process | 16.6 KiB | 49.7 KiB |
-| Startup to healthy | 4.3 ms | 12.6 ms |
-| Unary `Execute` p50 / p99 | 0.48 / 0.60 ms | 0.54 / 1.72 ms |
-| Daemon CPU per `Execute` | 130 µs | 240 µs |
-| `Execute` throughput, 16 concurrent clients | 2,840/s | 2,240/s |
-| Output streaming, 4 parallel streams | 934 MB/s | 485 MB/s |
-| Daemon CPU per GiB streamed | 1.2 s | 2.2 s |
-| REST PUT of 64 MiB | 43.8 ms | 37.1 ms |
-| REST GET of 64 MiB | 27.1 ms | 13.0 ms |
+| Idle memory (RSS) | 4.4 MiB | 30.1 MiB |
+| Memory per tracked process | 17.3 KiB | 50.2 KiB |
+| Startup to healthy | 2.7 ms | 12.5 ms |
+| Unary `Execute` p50 / p99 | 0.48 / 0.59 ms | 0.55 / 1.59 ms |
+| Daemon CPU per `Execute` | 140 µs | 240 µs |
+| `Execute` throughput, 16 concurrent clients | 2,850/s | 2,230/s |
+| Output streaming, 4 parallel streams | 933 MB/s | 478 MB/s |
+| Daemon CPU per GiB streamed | 1.1 s | 2.3 s |
+| REST GET of 64 MiB | 12.9 ms | 13.3 ms (tie, p = 0.42) |
+| REST PUT of 64 MiB | 43.4 ms | 37.6 ms |
 
-sandboxd wins the REST file transfers: Go serves a file with `sendfile`, and hyper has no zero-copy path, so axed copies every byte through userspace. On a one-core daemon that shows; on the earlier 10-core local runs it did not.
+Downloads go out with `sendfile`, as Go's do, so file reads tie. Uploads still trail: every byte crosses userspace on its way from the socket to the file, in both daemons, and axed's path costs more CPU per byte.
 
 ## Where it runs
 

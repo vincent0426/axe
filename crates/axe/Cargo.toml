@@ -1,6 +1,6 @@
 [package]
 name = "axe"
-description = "Embeddable process execution engine for sandboxes: durable processes, PTYs, replayable output, confined filesystem access"
+description = "AXE, the Agent Execution Engine: an embeddable execution primitive with durable processes, PTYs, replayable output, confined file access and bounded resources"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

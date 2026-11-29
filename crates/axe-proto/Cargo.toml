@@ -1,6 +1,6 @@
 [package]
 name = "axe-proto"
-description = "Protocol definitions for AXE: the Agent Sandbox runtime API plus AXE's native session API"
+description = "AXE protocol definitions: the native axe.v1 API, plus the Agent Sandbox and Agent Substrate protos AXE adapts"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

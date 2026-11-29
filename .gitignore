@@ -2,3 +2,4 @@ target/
 conformance/.cache/
 bench/.build/
 portability/.cache/
+__pycache__/

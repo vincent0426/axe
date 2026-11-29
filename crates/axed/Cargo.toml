@@ -1,6 +1,6 @@
 [package]
 name = "axed"
-description = "AXE daemon: Kubernetes Agent Sandbox runtime API plus durable sessions"
+description = "The AXE daemon: the engine behind a native gRPC API, with adapters for the Kubernetes Agent Sandbox and Agent Substrate protocols"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
