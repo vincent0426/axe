@@ -320,6 +320,18 @@ impl Process {
         }
         let _ = self.signal(libc::SIGKILL, true);
     }
+
+    /// Ends what a finished process left behind: its cgroup with everything
+    /// still in it, and with `group`, its process group. Blocks while killed
+    /// tasks leave the cgroup.
+    pub(crate) fn bury(&self, group: bool) {
+        if let Some(cg) = &self.cgroup {
+            cg.destroy();
+        } else if group {
+            // SAFETY: plain kill syscall; ESRCH once the group is empty.
+            unsafe { libc::kill(-self.pid, libc::SIGKILL) };
+        }
+    }
 }
 
 fn collect_descendants(pid: i32, out: &mut Vec<i32>) {

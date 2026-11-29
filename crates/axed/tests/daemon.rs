@@ -1,9 +1,11 @@
 //! Drives a real axed binary over its native API and the sandboxd adapter.
 
 use std::net::TcpListener;
-use std::path::PathBuf;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
-use std::time::Duration;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use axe_proto::axe::v1 as pb;
 use axe_proto::axe::v1::files_client::FilesClient;
@@ -31,6 +33,66 @@ impl Drop for Daemon {
 }
 
 async fn start(extra: &[&str]) -> Daemon {
+    start_in(None, extra).await
+}
+
+/// A fresh cgroup for one daemon, so it owns its subtree as `--cgroups
+/// required` demands. Dropped after the daemon: kills and removes whatever
+/// is left.
+struct TestCgroup(PathBuf);
+
+impl TestCgroup {
+    fn new() -> Option<Self> {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let own = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+        let rel = own.lines().find_map(|l| l.strip_prefix("0::"))?;
+        let dir = Path::new("/sys/fs/cgroup").join(rel.trim_start_matches('/')).join(format!(
+            "axetest-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        match std::fs::create_dir(&dir) {
+            Ok(()) => Some(TestCgroup(dir)),
+            Err(e) => {
+                eprintln!("skipping: no writable delegated cgroup v2 ({e})");
+                None
+            }
+        }
+    }
+
+    /// Per-process cgroups the daemon has not removed.
+    fn process_cgroups(&self) -> Vec<String> {
+        std::fs::read_dir(&self.0)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with('p'))
+            .collect()
+    }
+}
+
+impl Drop for TestCgroup {
+    fn drop(&mut self) {
+        fn remove(dir: &Path) {
+            for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                if e.file_type().is_ok_and(|t| t.is_dir()) {
+                    remove(&e.path());
+                }
+            }
+            let _ = std::fs::write(dir.join("cgroup.kill"), "1");
+            for _ in 0..100 {
+                if std::fs::remove_dir(dir).is_ok() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        remove(&self.0);
+    }
+}
+
+async fn start_in(cgroup: Option<&TestCgroup>, extra: &[&str]) -> Daemon {
     let root = tempfile::tempdir().unwrap();
     let socket = root.path().join("axed.sock");
     // The test binds the gRPC socket and hands it over (`fd://`), so
@@ -41,9 +103,28 @@ async fn start(extra: &[&str]) -> Daemon {
     let rest_port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     // SAFETY: clears close-on-exec on a descriptor we own so axed inherits it.
     unsafe { libc::fcntl(fd, libc::F_SETFD, 0) };
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_axed"));
+    match cgroup {
+        Some(cg) => {
+            let procs = std::fs::OpenOptions::new().write(true).open(cg.0.join("cgroup.procs")).unwrap();
+            cmd.arg("--cgroups=required");
+            // SAFETY: a single write(2) on a descriptor opened before fork.
+            unsafe {
+                cmd.pre_exec(move || {
+                    if libc::write(std::os::fd::AsRawFd::as_raw_fd(&procs), b"0".as_ptr().cast(), 1) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
+        None => {
+            cmd.arg("--cgroups=off");
+        }
+    }
     #[allow(clippy::zombie_processes, reason = "Daemon::drop waits")]
-    let child = std::process::Command::new(env!("CARGO_BIN_EXE_axed"))
-        .args(["--cgroups", "off", "--log-format", "text", "--listen-host", "127.0.0.1"])
+    let child = cmd
+        .args(["--log-format", "text", "--listen-host", "127.0.0.1"])
         .arg(format!("--rest-port={rest_port}"))
         .arg(format!("--listen=fd://{fd}"))
         .arg(format!("--listen=unix://{}?auth=none", socket.display()))
@@ -182,6 +263,36 @@ async fn sandboxd_start_disconnect_kills_the_process_tree() {
     }
     drop(stream);
     assert_process_gone(String::from_utf8_lossy(&line).trim().parse().unwrap()).await;
+}
+
+async fn settle(what: &str, mut done: impl FnMut() -> bool) {
+    for _ in 0..200 {
+        if done() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("{what}");
+}
+
+#[tokio::test]
+async fn spawns_stay_fast_once_finished_records_are_evicted() {
+    let Some(cg) = TestCgroup::new() else { return };
+    let d = start_in(Some(&cg), &["--max-finished", "2"]).await;
+    let mut procs = ProcessesClient::new(d.channel.clone());
+    let started = Instant::now();
+    for _ in 0..10 {
+        let p = procs
+            .start(pb::StartRequest { spec: Some(spec("true")), ..Default::default() })
+            .await
+            .unwrap()
+            .into_inner();
+        procs.wait(by_id(&p.id)).await.unwrap();
+    }
+    procs.list(pb::ListRequest::default()).await.unwrap();
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(2), "10 spawns past max_finished took {took:?}");
+    settle("evicted records left cgroups behind", || cg.process_cgroups().len() <= 2).await;
 }
 
 async fn assert_process_gone(pid: i32) {

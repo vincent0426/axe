@@ -123,17 +123,38 @@ impl Registry {
         self.reserved_slots -= 1;
     }
 
-    /// Forgets the oldest finished record. Returns false if there is none.
-    fn evict_oldest(&mut self) -> bool {
+    /// Forgets the oldest finished record and returns its process, whose
+    /// leftovers the caller buries once the lock is released.
+    fn evict_oldest(&mut self) -> Option<Leftover> {
         while let Some(old) = self.finished.pop_front() {
             if let Some(e) = self.forget(old) {
-                if let Some(cg) = &e.process.cgroup {
-                    cg.destroy();
-                }
-                return true;
+                return Some(Leftover { process: e.process, group: false });
             }
         }
-        false
+        None
+    }
+}
+
+/// A forgotten process whose descendants and cgroup may still exist.
+/// `group` also kills its process group: safe only right after the leader
+/// exits, before its pid could name someone else's group.
+#[derive(Debug)]
+struct Leftover {
+    process: Arc<Process>,
+    group: bool,
+}
+
+impl Leftover {
+    fn bury(self) {
+        self.process.bury(self.group);
+    }
+}
+
+/// Buries leftovers on a blocking thread: emptying a cgroup waits for killed
+/// tasks to exit, which must not stall an async worker or the registry.
+fn bury(leftovers: Vec<Leftover>) {
+    if !leftovers.is_empty() {
+        tokio::task::spawn_blocking(move || leftovers.into_iter().for_each(Leftover::bury));
     }
 }
 
@@ -198,6 +219,7 @@ impl Supervisor {
             return Err(Error::FailedPrecondition("CPU limits require cgroup v2 delegation".into()));
         }
 
+        let mut evicted = Vec::new();
         let id = {
             let mut reg = self.lock();
             if reg.closed {
@@ -218,11 +240,17 @@ impl Supervisor {
             while reg.reserved_bytes + retain > self.config.output_budget_bytes
                 || reg.reserved_slots >= self.config.max_processes
             {
-                if !reg.evict_oldest() {
-                    return Err(Error::ResourceExhausted(format!(
-                        "running processes hold the whole budget ({} processes, {} output bytes reserved)",
-                        reg.reserved_slots, reg.reserved_bytes
-                    )));
+                match reg.evict_oldest() {
+                    Some(l) => evicted.push(l),
+                    None => {
+                        let err = Error::ResourceExhausted(format!(
+                            "running processes hold the whole budget ({} processes, {} output bytes reserved)",
+                            reg.reserved_slots, reg.reserved_bytes
+                        ));
+                        drop(reg);
+                        bury(evicted);
+                        return Err(err);
+                    }
                 }
             }
             reg.reserved_bytes += retain;
@@ -235,6 +263,7 @@ impl Supervisor {
                 }
             }
         };
+        bury(evicted);
         let launched = self.cgroups.as_ref().map(|c| c.create(id, &command.limits)).transpose().and_then(|cgroup| {
             let this = self.this.clone();
             process::launch(id, command, retain, opts.attach, cgroup, &self.launch, move |id| {
@@ -258,20 +287,22 @@ impl Supervisor {
             return Ok((process, reader));
         }
         reg.insert(Entry { process: Arc::clone(&process), keep: opts.keep, retired: false, retain });
-        if finished_early {
-            self.retire(&mut reg, id);
-        }
+        let leftovers = if finished_early { self.retire(&mut reg, id) } else { Vec::new() };
+        drop(reg);
+        bury(leftovers);
         Ok((process, reader))
     }
 
     fn finished(&self, id: ProcessId) {
-        let mut reg = self.lock();
-        self.retire(&mut reg, id);
+        let leftovers = self.retire(&mut self.lock(), id);
+        bury(leftovers);
     }
 
     /// Runs once per finished process, whichever of spawn and the exit
-    /// callback sees the exit first.
-    fn retire(&self, reg: &mut Registry, id: ProcessId) {
+    /// callback sees the exit first. A kept record may evict older ones;
+    /// returns what to bury once the lock is released.
+    fn retire(&self, reg: &mut Registry, id: ProcessId) -> Vec<Leftover> {
+        let mut leftovers = Vec::new();
         match reg.processes.get_mut(&id) {
             Some(e) if e.retired => {}
             Some(e) if !e.keep => {
@@ -283,11 +314,12 @@ impl Supervisor {
                 reg.unname(&p);
                 reg.finished.push_back(id);
                 while reg.finished.len() > self.config.max_finished {
-                    reg.evict_oldest();
+                    leftovers.extend(reg.evict_oldest());
                 }
             }
             None => {}
         }
+        leftovers
     }
 
     pub fn get(&self, id: ProcessId) -> Option<Arc<Process>> {
@@ -342,13 +374,13 @@ impl Supervisor {
             process.kill_tree();
             process.wait().await;
         }
-        let mut reg = self.lock();
-        reg.forget(id);
-        reg.finished.retain(|&p| p != id);
-        drop(reg);
-        if let Some(cg) = &process.cgroup {
-            cg.destroy();
+        {
+            let mut reg = self.lock();
+            reg.forget(id);
+            reg.finished.retain(|&p| p != id);
         }
+        let leftover = Leftover { process, group: false };
+        let _ = tokio::task::spawn_blocking(move || leftover.bury()).await;
         Ok(())
     }
 
@@ -374,11 +406,13 @@ impl Supervisor {
             }
             futures_join_all(running.iter().map(|p| p.wait())).await;
         }
-        for e in self.lock().processes.values() {
-            if let Some(cg) = &e.process.cgroup {
-                cg.destroy();
-            }
-        }
+        let leftovers: Vec<_> = self
+            .lock()
+            .processes
+            .values()
+            .map(|e| Leftover { process: Arc::clone(&e.process), group: false })
+            .collect();
+        let _ = tokio::task::spawn_blocking(move || leftovers.into_iter().for_each(Leftover::bury)).await;
     }
 }
 

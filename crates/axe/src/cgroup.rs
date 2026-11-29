@@ -158,18 +158,23 @@ impl Cgroup {
         let _ = fs::remove_dir(&self.path);
     }
 
-    /// Kills whatever is left and removes the cgroup.
+    /// Kills whatever is left and removes the cgroup. Waits for killed tasks
+    /// to leave, so call it from a blocking thread, never under a lock.
     pub fn destroy(&self) {
-        if fs::remove_dir(&self.path).is_ok() {
-            return;
-        }
-        let _ = self.kill();
-        for _ in 0..100 {
-            if fs::remove_dir(&self.path).is_ok() {
-                return;
+        let mut killed = false;
+        for _ in 0..200 {
+            match fs::remove_dir(&self.path) {
+                Err(e) if e.raw_os_error() == Some(libc::EBUSY) => {
+                    if !killed {
+                        let _ = self.kill();
+                        killed = true;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                _ => return,
             }
-            std::thread::sleep(Duration::from_millis(5));
         }
+        tracing::warn!(cgroup = %self.path.display(), "cgroup still busy after cgroup.kill; leaving it");
     }
 }
 
