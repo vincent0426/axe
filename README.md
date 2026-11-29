@@ -37,7 +37,8 @@ Against upstream sandboxd, both as production builds in identical pinned contain
 | --- | --- | --- |
 | Linux containers (runc) | Tested | Unit, integration and SDK conformance suites |
 | gVisor | Tested, including checkpoint/restore | `portability/gvisor.sh`, `portability/gvisor-checkpoint.sh` |
-| Kata Containers, Firecracker | vsock transport tested on loopback; a Firecracker boot and snapshot/restore test is written but has not yet run on a KVM host | `crates/axed/tests/daemon.rs`, `portability/firecracker.sh` |
+| Firecracker | Tested as the microVM's PID 1 over vsock, including snapshot/restore | `portability/firecracker.sh` (in CI) |
+| Kata Containers | Not yet run; uses the same vsock transport | `crates/axed/tests/daemon.rs` |
 | Kubernetes Agent Sandbox | Drop-in for sandboxd; upstream Go and Python SDKs pass unmodified | `conformance/run-go.sh`, `conformance/run-python.sh` |
 | Agent Substrate | Drop-in guest (`--agent-substrate`); Substrate's own guest tests pass | `conformance/run-substrate.sh` |
 
