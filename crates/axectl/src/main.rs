@@ -11,6 +11,8 @@ use axe_proto::axe::v1 as kpb;
 use axe_proto::axe::v1::sessions_client::SessionsClient;
 use axe_proto::process::v1 as ppb;
 use axe_proto::process::v1::process_service_client::ProcessServiceClient;
+use axe_proto::watcher::v1 as wpb;
+use axe_proto::watcher::v1::file_watcher_service_client::FileWatcherServiceClient;
 use tokio::io::AsyncReadExt;
 use tonic::metadata::MetadataValue;
 use tonic::service::Interceptor;
@@ -120,6 +122,14 @@ enum Cmd {
         #[arg(short, long)]
         force: bool,
     },
+    /// Print filesystem changes under a directory of the sandbox root.
+    Watch {
+        #[arg(default_value = ".")]
+        path: String,
+        /// Include subdirectories.
+        #[arg(short, long)]
+        recursive: bool,
+    },
     /// Show daemon capabilities.
     Info,
 }
@@ -147,6 +157,7 @@ type Intercepted = tonic::service::interceptor::InterceptedService<Channel, Auth
 struct Clients {
     sessions: SessionsClient<Intercepted>,
     process: ProcessServiceClient<Intercepted>,
+    watcher: FileWatcherServiceClient<Intercepted>,
 }
 
 async fn connect(cli: &Cli) -> Result<Clients, String> {
@@ -164,7 +175,8 @@ async fn connect(cli: &Cli) -> Result<Clients, String> {
     let auth = Auth(auth);
     Ok(Clients {
         sessions: SessionsClient::with_interceptor(channel.clone(), auth.clone()),
-        process: ProcessServiceClient::with_interceptor(channel, auth),
+        process: ProcessServiceClient::with_interceptor(channel.clone(), auth.clone()),
+        watcher: FileWatcherServiceClient::with_interceptor(channel, auth),
     })
 }
 
@@ -260,6 +272,19 @@ async fn run(cli: Cli) -> Result<u8, String> {
         }
         Cmd::Rm { id, force } => {
             c.sessions.remove(kpb::RemoveRequest { process_id: id, kill: force }).await.map_err(status)?;
+            Ok(0)
+        }
+        Cmd::Watch { path, recursive } => {
+            let mut stream =
+                c.watcher.watch_dir(wpb::WatchDirRequest { path, recursive }).await.map_err(status)?.into_inner();
+            while let Some(ev) = stream.next().await {
+                let ev = ev.map_err(status)?;
+                let kind = wpb::FileEventType::try_from(ev.r#type).unwrap_or(wpb::FileEventType::Unspecified);
+                match kind {
+                    wpb::FileEventType::Error => println!("ERROR {}", ev.error),
+                    k => println!("{} {}", k.as_str_name().trim_start_matches("FILE_EVENT_TYPE_"), ev.path),
+                }
+            }
             Ok(0)
         }
         Cmd::Info => {
