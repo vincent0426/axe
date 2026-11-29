@@ -78,6 +78,11 @@ impl Cgroups {
             if let Some(m) = limits.memory_bytes {
                 cg.set("memory.max", &m.to_string())?;
                 cg.set("memory.oom.group", "1")?;
+                // Without this the kernel swaps past memory.max instead of
+                // enforcing it. The file is absent without swap accounting.
+                if cg.path.join("memory.swap.max").exists() {
+                    cg.set("memory.swap.max", "0")?;
+                }
             }
             if let Some(c) = limits.cpu_millis {
                 let quota = (c as u64 * CPU_PERIOD_USEC / 1000).max(1000);
