@@ -342,6 +342,26 @@ async fn exec_kills_children_that_outlive_the_leader_in_a_cgroup() {
     exec_with_escaped_child_leaves_nothing(Some(&cg)).await;
 }
 
+#[tokio::test]
+async fn execute_output_is_capped_by_the_daemon_whatever_the_client_asks() {
+    let d = start(&["--max-retain-bytes", "1048576", "--output-budget-bytes", "4194304"]).await;
+    let mut process = ProcessServiceClient::new(d.channel.clone()).max_decoding_message_size(usize::MAX);
+    let r = process
+        .execute_with_limits(ppb::ExecuteWithLimitsRequest {
+            config: Some(ppb::ProcessConfig {
+                command: vec!["head".into(), "-c".into(), "16777216".into(), "/dev/zero".into()],
+                ..Default::default()
+            }),
+            stdout_limit_bytes: Some(1 << 40),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(r.stdout_truncated);
+    assert!(r.stdout.len() <= 4 << 20, "kept {} bytes", r.stdout.len());
+}
+
 async fn assert_process_gone(pid: i32) {
     for _ in 0..100 {
         let alive = std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| !s.contains(") Z "));

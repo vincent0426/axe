@@ -4,13 +4,14 @@
 
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use axe::output::{Item, Reader, Stream as OutStream};
 use axe::{Command, Exit, Process, SpawnOptions, Status as ProcStatus, User};
 use bytes::Bytes;
 use futures::Stream;
+use tokio::sync::{Semaphore, SemaphorePermit};
 use tonic::Status;
 
 use crate::Daemon;
@@ -76,37 +77,77 @@ impl Drop for KillOnDrop {
     }
 }
 
+/// Bytes all concurrent unary executions may buffer together, sized from
+/// the output budget. It is separate from the supervisor's retention
+/// budget, which reserves whole retention windows up front, while captures
+/// grow with actual output.
+static BUFFERED: OnceLock<Semaphore> = OnceLock::new();
+
+fn buffered(daemon: &Daemon) -> &'static Semaphore {
+    BUFFERED.get_or_init(|| Semaphore::new(daemon.supervisor.config().output_budget_bytes.min(Semaphore::MAX_PERMITS)))
+}
+
 /// Keeps a prefix of a stream and remembers whether anything was dropped.
+/// Every byte kept holds a permit from the shared buffer budget until the
+/// response carrying it is gone.
 pub struct Capture {
     data: Vec<u8>,
     limit: usize,
+    budget: &'static Semaphore,
+    permit: Option<SemaphorePermit<'static>>,
     pub truncated: bool,
+}
+
+struct Buffered {
+    data: Vec<u8>,
+    _permit: Option<SemaphorePermit<'static>>,
+}
+
+impl AsRef<[u8]> for Buffered {
+    fn as_ref(&self) -> &[u8] {
+        &self.data
+    }
 }
 
 impl Capture {
     /// A limit of 0, or one above `EXECUTE_HARD_LIMIT`, keeps the hard limit.
-    fn new(limit: u64) -> Self {
+    fn new(limit: u64, budget: &'static Semaphore) -> Self {
         let limit = if limit == 0 { EXECUTE_HARD_LIMIT } else { limit.min(EXECUTE_HARD_LIMIT) };
-        Capture { data: Vec::new(), limit: limit as usize, truncated: false }
+        Capture { data: Vec::new(), limit: limit as usize, budget, permit: None, truncated: false }
     }
 
+    /// Output past the limit, or past what the shared budget has left, is
+    /// dropped. Dropping instead of waiting keeps concurrent executions from
+    /// deadlocking on each other's buffers.
     fn push(&mut self, chunk: &[u8]) {
-        let room = self.limit - self.data.len();
-        if chunk.len() > room {
+        let room = (self.limit - self.data.len()).min(chunk.len());
+        let granted = u32::try_from(room).ok().and_then(|n| self.budget.try_acquire_many(n).ok());
+        let kept = match granted {
+            Some(p) => {
+                match self.permit.as_mut() {
+                    Some(held) => held.merge(p),
+                    None => self.permit = Some(p),
+                }
+                room
+            }
+            None => 0,
+        };
+        if kept < chunk.len() {
             self.truncated = true;
         }
-        self.data.extend_from_slice(&chunk[..chunk.len().min(room)]);
+        self.data.extend_from_slice(&chunk[..kept]);
     }
 
     pub fn into_bytes(self) -> Bytes {
-        self.data.into()
+        Bytes::from_owner(Buffered { data: self.data, _permit: self.permit })
     }
 }
 
 /// Reads a process's whole output into two bounded captures.
-async fn capture(mut reader: Reader, stdout_limit: u64, stderr_limit: u64) -> (Capture, Capture) {
-    let mut out = Capture::new(stdout_limit);
-    let mut err = Capture::new(stderr_limit);
+async fn capture(daemon: &Daemon, mut reader: Reader, stdout_limit: u64, stderr_limit: u64) -> (Capture, Capture) {
+    let budget = buffered(daemon);
+    let mut out = Capture::new(stdout_limit, budget);
+    let mut err = Capture::new(stderr_limit, budget);
     while let Some(item) = reader.next().await {
         if let Item::Chunk(c) = item {
             match c.stream {
@@ -134,7 +175,7 @@ pub async fn execute(daemon: &Daemon, cmd: Command, stdout_limit: u64, stderr_li
         daemon.supervisor.spawn(cmd, SpawnOptions { attach: Some(true), ..SpawnOptions::default() }).map_err(status)?;
     let _owner = KillOnDrop(Arc::clone(&process));
     let reader = reader.expect("attached spawn returns a reader");
-    let (stdout, stderr) = capture(reader, stdout_limit, stderr_limit).await;
+    let (stdout, stderr) = capture(daemon, reader, stdout_limit, stderr_limit).await;
     let exit = process.wait().await;
     Ok(Executed { exit, stdout, stderr, elapsed: started.elapsed() })
 }
