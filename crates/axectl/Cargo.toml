@@ -15,7 +15,7 @@ humantime = "2"
 axe-proto.workspace = true
 libc.workspace = true
 prost-types.workspace = true
-rustix = { workspace = true, features = ["termios", "stdio"] }
+rustix = { workspace = true, features = ["rand", "stdio", "termios"] }
 tokio = { workspace = true, features = ["io-std"] }
 tokio-stream = "0.1"
 tonic.workspace = true

@@ -143,6 +143,13 @@ enum Cmd {
         #[arg(long)]
         thaw: bool,
     },
+    /// After restoring a snapshot: hand axed this host's wall time and fresh
+    /// entropy, and record a resume.
+    Resumed {
+        /// Skip the entropy, which axed needs CAP_SYS_ADMIN to add.
+        #[arg(long)]
+        no_entropy: bool,
+    },
     /// Show daemon state and capabilities.
     Info,
 }
@@ -340,6 +347,23 @@ async fn run(cli: Cli) -> Result<u8, String> {
             let r =
                 c.system.freeze(pb::FreezeRequest { frozen: !thaw, timeout: None }).await.map_err(status)?.into_inner();
             println!("{} of {} process trees {}", r.changed, r.total, if thaw { "thawed" } else { "frozen" });
+            Ok(0)
+        }
+        Cmd::Resumed { no_entropy } => {
+            let mut entropy = vec![0; if no_entropy { 0 } else { 64 }];
+            rustix::rand::getrandom(&mut entropy, rustix::rand::GetRandomFlags::empty()).map_err(|e| e.to_string())?;
+            let req = pb::ConfigureRequest {
+                wall_time: Some(std::time::SystemTime::now().into()),
+                entropy: entropy.into(),
+                resumed: true,
+            };
+            let r = c.system.configure(req).await.map_err(status)?.into_inner();
+            let step = r.clock_correction.unwrap_or_default();
+            println!(
+                "generation {}, clock stepped {:.3}s",
+                r.generation,
+                step.seconds as f64 + f64::from(step.nanos) / 1e9
+            );
             Ok(0)
         }
         Cmd::Info => {
