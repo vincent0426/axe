@@ -18,18 +18,22 @@ AXE does not provision, isolate, schedule or orchestrate sandboxes. It runs insi
 
 ## Measured
 
-Against upstream sandboxd, both as production builds in identical pinned containers. Each figure is the median of 7 alternating runs with every result verified, on a loaded machine where memory and CPU figures are reliable and latency figures indicate direction ([bench/RESULTS.md](bench/RESULTS.md)):
+Against upstream sandboxd, both as static production builds in one pinned container image, on a GitHub Actions runner (x86_64, 2 vCPUs: one for the daemon, one for the load generator). Each figure is the median of 5 alternating runs; every run had zero errors and verified output, and every row below separates the two daemons in all 5 runs (exact Mann-Whitney p = 0.008). Runners vary in hardware between jobs, so compare the columns, not these numbers with another run ([bench/RESULTS.md](bench/RESULTS.md)):
 
 | | axed | sandboxd |
 | --- | --- | --- |
-| Idle memory (RSS) | 3.64 MiB | 30.9 MiB |
-| Memory per tracked process | 21.6 KiB | 70.1 KiB |
-| Startup to healthy | 11.0 ms | 171 ms |
-| Unary `Execute` p50 | 0.31 ms | 0.42 ms |
-| Daemon CPU per `Execute` | 140 µs | 300 µs |
-| Daemon CPU per GiB streamed | 0.47 s | 1.5 s |
-| REST GET of 64 MiB | 21.3 ms | 26.4 ms (no measurable difference) |
-| Binary size | 4.2 MB | 37.9 MB |
+| Idle memory (RSS) | 4.4 MiB | 30.2 MiB |
+| Memory per tracked process | 16.6 KiB | 49.7 KiB |
+| Startup to healthy | 4.3 ms | 12.6 ms |
+| Unary `Execute` p50 / p99 | 0.48 / 0.60 ms | 0.54 / 1.72 ms |
+| Daemon CPU per `Execute` | 130 µs | 240 µs |
+| `Execute` throughput, 16 concurrent clients | 2,840/s | 2,240/s |
+| Output streaming, 4 parallel streams | 934 MB/s | 485 MB/s |
+| Daemon CPU per GiB streamed | 1.2 s | 2.2 s |
+| REST PUT of 64 MiB | 43.8 ms | 37.1 ms |
+| REST GET of 64 MiB | 27.1 ms | 13.0 ms |
+
+sandboxd wins the REST file transfers: Go serves a file with `sendfile`, and hyper has no zero-copy path, so axed copies every byte through userspace. On a one-core daemon that shows; on the earlier 10-core local runs it did not.
 
 ## Where it runs
 
