@@ -414,3 +414,20 @@ async fn idle_rest_connections_are_closed() {
     assert_eq!(read.0, Ok(0), "axed should close the idle connection");
     assert!(read.1 < Duration::from_secs(5), "closed after {:?}", read.1);
 }
+
+#[tokio::test]
+async fn native_watches_share_the_daemon_watch_limit() {
+    let d = start(&[]).await;
+    let mut files = FilesClient::new(d.channel.clone());
+    let mut open = Vec::new();
+    let refused = loop {
+        let watch = files.watch(pb::WatchRequest { path: ".".into(), ..Default::default() }).await;
+        match watch {
+            Ok(stream) => open.push(stream.into_inner()),
+            Err(status) => break status,
+        }
+        assert!(open.len() <= 1000, "watches are not limited");
+    };
+    assert_eq!(refused.code(), tonic::Code::ResourceExhausted);
+    assert_eq!(open.len(), 64);
+}

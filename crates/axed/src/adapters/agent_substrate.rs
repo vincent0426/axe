@@ -6,7 +6,7 @@
 //! engine's log records each chunk's position within its own stream, so
 //! replay from any pair of offsets is exact while the bytes are retained.
 
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Seek, SeekFrom, Write};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,6 +20,7 @@ use tonic::{Request, Response, Status, Streaming};
 use crate::Daemon;
 use crate::errors::status;
 use crate::exec::{self, EventStream, async_stream};
+use crate::fileio::{self, Sink};
 
 const CHUNK: usize = 64 << 10;
 
@@ -187,7 +188,7 @@ impl pb::file_system_service_server::FileSystemService for FileSystemService {
         }
         self.daemon.root.reject_outside(&req.path).map_err(status)?;
         let root = Arc::clone(&self.daemon.root);
-        let opened = tokio::task::spawn_blocking(move || -> axe::Result<Option<std::fs::File>> {
+        let opened = fileio::blocking(&root, move |root| -> axe::Result<Option<std::fs::File>> {
             match root.open(&req.path) {
                 Ok(Opened::File(f, _)) => Ok(Some(f)),
                 Ok(Opened::Directory(_)) => Err(axe::Error::FailedPrecondition("path is a directory".into())),
@@ -200,38 +201,13 @@ impl pb::file_system_service_server::FileSystemService for FileSystemService {
             }
         })
         .await
-        .map_err(|e| Status::internal(e.to_string()))?
         .map_err(status)?;
-        let Some(mut file) = opened else {
+        let Some(file) = opened else {
             return Ok(Response::new(async_stream(|_| async { Ok(()) })));
         };
-        Ok(Response::new(async_stream(move |tx| async move {
-            loop {
-                let read = tokio::task::spawn_blocking(move || {
-                    let mut buf = vec![0u8; CHUNK];
-                    let n = file.read(&mut buf)?;
-                    buf.truncate(n);
-                    Ok::<_, std::io::Error>((file, buf))
-                })
-                .await;
-                let (f, buf) = match read {
-                    Ok(Ok(r)) => r,
-                    Ok(Err(e)) => {
-                        tx.fail(Status::internal(format!("read: {e}"))).await;
-                        return Ok(());
-                    }
-                    Err(e) => {
-                        tx.fail(Status::internal(e.to_string())).await;
-                        return Ok(());
-                    }
-                };
-                if buf.is_empty() {
-                    return Ok(());
-                }
-                file = f;
-                tx.send(pb::ReadFileResponse { chunk: buf.into() }).await?;
-            }
-        })))
+        let chunks = fileio::chunks(file, u64::MAX, CHUNK)
+            .map(|r| r.map(|chunk| pb::ReadFileResponse { chunk }).map_err(|e| Status::internal(format!("read: {e}"))));
+        Ok(Response::new(Box::pin(chunks)))
     }
 
     async fn write_file(
@@ -253,7 +229,7 @@ impl pb::file_system_service_server::FileSystemService for FileSystemService {
         // Offset zero replaces the file: written to an unnamed file and
         // linked into place when the stream ends, so readers never see it
         // half written. A positive offset edits the existing file in place.
-        let mut sink = tokio::task::spawn_blocking(move || -> axe::Result<Sink> {
+        let mut sink = fileio::blocking(&root, move |root| -> axe::Result<Sink> {
             if offset == 0 {
                 return Ok(Sink::Replace(root.create(&path, mode, WriteMode::Replace)?));
             }
@@ -262,18 +238,16 @@ impl pb::file_system_service_server::FileSystemService for FileSystemService {
             Ok(Sink::InPlace(f))
         })
         .await
-        .map_err(|e| Status::internal(e.to_string()))?
         .map_err(status)?;
         let mut written = 0i64;
         let mut chunk = first.chunk;
         loop {
             if !chunk.is_empty() {
                 let data = chunk.clone();
-                sink = tokio::task::spawn_blocking(move || {
+                sink = fileio::blocking(&root, move |_| {
                     sink.file().write_all(&data).map(|()| sink).map_err(|e| axe::Error::io("write", e))
                 })
                 .await
-                .map_err(|e| Status::internal(e.to_string()))?
                 .map_err(status)?;
                 written += chunk.len() as i64;
             }
@@ -282,31 +256,7 @@ impl pb::file_system_service_server::FileSystemService for FileSystemService {
                 None => break,
             }
         }
-        tokio::task::spawn_blocking(move || sink.finish())
-            .await
-            .map_err(|e| Status::internal(e.to_string()))?
-            .map_err(status)?;
+        fileio::blocking(&root, move |_| sink.finish()).await.map_err(status)?;
         Ok(Response::new(pb::WriteFileResponse { bytes_written: written }))
-    }
-}
-
-enum Sink {
-    Replace(axe::fs::PendingWrite),
-    InPlace(std::fs::File),
-}
-
-impl Sink {
-    fn file(&mut self) -> &mut std::fs::File {
-        match self {
-            Sink::Replace(p) => p.file(),
-            Sink::InPlace(f) => f,
-        }
-    }
-
-    fn finish(self) -> axe::Result<()> {
-        match self {
-            Sink::Replace(p) => p.commit(),
-            Sink::InPlace(_) => Ok(()),
-        }
     }
 }

@@ -1,6 +1,6 @@
 //! `axe.v1.Files`.
 
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Seek, SeekFrom, Write};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,6 +13,8 @@ use tonic::{Request, Response, Status, Streaming};
 use crate::Daemon;
 use crate::errors::status;
 use crate::exec::{EventStream, async_stream};
+use crate::fileio::{self, Sink, blocking};
+use crate::watching;
 
 const CHUNK: usize = 256 << 10;
 const LIST_LIMIT: usize = 100_000;
@@ -47,15 +49,6 @@ fn inside(root: &Root, path: &str) -> Result<(), Status> {
     root.reject_outside(path).map_err(status)
 }
 
-/// Runs a blocking filesystem call off the async runtime.
-async fn blocking<T: Send + 'static>(
-    root: &Arc<Root>,
-    f: impl FnOnce(&Root) -> axe::Result<T> + Send + 'static,
-) -> Result<T, Status> {
-    let root = Arc::clone(root);
-    tokio::task::spawn_blocking(move || f(&root)).await.map_err(|e| Status::internal(e.to_string()))?.map_err(status)
-}
-
 #[tonic::async_trait]
 impl pb::files_server::Files for Files {
     type ListStream = EventStream<pb::FileInfo>;
@@ -65,14 +58,15 @@ impl pb::files_server::Files for Files {
     async fn stat(&self, req: Request<pb::StatRequest>) -> Result<Response<pb::FileInfo>, Status> {
         let path = req.into_inner().path;
         inside(&self.daemon.root, &path)?;
-        Ok(Response::new(info(blocking(&self.daemon.root, move |r| r.stat(&path)).await?)))
+        Ok(Response::new(info(blocking(&self.daemon.root, move |r| r.stat(&path)).await.map_err(status)?)))
     }
 
     async fn list(&self, req: Request<pb::ListDirRequest>) -> Result<Response<Self::ListStream>, Status> {
         let req = req.into_inner();
         inside(&self.daemon.root, &req.path)?;
         let depth = (req.depth != 0).then_some(req.depth as usize);
-        let entries = blocking(&self.daemon.root, move |r| r.list(&req.path, depth, LIST_LIMIT)).await?;
+        let entries =
+            blocking(&self.daemon.root, move |r| r.list(&req.path, depth, LIST_LIMIT)).await.map_err(status)?;
         Ok(Response::new(async_stream(move |tx| async move {
             for e in entries {
                 tx.send(info(e)).await?;
@@ -89,7 +83,8 @@ impl pb::files_server::Files for Files {
             r.mkdir(&req.path, mode, req.parents)?;
             r.stat(&req.path)
         })
-        .await?;
+        .await
+        .map_err(status)?;
         Ok(Response::new(info(e)))
     }
 
@@ -98,7 +93,8 @@ impl pb::files_server::Files for Files {
         inside(&self.daemon.root, &req.source)?;
         inside(&self.daemon.root, &req.destination)?;
         blocking(&self.daemon.root, move |r| r.transfer(&req.source, &req.destination, Transfer::Move, req.overwrite))
-            .await?;
+            .await
+            .map_err(status)?;
         Ok(Response::new(pb::TransferResponse {}))
     }
 
@@ -107,14 +103,15 @@ impl pb::files_server::Files for Files {
         inside(&self.daemon.root, &req.source)?;
         inside(&self.daemon.root, &req.destination)?;
         blocking(&self.daemon.root, move |r| r.transfer(&req.source, &req.destination, Transfer::Copy, req.overwrite))
-            .await?;
+            .await
+            .map_err(status)?;
         Ok(Response::new(pb::TransferResponse {}))
     }
 
     async fn remove(&self, req: Request<pb::RemovePathRequest>) -> Result<Response<pb::RemovePathResponse>, Status> {
         let req = req.into_inner();
         inside(&self.daemon.root, &req.path)?;
-        blocking(&self.daemon.root, move |r| r.remove(&req.path, req.recursive)).await?;
+        blocking(&self.daemon.root, move |r| r.remove(&req.path, req.recursive)).await.map_err(status)?;
         Ok(Response::new(pb::RemovePathResponse {}))
     }
 
@@ -122,47 +119,22 @@ impl pb::files_server::Files for Files {
         let req = req.into_inner();
         inside(&self.daemon.root, &req.path)?;
         let path = req.path.clone();
-        let (mut file, entry) = match blocking(&self.daemon.root, move |r| r.open(&path)).await? {
+        let (mut file, entry) = match blocking(&self.daemon.root, move |r| r.open(&path)).await.map_err(status)? {
             Opened::File(f, e) => (f, e),
             Opened::Directory(_) => return Err(Status::failed_precondition("path is a directory, not a file")),
         };
-        let mut remaining = if req.length == 0 { entry.size.saturating_sub(req.offset) } else { req.length };
-        let offset = req.offset;
-        Ok(Response::new(async_stream(move |tx| async move {
-            tx.send(pb::FileChunk { chunk: Some(pb::file_chunk::Chunk::Info(info(entry))) }).await?;
-            if offset > 0 && file.seek(SeekFrom::Start(offset)).is_err() {
-                tx.fail(Status::internal("seek failed")).await;
-                return Ok(());
-            }
-            while remaining > 0 {
-                let want = remaining.min(CHUNK as u64) as usize;
-                let read = tokio::task::spawn_blocking(move || {
-                    let mut buf = vec![0u8; want];
-                    let n = file.read(&mut buf)?;
-                    buf.truncate(n);
-                    Ok::<_, std::io::Error>((file, buf))
-                })
-                .await;
-                let (f, buf) = match read {
-                    Ok(Ok(r)) => r,
-                    Ok(Err(e)) => {
-                        tx.fail(Status::internal(format!("read: {e}"))).await;
-                        return Ok(());
-                    }
-                    Err(e) => {
-                        tx.fail(Status::internal(e.to_string())).await;
-                        return Ok(());
-                    }
-                };
-                file = f;
-                if buf.is_empty() {
-                    break;
-                }
-                remaining -= buf.len() as u64;
-                tx.send(pb::FileChunk { chunk: Some(pb::file_chunk::Chunk::Data(buf.into())) }).await?;
-            }
-            Ok(())
-        })))
+        let len = if req.length == 0 { entry.size.saturating_sub(req.offset) } else { req.length };
+        if req.offset > 0 {
+            file.seek(SeekFrom::Start(req.offset)).map_err(|e| Status::internal(format!("seek: {e}")))?;
+        }
+        let head = futures::stream::once(async move {
+            Ok(pb::FileChunk { chunk: Some(pb::file_chunk::Chunk::Info(info(entry))) })
+        });
+        let data = fileio::chunks(file, len, CHUNK).map(|r| {
+            r.map(|b| pb::FileChunk { chunk: Some(pb::file_chunk::Chunk::Data(b)) })
+                .map_err(|e| Status::internal(format!("read: {e}")))
+        });
+        Ok(Response::new(Box::pin(head.chain(data))))
     }
 
     async fn write(&self, req: Request<Streaming<pb::WriteChunk>>) -> Result<Response<pb::FileInfo>, Status> {
@@ -176,10 +148,12 @@ impl pb::files_server::Files for Files {
         let mode = if header.mode == 0 { 0o644 } else { header.mode & 0o7777 };
         let path = header.path.clone();
         let sink = match pb::WriteMode::try_from(header.write_mode).unwrap_or(pb::WriteMode::Replace) {
-            pb::WriteMode::Append => Sink::Append(blocking(&self.daemon.root, move |r| r.append(&path, mode)).await?),
+            pb::WriteMode::Append => {
+                Sink::InPlace(blocking(&self.daemon.root, move |r| r.append(&path, mode)).await.map_err(status)?)
+            }
             m => {
                 let wm = if m == pb::WriteMode::CreateOnly { WriteMode::CreateOnly } else { WriteMode::Replace };
-                Sink::Pending(blocking(&self.daemon.root, move |r| r.create(&path, mode, wm)).await?)
+                Sink::Replace(blocking(&self.daemon.root, move |r| r.create(&path, mode, wm)).await.map_err(status)?)
             }
         };
         // The writer commits only if the stream was marked complete. A failed
@@ -246,70 +220,39 @@ impl pb::files_server::Files for Files {
             return Err(Status::aborted("write was abandoned"));
         }
         let path = header.path;
-        Ok(Response::new(info(blocking(&self.daemon.root, move |r| r.stat(&path)).await?)))
+        Ok(Response::new(info(blocking(&self.daemon.root, move |r| r.stat(&path)).await.map_err(status)?)))
     }
 
     async fn watch(&self, req: Request<pb::WatchRequest>) -> Result<Response<Self::WatchStream>, Status> {
         let req = req.into_inner();
         inside(&self.daemon.root, &req.path)?;
-        let mut watcher = Watcher::new(&self.daemon.root, &req.path, req.recursive).map_err(status)?;
-        let mut shutdown = self.daemon.shutdown.clone();
-        Ok(Response::new(async_stream(move |tx| async move {
-            let event = |e| pb::WatchEvent { event: Some(e) };
-            tx.send(event(pb::watch_event::Event::Started(pb::watch_event::Started {}))).await?;
-            loop {
-                let batch = tokio::select! {
-                    b = tx.until(watcher.next_batch(WATCH_BATCH)) => b?,
-                    _ = shutdown.wait_for(|s| *s) => return Ok(()),
-                };
-                let batch = match batch {
-                    Ok(b) if b.is_empty() => return Ok(()),
-                    Ok(b) => b,
-                    Err(e) => {
-                        tx.fail(Status::internal(format!("watch failed: {e}"))).await;
-                        return Ok(());
+        let watcher = Watcher::new(&self.daemon.root, &req.path, req.recursive).map_err(status)?;
+        let slot = self.daemon.watches.acquire()?;
+        let event = |e| pb::WatchEvent { event: Some(e) };
+        let started = event(pb::watch_event::Event::Started(pb::watch_event::Started {}));
+        Ok(Response::new(watching::stream(
+            watcher,
+            WATCH_BATCH,
+            slot,
+            self.daemon.shutdown.clone(),
+            Some(started),
+            move |e| {
+                event(match e {
+                    Event::Change { kind, path } => pb::watch_event::Event::Change(pb::watch_event::Change {
+                        kind: match kind {
+                            ChangeKind::Create => pb::ChangeKind::Create,
+                            ChangeKind::Write => pb::ChangeKind::Write,
+                            ChangeKind::Remove => pb::ChangeKind::Remove,
+                            ChangeKind::Rename => pb::ChangeKind::Rename,
+                            ChangeKind::Chmod => pb::ChangeKind::Chmod,
+                        } as i32,
+                        path,
+                    }),
+                    Event::Error { message, terminal } => {
+                        pb::watch_event::Event::Error(pb::watch_event::Error { message, terminal })
                     }
-                };
-                for e in batch {
-                    let e = match e {
-                        Event::Change { kind, path } => pb::watch_event::Event::Change(pb::watch_event::Change {
-                            kind: match kind {
-                                ChangeKind::Create => pb::ChangeKind::Create,
-                                ChangeKind::Write => pb::ChangeKind::Write,
-                                ChangeKind::Remove => pb::ChangeKind::Remove,
-                                ChangeKind::Rename => pb::ChangeKind::Rename,
-                                ChangeKind::Chmod => pb::ChangeKind::Chmod,
-                            } as i32,
-                            path,
-                        }),
-                        Event::Error { message, terminal } => {
-                            pb::watch_event::Event::Error(pb::watch_event::Error { message, terminal })
-                        }
-                    };
-                    tx.send(event(e)).await?;
-                }
-            }
-        })))
-    }
-}
-
-enum Sink {
-    Pending(axe::fs::PendingWrite),
-    Append(std::fs::File),
-}
-
-impl Sink {
-    fn file(&mut self) -> &mut std::fs::File {
-        match self {
-            Sink::Pending(p) => p.file(),
-            Sink::Append(f) => f,
-        }
-    }
-
-    fn finish(self) -> axe::Result<()> {
-        match self {
-            Sink::Pending(p) => p.commit(),
-            Sink::Append(_) => Ok(()),
-        }
+                })
+            },
+        )))
     }
 }

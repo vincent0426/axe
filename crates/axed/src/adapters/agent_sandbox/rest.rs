@@ -1,13 +1,13 @@
 //! The Agent Sandbox filesystem and runtime REST API (`/v1/files`,
 //! `/v1/health`, `/v1/metadata`), wire-compatible with sandboxd.
 
-use std::io::SeekFrom;
+use std::io::{Seek, SeekFrom};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime};
 
 use axe::Error;
-use axe::fs::{Entry, ExtractLimits, Kind, Opened, Root, Transfer, WriteMode};
+use axe::fs::{Entry, ExtractLimits, Kind, Opened, Transfer, WriteMode};
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequest, Multipart, Request, State};
@@ -17,12 +17,13 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::any;
 use futures::{Stream, StreamExt, TryStreamExt};
 use serde::Serialize;
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 
 use super::sendfile;
 use crate::Daemon;
 use crate::auth::{TOKEN_HEADER, Token};
+use crate::fileio::{self, blocking};
 use crate::listen::ConnectionLimit;
 use crate::timefmt::rfc3339;
 
@@ -248,17 +249,6 @@ fn file_path(uri: &Uri) -> Result<String, ApiError> {
     String::from_utf8(percent_decode(raw)).map_err(|_| ApiError::bad("path is not valid UTF-8"))
 }
 
-async fn blocking<T: Send + 'static>(
-    root: &Arc<Root>,
-    f: impl FnOnce(&Root) -> Result<T, Error> + Send + 'static,
-) -> Result<T, ApiError> {
-    let root = Arc::clone(root);
-    tokio::task::spawn_blocking(move || f(&root))
-        .await
-        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL", e.to_string()))?
-        .map_err(ApiError::from)
-}
-
 async fn files(State(d): State<Arc<Daemon>>, req: Request) -> Response {
     let result = match *req.method() {
         Method::GET | Method::HEAD => get_file(d, req).await,
@@ -332,7 +322,7 @@ async fn get_file(d: Arc<Daemon>, req: Request) -> ApiResult {
 async fn serve_file(
     headers: &HeaderMap,
     regions: Option<sendfile::Regions>,
-    file: std::fs::File,
+    mut file: std::fs::File,
     entry: &Entry,
 ) -> ApiResult {
     let size = entry.size;
@@ -382,15 +372,8 @@ async fn serve_file(
     if let Some(regions) = regions {
         return Ok(base.body(sendfile::body(regions, file, start, len)).expect("valid response"));
     }
-    let mut file = tokio::fs::File::from_std(file);
-    // Every read is a hop to the blocking pool; large reads keep a
-    // multi-megabyte download to a few dozen hops instead of thousands.
-    file.set_max_buf_size(DOWNLOAD_CHUNK);
-    if start > 0 {
-        file.seek(SeekFrom::Start(start)).await.map_err(|e| Error::io("seek", e))?;
-    }
-    let stream = tokio_util::io::ReaderStream::with_capacity(file.take(len), DOWNLOAD_CHUNK);
-    Ok(base.body(Body::from_stream(stream)).expect("valid response"))
+    file.seek(SeekFrom::Start(start)).map_err(|e| Error::io("seek", e))?;
+    Ok(base.body(Body::from_stream(fileio::chunks(file, len, DOWNLOAD_CHUNK))).expect("valid response"))
 }
 
 enum RangeSpec {

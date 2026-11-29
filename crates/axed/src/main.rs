@@ -10,9 +10,11 @@ mod adapters;
 mod auth;
 mod errors;
 mod exec;
+mod fileio;
 mod listen;
 mod native;
 mod timefmt;
+mod watching;
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
@@ -153,7 +155,7 @@ pub struct Daemon {
     pub started: Instant,
     pub metadata_env_prefix: String,
     pub shutdown: watch::Receiver<bool>,
-    pub watches: agent_sandbox::watcher::WatchSlots,
+    pub watches: watching::WatchSlots,
 }
 
 fn main() {
@@ -237,7 +239,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             args.metadata_env_prefix
         },
         shutdown: shutdown_rx.clone(),
-        watches: agent_sandbox::watcher::WatchSlots::new(64),
+        watches: watching::WatchSlots::new(64),
     });
 
     let listens = if args.listen.is_empty() {
