@@ -94,14 +94,21 @@ async fn pty_is_a_controlling_terminal_with_the_requested_size() {
     let mut cmd = sh("tty -s && echo tty; stty size; read line; stty size; echo got:$line");
     cmd.stdio = Stdio::Pty(Some(WinSize { cols: 100, rows: 30 }));
     let (p, reader) = sup.spawn(cmd, ATTACHED).unwrap();
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut reader = reader.unwrap();
+    let mut seen = Vec::new();
+    while !String::from_utf8_lossy(&seen).contains("30 100\r\n") {
+        match reader.next().await {
+            Some(Item::Chunk(c)) => seen.extend_from_slice(&c.data),
+            other => panic!("output ended early: {other:?} after {seen:?}"),
+        }
+    }
+    assert!(String::from_utf8_lossy(&seen).contains("tty\r\n30 100\r\n"), "{seen:?}");
     p.resize(WinSize { cols: 120, rows: 40 }).unwrap();
     assert!(matches!(p.close_stdin().await, Err(Error::FailedPrecondition(_))));
     p.write_stdin(b"hi\n", None).await.unwrap();
-    let (out, err) = collect(reader.unwrap()).await;
+    let (out, err) = collect(reader).await;
     let text = String::from_utf8_lossy(&out);
     assert!(err.is_empty(), "pty merges stderr into stdout");
-    assert!(text.contains("tty\r\n30 100\r\n"), "{text:?}");
     assert!(text.contains("40 120\r\ngot:hi"), "{text:?}");
 }
 

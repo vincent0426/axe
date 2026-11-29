@@ -30,8 +30,12 @@ pub enum Stream {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Chunk {
+    /// Position in the combined log.
     pub offset: u64,
     pub stream: Stream,
+    /// Position within this chunk's own stream, for protocols that address
+    /// stdout and stderr separately.
+    pub stream_offset: u64,
     pub data: Bytes,
 }
 
@@ -67,6 +71,8 @@ struct State {
     closed: bool,
     next_reader: u64,
     lossless: HashMap<u64, u64>,
+    stdout_total: u64,
+    stderr_total: u64,
 }
 
 impl State {
@@ -99,6 +105,7 @@ impl State {
             } else {
                 front.data = front.data.slice(excess as usize..);
                 front.offset += excess;
+                front.stream_offset += excess;
                 self.start += excess;
             }
         }
@@ -114,7 +121,12 @@ impl State {
         let idx = self.chunks.partition_point(|c| c.end() <= cursor);
         let chunk = &self.chunks[idx];
         let skip = (cursor - chunk.offset) as usize;
-        Some(Item::Chunk(Chunk { offset: cursor, stream: chunk.stream, data: chunk.data.slice(skip..) }))
+        Some(Item::Chunk(Chunk {
+            offset: cursor,
+            stream: chunk.stream,
+            stream_offset: chunk.stream_offset + skip as u64,
+            data: chunk.data.slice(skip..),
+        }))
     }
 }
 
@@ -139,6 +151,8 @@ impl OutputLog {
                 closed: false,
                 next_reader: 0,
                 lossless: HashMap::new(),
+                stdout_total: 0,
+                stderr_total: 0,
             }),
             appended: Notify::new(),
             consumed: Notify::new(),
@@ -180,7 +194,13 @@ impl OutputLog {
                 if s.admits(data.len()) {
                     let offset = s.end;
                     s.end += data.len() as u64;
-                    s.chunks.push_back(Chunk { offset, stream, data });
+                    let total = match stream {
+                        Stream::Stdout => &mut s.stdout_total,
+                        Stream::Stderr => &mut s.stderr_total,
+                    };
+                    let stream_offset = *total;
+                    *total += data.len() as u64;
+                    s.chunks.push_back(Chunk { offset, stream, stream_offset, data });
                     s.evict_to_capacity();
                     drop(s);
                     self.appended.notify_waiters();
@@ -278,7 +298,7 @@ mod tests {
     use std::time::Duration;
 
     fn chunk(offset: u64, stream: Stream, data: &'static [u8]) -> Item {
-        Item::Chunk(Chunk { offset, stream, data: Bytes::from_static(data) })
+        Item::Chunk(Chunk { offset, stream, stream_offset: offset, data: Bytes::from_static(data) })
     }
 
     #[tokio::test]
@@ -289,10 +309,13 @@ mod tests {
         log.write(Stream::Stdout, Bytes::from_static(b"out2")).await;
         log.close();
 
+        let at = |offset, stream, stream_offset, data: &'static [u8]| {
+            Some(Item::Chunk(Chunk { offset, stream, stream_offset, data: Bytes::from_static(data) }))
+        };
         let mut r = log.reader(None, false);
-        assert_eq!(r.next().await, Some(chunk(0, Stream::Stdout, b"out1")));
-        assert_eq!(r.next().await, Some(chunk(4, Stream::Stderr, b"err")));
-        assert_eq!(r.next().await, Some(chunk(7, Stream::Stdout, b"out2")));
+        assert_eq!(r.next().await, at(0, Stream::Stdout, 0, b"out1"));
+        assert_eq!(r.next().await, at(4, Stream::Stderr, 0, b"err"));
+        assert_eq!(r.next().await, at(7, Stream::Stdout, 4, b"out2"));
         assert_eq!(r.next().await, None);
     }
 

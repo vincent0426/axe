@@ -125,6 +125,17 @@ impl Root {
         &self.path
     }
 
+    /// Rejects an absolute path that does not lie under the root. Resolution
+    /// itself takes such a path relative to the root (the Agent Sandbox
+    /// convention); protocols that treat it as a mistake call this first.
+    pub fn reject_outside(&self, request: &str) -> Result<()> {
+        let p = clean(Path::new(request));
+        if p.is_absolute() && !p.starts_with(&self.path) && !p.starts_with(&self.lexical) {
+            return Err(escape());
+        }
+        Ok(())
+    }
+
     /// Splits a request path into components below the root.
     fn components(&self, request: &str) -> Result<VecDeque<OsString>> {
         let p = clean(Path::new(request));
@@ -369,8 +380,18 @@ impl Root {
 
     /// Opens a regular file for appending, creating it with `mode` if absent.
     pub fn append(&self, request: &str, mode: u32) -> Result<File> {
+        self.open_writable(request, mode, OFlags::APPEND)
+    }
+
+    /// Opens a regular file for writing in place, creating it with `mode` if
+    /// absent. Existing content is kept; writes go where the caller seeks.
+    pub fn open_write(&self, request: &str, mode: u32) -> Result<File> {
+        self.open_writable(request, mode, OFlags::empty())
+    }
+
+    fn open_writable(&self, request: &str, mode: u32, extra: OFlags) -> Result<File> {
         let (dir, name) = self.write_target(request, WriteMode::Replace)?;
-        let flags = OFlags::WRONLY | OFlags::APPEND | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+        let flags = OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK | extra;
         let fd = match rustix::fs::openat(&dir, &name, flags | OFlags::CREATE | OFlags::EXCL, Mode::from_raw_mode(mode))
         {
             Ok(fd) => {
@@ -379,9 +400,9 @@ impl Root {
             }
             Err(Errno::EXIST) => rustix::fs::openat(&dir, &name, flags, Mode::empty()).map_err(|e| match e {
                 Errno::NXIO => Error::InvalidArgument("unsupported file type".into()),
-                e => errno("open for append", e),
+                e => errno("open for writing", e),
             })?,
-            Err(e) => return Err(errno("open for append", e)),
+            Err(e) => return Err(errno("open for writing", e)),
         };
         let file = File::from(fd);
         let st = rustix::fs::fstat(&file).map_err(|e| errno("stat", e))?;
