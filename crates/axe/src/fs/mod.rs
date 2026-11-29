@@ -104,6 +104,10 @@ fn escape() -> Error {
     Error::PermissionDenied("path traversal outside sandbox root is forbidden".into())
 }
 
+fn too_deep() -> Error {
+    Error::InvalidArgument(format!("path is nested more than {MAX_PATH_DEPTH} levels deep"))
+}
+
 fn not_found() -> Error {
     Error::NotFound("path does not exist under the root".into())
 }
@@ -198,6 +202,9 @@ impl Root {
                     return Ok(Located { dir: stack.pop().expect("non-empty"), name: Some(name), is_root: false });
                 }
                 Err(Errno::NOENT) if create_parents => {
+                    if stack.len() > MAX_PATH_DEPTH {
+                        return Err(too_deep());
+                    }
                     match rustix::fs::mkdirat(top, &name, Mode::from_raw_mode(0o755)) {
                         Ok(()) | Err(Errno::EXIST) => {}
                         Err(e) => return Err(errno("create parent directory", e)),
@@ -227,9 +234,7 @@ impl Root {
                 }
                 FileType::Directory if !is_last => {
                     if stack.len() > MAX_PATH_DEPTH {
-                        return Err(Error::InvalidArgument(format!(
-                            "path is nested more than {MAX_PATH_DEPTH} levels deep"
-                        )));
+                        return Err(too_deep());
                     }
                     stack.push(fd);
                 }

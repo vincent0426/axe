@@ -370,4 +370,6 @@ fn paths_nested_past_the_resolution_limit_are_refused() {
     sb.root.mkdir(&path(200), 0o755, true).unwrap();
     sb.root.stat(&path(200)).unwrap();
     assert!(matches!(sb.root.mkdir(&path(300), 0o755, true), Err(Error::InvalidArgument(_))));
+    let deepest = (1..=300).take_while(|d| sb.host(&path(*d)).is_dir()).last().unwrap();
+    assert_eq!(deepest, 256, "levels created before refusing");
 }
