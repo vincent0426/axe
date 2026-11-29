@@ -254,7 +254,9 @@ async fn run(cli: Cli) -> Result<u8, String> {
                 .await
                 .map_err(status)?
                 .into_inner();
-            print_output(stream).await.map(|exit| exit.unwrap_or(0))
+            // Reports its own success, like `docker logs`; `attach` is the
+            // command that exits with the process's status.
+            print_output(stream).await.map(|_| 0)
         }
         Cmd::Ps { label } => {
             let list = c
@@ -294,6 +296,8 @@ async fn run(cli: Cli) -> Result<u8, String> {
         Cmd::Info => {
             let i = c.sessions.info(kpb::InfoRequest {}).await.map_err(status)?.into_inner();
             println!("version        {}", i.version);
+            println!("instance       {}", i.instance_id);
+            println!("generation     {}", i.generation);
             println!("root           {}", i.root_dir);
             println!("pid1           {}", i.pid1);
             println!("subreaper      {}", i.subreaper);
