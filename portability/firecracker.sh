@@ -6,7 +6,8 @@
 # Needs a Linux host with read-write /dev/kvm, Docker, curl, python3 and
 # mkfs.ext4. Exits non-zero on any failure and prints the guest console.
 #
-# Env: FIRECRACKER_VERSION (default: latest release), FREEZE_SECONDS (15).
+# Env: FIRECRACKER_VERSION, GUEST_KERNEL (a key under Firecracker's CI bucket),
+# FREEZE_SECONDS (default 15).
 set -euo pipefail
 repo="$(cd "$(dirname "$0")/.." && pwd)"
 freeze="${FREEZE_SECONDS:-15}"
@@ -18,22 +19,16 @@ mkdir -p "$cache"
 [ -r /dev/kvm ] && [ -w /dev/kvm ] || { echo "needs read-write /dev/kvm" >&2; exit 2; }
 
 releases=https://github.com/firecracker-microvm/firecracker/releases
-version="${FIRECRACKER_VERSION:-$(basename "$(curl -fsSLI -o /dev/null -w '%{url_effective}' "$releases/latest")")}"
+version="${FIRECRACKER_VERSION:-v1.18.0}"
 fc="$cache/firecracker-$version"
 if [ ! -x "$fc" ]; then
   curl -fsSL "$releases/download/$version/firecracker-$version-$arch.tgz" | tar -xz -C "$work"
   mv "$work/release-$version-$arch/firecracker-$version-$arch" "$fc"
 fi
-# Firecracker's CI publishes guest kernels per minor release.
-kernel="$cache/vmlinux-${version%.*}-$arch"
-if [ ! -s "$kernel" ]; then
-  bucket=https://s3.amazonaws.com/spec.ccfc.min
-  key=$(curl -fsSL "$bucket/?prefix=firecracker-ci/${version%.*}/$arch/vmlinux-&list-type=2" \
-    | grep -oE "firecracker-ci/${version%.*}/$arch/vmlinux-[0-9]+\.[0-9]+\.[0-9]+" | sort -V | tail -1)
-  [ -n "$key" ] || { echo "no CI kernel published for ${version%.*}/$arch" >&2; exit 2; }
-  curl -fsSL -o "$kernel" "$bucket/$key"
-  echo "$key" > "$kernel.key"
-fi
+# Firecracker's CI kernels lag its releases; any 6.1 guest boots on newer VMMs.
+key="${GUEST_KERNEL:-firecracker-ci/v1.15/$arch/vmlinux-6.1.155}"
+kernel="$cache/$(basename "$(dirname "$(dirname "$key")")")-$(basename "$key")-$arch"
+[ -s "$kernel" ] || curl -fsSL -o "$kernel" "https://s3.amazonaws.com/spec.ccfc.min/$key"
 
 # Rootfs: static busybox, static axed, and an init that mounts the kernel
 # filesystems and execs axed so it runs as PID 1.
@@ -74,7 +69,7 @@ fail() { echo "FAIL: $*"; echo "--- guest console ---"; tail -50 "$work/console.
 cleanup() { pkill -P $$ 2>/dev/null || true; rm -rf "$work"; }
 trap cleanup EXIT
 
-echo "firecracker $version, kernel $(cat "$kernel.key" 2>/dev/null || basename "$kernel")"
+echo "firecracker $version, kernel $key"
 boot "$work/api"
 api "$work/api" PUT boot-source "{\"kernel_image_path\":\"$kernel\",\"boot_args\":\"console=ttyS0 reboot=k panic=1 pci=off init=/init\"}"
 api "$work/api" PUT drives/rootfs "{\"drive_id\":\"rootfs\",\"path_on_host\":\"$work/rootfs.ext4\",\"is_root_device\":true,\"is_read_only\":false}"
