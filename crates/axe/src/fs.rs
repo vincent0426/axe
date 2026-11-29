@@ -160,10 +160,6 @@ impl Root {
     }
 
     pub(crate) fn dup_fd(&self) -> Result<OwnedFd> {
-        self.root_dup()
-    }
-
-    fn root_dup(&self) -> Result<OwnedFd> {
         self.fd.try_clone().map_err(|e| Error::io("dup root", e))
     }
 
@@ -172,7 +168,7 @@ impl Root {
     /// returned as a location, not an error.
     fn locate(&self, request: &str, last: Final, create_parents: bool) -> Result<Located> {
         let mut queue = self.components(request)?;
-        let mut stack = vec![self.root_dup()?];
+        let mut stack = vec![self.dup_fd()?];
         let mut links = 0;
         while let Some(name) = queue.pop_front() {
             if name == ".." {
