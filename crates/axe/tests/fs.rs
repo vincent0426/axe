@@ -294,8 +294,11 @@ fn timestamps_before_the_epoch_and_after_year_9999_are_reported() {
     for (name, t) in times {
         sb.put(name, b"x");
         std::fs::File::options().write(true).open(sb.host(name)).unwrap().set_modified(t).unwrap();
-        assert_eq!(sb.root.stat(name).unwrap().modified, t);
-        assert!(matches!(sb.root.open(name).unwrap(), Opened::File(_, e) if e.modified == t));
+        // Filesystems clamp to their own range (ext4 stops in 2446), so
+        // compare with what was stored rather than what was asked for.
+        let stored = std::fs::metadata(sb.host(name)).unwrap().modified().unwrap();
+        assert_eq!(sb.root.stat(name).unwrap().modified, stored);
+        assert!(matches!(sb.root.open(name).unwrap(), Opened::File(_, e) if e.modified == stored));
     }
     assert_eq!(sb.root.list("", Some(1), 10).unwrap().len(), 2);
 }
