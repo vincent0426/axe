@@ -37,7 +37,7 @@ Against upstream sandboxd, both as production builds in identical pinned contain
 | --- | --- | --- |
 | Linux containers (runc) | Tested | Unit, integration and SDK conformance suites |
 | gVisor | Tested, including checkpoint/restore | `portability/gvisor.sh`, `portability/gvisor-checkpoint.sh` |
-| Kata Containers, Firecracker | vsock transport tested on loopback; not yet run inside a real microVM | `crates/axed/tests/daemon.rs` |
+| Kata Containers, Firecracker | vsock transport tested on loopback; a Firecracker boot and snapshot/restore test is written but has not yet run on a KVM host | `crates/axed/tests/daemon.rs`, `portability/firecracker.sh` |
 | Kubernetes Agent Sandbox | Drop-in for sandboxd; upstream Go and Python SDKs pass unmodified | `conformance/run-go.sh`, `conformance/run-python.sh` |
 | Agent Substrate | Drop-in guest (`--agent-substrate`); Substrate's own guest tests pass | `conformance/run-substrate.sh` |
 
@@ -86,6 +86,7 @@ axectl wait build                               # exits with the process's statu
 axectl ps -l job=ci
 axectl watch -r src
 axectl freeze                                   # quiesce before a snapshot; --thaw after
+axectl resumed                                  # after a restore: host wall time, entropy, new generation
 axectl info
 ```
 
@@ -124,8 +125,12 @@ conformance/run-python.sh              # upstream Agent Sandbox Python SDK again
 conformance/run-substrate.sh           # Agent Substrate's guest tests against axed
 portability/gvisor.sh                  # engine and daemon under gVisor
 portability/gvisor-checkpoint.sh       # gVisor checkpoint/restore end to end
+portability/firecracker.sh             # Firecracker microVM with axed as PID 1, snapshot/restore (needs KVM)
+scripts/dev cargo test -p axed --test stress -- --ignored --test-threads=1   # fault and load scenarios
 bench/run.sh                           # comparative benchmark against sandboxd
 ```
+
+`.github/workflows/ci.yml` runs all of these except the benchmark on every push; `bench.yml` runs the benchmark on demand. GitHub's Linux runners expose `/dev/kvm`, which the Firecracker test needs. Shared runners are noisy, so trust the benchmark's axed-to-sandboxd ratios and its memory and CPU figures there, not absolute latency.
 
 [docs/design.md](docs/design.md) explains the design and what AXE leaves out on purpose.
 

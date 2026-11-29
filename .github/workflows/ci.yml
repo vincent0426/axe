@@ -1,0 +1,54 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      # The dev container runs the suites as root, as they run inside a sandbox.
+      - run: scripts/dev cargo fmt --all --check
+      - run: scripts/dev cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: scripts/dev cargo test --workspace --locked
+      - name: Fault and load scenarios
+        run: scripts/dev cargo test -p axed --test stress --locked -- --ignored --test-threads=1
+
+  conformance:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [go, python, substrate]
+    steps:
+      - uses: actions/checkout@v5
+      - run: conformance/run-${{ matrix.suite }}.sh
+
+  gvisor:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - run: portability/gvisor.sh
+      - run: portability/gvisor-checkpoint.sh
+
+  firecracker:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - name: Grant access to /dev/kvm
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - run: portability/firecracker.sh
