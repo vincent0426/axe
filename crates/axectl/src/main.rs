@@ -320,6 +320,11 @@ fn print_table(ps: &[kpb::Process]) {
             Ok(kpb::State::Exited) => "exited",
             _ => "?",
         };
+        let state = match &p.exit {
+            Some(e) if e.oom_killed => "oom-killed",
+            Some(e) if e.timed_out => "timed-out",
+            _ => state,
+        };
         let exit = p.exit.as_ref().map(|e| e.exit_code.to_string()).unwrap_or_else(|| "-".into());
         let pid = if p.pid > 0 { p.pid.to_string() } else { "-".into() };
         println!(
