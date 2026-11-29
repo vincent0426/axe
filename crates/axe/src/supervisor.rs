@@ -148,7 +148,9 @@ impl Leftover {
 
 /// Buries leftovers on a blocking thread: emptying a cgroup waits for killed
 /// tasks to exit, which must not stall an async worker or the registry.
-fn bury(leftovers: Vec<Leftover>) {
+fn bury(mut leftovers: Vec<Leftover>) {
+    // Without a cgroup there is nothing to wait for; skip the thread hop.
+    leftovers.retain(|l| l.0.cgroup.is_some());
     if !leftovers.is_empty() {
         tokio::task::spawn_blocking(move || leftovers.into_iter().for_each(Leftover::bury));
     }
@@ -382,8 +384,10 @@ impl Supervisor {
             reg.forget(id);
             reg.finished.retain(|&p| p != id);
         }
-        let leftover = Leftover(process);
-        let _ = tokio::task::spawn_blocking(move || leftover.bury()).await;
+        if process.cgroup.is_some() {
+            let leftover = Leftover(process);
+            let _ = tokio::task::spawn_blocking(move || leftover.bury()).await;
+        }
         Ok(())
     }
 
