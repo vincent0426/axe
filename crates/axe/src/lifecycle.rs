@@ -1,8 +1,8 @@
 //! Continuity of the execution environment across suspend and restore.
 //!
 //! Sandbox platforms snapshot whole sandboxes without telling the guest:
-//! gVisor `runsc checkpoint`, microVM snapshots (Cloud Hypervisor,
-//! Firecracker), CRIU. Inside the snapshot everything AXE holds survives,
+//! gVisor `runsc checkpoint` and microVM snapshots (Cloud Hypervisor,
+//! Firecracker). Inside the snapshot everything AXE holds survives,
 //! but the world around it moves: client connections are cut, and clocks
 //! jump in ways that differ by platform. gVisor's `CLOCK_MONOTONIC` excludes
 //! the suspended time while `CLOCK_BOOTTIME` includes it; a VMM that catches

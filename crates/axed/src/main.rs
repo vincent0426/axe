@@ -13,6 +13,7 @@ mod exec;
 mod fileio;
 mod listen;
 mod native;
+mod size;
 mod timefmt;
 mod watching;
 
@@ -96,19 +97,19 @@ struct Args {
     #[arg(long, default_value = "60s", value_parser = flags::duration)]
     http_idle_timeout: Duration,
     /// Largest stdout/stderr chunk read from a process. 0 selects 64 KiB.
-    #[arg(long, default_value_t = 0)]
+    #[arg(long, value_name = "SIZE", default_value = "0", value_parser = size::parse_usize)]
     stream_chunk_size: usize,
     #[arg(long, default_value = "0s", value_parser = flags::duration)]
     execute_default_time_limit: Duration,
     #[arg(long, default_value = "0s", value_parser = flags::duration)]
     execute_max_time_limit: Duration,
-    #[arg(long, default_value_t = 0)]
+    #[arg(long, value_name = "SIZE", default_value = "0", value_parser = size::parse)]
     execute_default_stdout_limit_bytes: u64,
-    #[arg(long, default_value_t = 0)]
+    #[arg(long, value_name = "SIZE", default_value = "0", value_parser = size::parse)]
     execute_max_stdout_limit_bytes: u64,
-    #[arg(long, default_value_t = 0)]
+    #[arg(long, value_name = "SIZE", default_value = "0", value_parser = size::parse)]
     execute_default_stderr_limit_bytes: u64,
-    #[arg(long, default_value_t = 0)]
+    #[arg(long, value_name = "SIZE", default_value = "0", value_parser = size::parse)]
     execute_max_stderr_limit_bytes: u64,
     /// Hex SHA-256 of the bearer token required on every call except
     /// GET /v1/health.
@@ -120,18 +121,18 @@ struct Args {
     /// Whether to place each process in its own cgroup.
     #[arg(long, value_enum, default_value = "auto")]
     cgroups: CgroupMode,
-    /// Output bytes retained per process for replay, unless a client asks.
-    #[arg(long, default_value_t = 1 << 20)]
-    retain_bytes: usize,
-    /// Most output bytes a client may ask to retain per process.
-    #[arg(long, default_value_t = 64 << 20)]
-    max_retain_bytes: usize,
+    /// Output kept per process for replay, unless a client asks for more.
+    #[arg(long, value_name = "SIZE", default_value = "1MiB", value_parser = size::parse_usize)]
+    retain: usize,
+    /// Most output a client may ask to keep per process.
+    #[arg(long, value_name = "SIZE", default_value = "64MiB", value_parser = size::parse_usize)]
+    max_retain: usize,
     /// Finished detached processes kept for reattach.
     #[arg(long, default_value_t = 256)]
     max_finished: usize,
-    /// Ceiling on output retained across all processes.
-    #[arg(long, default_value_t = 256 << 20)]
-    output_budget_bytes: usize,
+    /// Ceiling on output kept across all processes.
+    #[arg(long, value_name = "SIZE", default_value = "256MiB", value_parser = size::parse_usize)]
+    output_budget: usize,
     /// Most processes tracked at once, running or finished.
     #[arg(long, default_value_t = 1024)]
     max_processes: usize,
@@ -240,10 +241,10 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let chunk_size = if args.stream_chunk_size == 0 { 64 << 10 } else { args.stream_chunk_size };
     let supervisor = Supervisor::new(
         Config {
-            default_retain_bytes: args.retain_bytes,
-            max_retain_bytes: args.max_retain_bytes,
+            default_retain_bytes: args.retain,
+            max_retain_bytes: args.max_retain,
             max_finished: args.max_finished,
-            output_budget_bytes: args.output_budget_bytes,
+            output_budget_bytes: args.output_budget,
             max_processes: args.max_processes,
             chunk_size,
             ..Config::default()

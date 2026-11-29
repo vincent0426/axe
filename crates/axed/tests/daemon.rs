@@ -344,7 +344,7 @@ async fn exec_kills_children_that_outlive_the_leader_in_a_cgroup() {
 
 #[tokio::test]
 async fn execute_output_is_capped_by_the_daemon_whatever_the_client_asks() {
-    let d = start(&["--max-retain-bytes", "1048576", "--output-budget-bytes", "4194304"]).await;
+    let d = start(&["--max-retain", "1MiB", "--output-budget", "4MiB"]).await;
     let mut process = ProcessServiceClient::new(d.channel.clone()).max_decoding_message_size(usize::MAX);
     let r = process
         .execute_with_limits(ppb::ExecuteWithLimitsRequest {
