@@ -7,7 +7,7 @@
 
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use axe::output::{Item, Stream as OutStream};
 use axe::{Command, Limits, Process, ProcessId, SpawnOptions, Stdio, WinSize};
@@ -242,29 +242,20 @@ impl ProcessService {
     ) -> Result<pb::ExecuteWithLimitsResponse, Status> {
         let mut cmd = command(&self.daemon, config.as_ref())?;
         cmd.limits = Limits { timeout: limits.time, ..Limits::default() };
-        let started = Instant::now();
-        let (process, reader) = self
-            .daemon
-            .supervisor
-            .spawn(cmd, SpawnOptions { attach: Some(true), ..SpawnOptions::default() })
-            .map_err(status)?;
-        let _guard = KillOnDrop(Arc::clone(&process));
-        let reader = reader.expect("attached spawn returns a reader");
-        let (out, err) = exec::capture(reader, limits.stdout, limits.stderr).await;
-        let exit = process.wait().await;
-        let reason = if exit.timed_out {
+        let r = exec::execute(&self.daemon, cmd, limits.stdout, limits.stderr).await?;
+        let reason = if r.exit.timed_out {
             pb::ExecuteTerminationReason::TimeLimitExceeded
         } else {
             pb::ExecuteTerminationReason::Exited
         };
         Ok(pb::ExecuteWithLimitsResponse {
-            exit_code: exit.status.code(),
-            stdout: out.data.into(),
-            stderr: err.data.into(),
+            exit_code: r.exit.status.code(),
             termination_reason: reason as i32,
-            elapsed_duration: prost_types::Duration::try_from(started.elapsed()).ok(),
-            stdout_truncated: out.truncated,
-            stderr_truncated: err.truncated,
+            elapsed_duration: prost_types::Duration::try_from(r.elapsed).ok(),
+            stdout_truncated: r.stdout.truncated,
+            stderr_truncated: r.stderr.truncated,
+            stdout: r.stdout.into_bytes(),
+            stderr: r.stderr.into_bytes(),
         })
     }
 }

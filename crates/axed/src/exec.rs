@@ -5,9 +5,11 @@
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use axe::output::{Item, Reader, Stream as OutStream};
-use axe::{Process, Status as ProcStatus, User};
+use axe::{Command, Exit, Process, SpawnOptions, Status as ProcStatus, User};
+use bytes::Bytes;
 use futures::Stream;
 use tonic::Status;
 
@@ -76,14 +78,14 @@ impl Drop for KillOnDrop {
 
 /// Keeps a prefix of a stream and remembers whether anything was dropped.
 pub struct Capture {
-    pub data: Vec<u8>,
+    data: Vec<u8>,
     limit: usize,
     pub truncated: bool,
 }
 
 impl Capture {
     /// A limit of 0, or one above `EXECUTE_HARD_LIMIT`, keeps the hard limit.
-    pub fn new(limit: u64) -> Self {
+    fn new(limit: u64) -> Self {
         let limit = if limit == 0 { EXECUTE_HARD_LIMIT } else { limit.min(EXECUTE_HARD_LIMIT) };
         Capture { data: Vec::new(), limit: limit as usize, truncated: false }
     }
@@ -95,10 +97,14 @@ impl Capture {
         }
         self.data.extend_from_slice(&chunk[..chunk.len().min(room)]);
     }
+
+    pub fn into_bytes(self) -> Bytes {
+        self.data.into()
+    }
 }
 
 /// Reads a process's whole output into two bounded captures.
-pub async fn capture(mut reader: Reader, stdout_limit: u64, stderr_limit: u64) -> (Capture, Capture) {
+async fn capture(mut reader: Reader, stdout_limit: u64, stderr_limit: u64) -> (Capture, Capture) {
     let mut out = Capture::new(stdout_limit);
     let mut err = Capture::new(stderr_limit);
     while let Some(item) = reader.next().await {
@@ -110,6 +116,27 @@ pub async fn capture(mut reader: Reader, stdout_limit: u64, stderr_limit: u64) -
         }
     }
     (out, err)
+}
+
+/// The outcome of a unary execution.
+pub struct Executed {
+    pub exit: Exit,
+    pub stdout: Capture,
+    pub stderr: Capture,
+    pub elapsed: Duration,
+}
+
+/// Runs `cmd` to completion on behalf of one RPC and collects its output,
+/// killing the tree if the RPC goes away first.
+pub async fn execute(daemon: &Daemon, cmd: Command, stdout_limit: u64, stderr_limit: u64) -> Result<Executed, Status> {
+    let started = Instant::now();
+    let (process, reader) =
+        daemon.supervisor.spawn(cmd, SpawnOptions { attach: Some(true), ..SpawnOptions::default() }).map_err(status)?;
+    let _owner = KillOnDrop(Arc::clone(&process));
+    let reader = reader.expect("attached spawn returns a reader");
+    let (stdout, stderr) = capture(reader, stdout_limit, stderr_limit).await;
+    let exit = process.wait().await;
+    Ok(Executed { exit, stdout, stderr, elapsed: started.elapsed() })
 }
 
 pub type EventStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;

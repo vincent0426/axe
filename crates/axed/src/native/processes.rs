@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 use axe::output::{Item, Stream as OutStream};
 use axe::{Command, Limits, Process, SpawnOptions, Status as ProcStatus, Stdio, WinSize};
@@ -218,22 +218,14 @@ impl pb::processes_server::Processes for Processes {
     async fn exec(&self, req: Request<pb::ExecRequest>) -> Result<Response<pb::ExecResponse>, Status> {
         let req = req.into_inner();
         let cmd = self.command(req.spec)?;
-        let started = Instant::now();
-        let (process, reader) = self
-            .daemon
-            .supervisor
-            .spawn(cmd, SpawnOptions { attach: Some(true), ..SpawnOptions::default() })
-            .map_err(status)?;
-        let _owner = KillOnDrop(Arc::clone(&process));
-        let (out, err) = exec::capture(reader.expect("attached"), req.stdout_limit_bytes, req.stderr_limit_bytes).await;
-        let e = process.wait().await;
+        let r = exec::execute(&self.daemon, cmd, req.stdout_limit_bytes, req.stderr_limit_bytes).await?;
         Ok(Response::new(pb::ExecResponse {
-            exit: Some(exit(&e)),
-            stdout: out.data.into(),
-            stderr: err.data.into(),
-            stdout_truncated: out.truncated,
-            stderr_truncated: err.truncated,
-            elapsed: duration(started.elapsed()),
+            exit: Some(exit(&r.exit)),
+            stdout_truncated: r.stdout.truncated,
+            stderr_truncated: r.stderr.truncated,
+            stdout: r.stdout.into_bytes(),
+            stderr: r.stderr.into_bytes(),
+            elapsed: duration(r.elapsed),
         }))
     }
 
