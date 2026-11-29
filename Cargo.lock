@@ -122,7 +122,6 @@ name = "axectl"
 version = "0.1.0"
 dependencies = [
  "axe-proto",
- "bytes",
  "clap",
  "futures",
  "humantime",
@@ -131,7 +130,6 @@ dependencies = [
  "prost-types",
  "rustix",
  "tokio",
- "tokio-stream",
  "tonic",
  "tower",
 ]

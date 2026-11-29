@@ -13,12 +13,9 @@ libc.workspace = true
 rustix.workspace = true
 tar = { version = "0.4", default-features = false }
 thiserror.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["rt", "net", "io-util", "sync", "time", "macros"] }
 tracing.workspace = true
 
 [dev-dependencies]
-flate2 = "1"
-tar = { version = "0.4", default-features = false }
 tempfile = "3"
-tokio = { workspace = true, features = ["test-util"] }
-libc.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
