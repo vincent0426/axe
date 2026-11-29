@@ -370,8 +370,7 @@ impl Root {
             }
             Err(e) => return Err(errno("create file", e)),
         };
-        rustix::fs::fchmod(file.file(), Mode::from_raw_mode(mode)).map_err(|e| errno("chmod", e))?;
-        Ok(PendingWrite { dir, name, temp: Some(file), write_mode })
+        PendingWrite { dir, name, temp: Some(file), write_mode }.chmod(mode)
     }
 
     /// Opens a regular file for appending, creating it with `mode` if absent.
@@ -744,14 +743,6 @@ enum Temp {
     Named(File, OsString),
 }
 
-impl Temp {
-    fn file(&self) -> &File {
-        match self {
-            Temp::Unnamed(f) | Temp::Named(f, _) => f,
-        }
-    }
-}
-
 /// A file being written that is not yet visible at its path.
 #[derive(Debug)]
 pub struct PendingWrite {
@@ -765,8 +756,13 @@ impl PendingWrite {
     fn start(dir: OwnedFd, name: OsString, mode: u32, write_mode: WriteMode) -> Result<Self> {
         let (temp_name, fd) = create_named_temp(&dir)?;
         let temp = Temp::Named(File::from(fd), temp_name);
-        rustix::fs::fchmod(temp.file(), Mode::from_raw_mode(mode)).map_err(|e| errno("chmod", e))?;
-        Ok(PendingWrite { dir, name, temp: Some(temp), write_mode })
+        PendingWrite { dir, name, temp: Some(temp), write_mode }.chmod(mode)
+    }
+
+    /// Consumes `self` on failure so that `Drop` removes a named temp.
+    fn chmod(mut self, mode: u32) -> Result<Self> {
+        rustix::fs::fchmod(self.file(), Mode::from_raw_mode(mode)).map_err(|e| errno("chmod", e))?;
+        Ok(self)
     }
 
     pub fn file(&mut self) -> &mut File {
@@ -778,8 +774,9 @@ impl PendingWrite {
     /// Makes the file visible at its path: replacing atomically, or for
     /// [`WriteMode::CreateOnly`] failing if something appeared meanwhile.
     pub fn commit(mut self) -> Result<()> {
+        // Sync before taking the temp, so `Drop` still removes it if this fails.
+        self.file().sync_all().map_err(|e| Error::io("sync", e))?;
         let temp = self.temp.take().expect("commit once");
-        temp.file().sync_all().map_err(|e| Error::io("sync", e))?;
         let exists = || Error::FailedPrecondition("path already exists".into());
         match (temp, self.write_mode) {
             (Temp::Unnamed(f), WriteMode::CreateOnly) => link_unnamed(&f, &self.dir, &self.name).map_err(|e| match e {
