@@ -137,9 +137,7 @@ impl pb::process_service_server::ProcessService for ProcessService {
         let req = req.into_inner();
         let mut cmd = command(&self.daemon, req.config.as_ref())?;
         cmd.stdio = match req.pty {
-            Some(p) if p.cols > 0 && p.rows > 0 => {
-                Stdio::Pty(Some(WinSize { cols: p.cols as u16, rows: p.rows as u16 }))
-            }
+            Some(p) if p.cols > 0 && p.rows > 0 => Stdio::Pty(Some(WinSize::saturating(p.cols, p.rows))),
             Some(_) => Stdio::Pty(None),
             None => Stdio::Pipes { stdin: true },
         };
@@ -228,7 +226,7 @@ impl pb::process_service_server::ProcessService for ProcessService {
         let req = req.into_inner();
         let process = lookup(&self.daemon, req.process_id)?;
         process
-            .resize(WinSize { cols: req.cols as u16, rows: req.rows as u16 })
+            .resize(WinSize::saturating(req.cols, req.rows))
             .map_err(|e| Status::failed_precondition(format!("failed to resize TTY: {e}")))?;
         Ok(Response::new(pb::ResizeTtyResponse {}))
     }

@@ -44,9 +44,7 @@ impl Processes {
         cmd.user = exec::user(&spec.user)?;
         cmd.limits = limits(spec.limits)?;
         cmd.stdio = match spec.terminal {
-            Some(t) if t.cols > 0 && t.rows > 0 => {
-                Stdio::Pty(Some(WinSize { cols: t.cols as u16, rows: t.rows as u16 }))
-            }
+            Some(t) if t.cols > 0 && t.rows > 0 => Stdio::Pty(Some(WinSize::saturating(t.cols, t.rows))),
             Some(_) => Stdio::Pty(None),
             None => Stdio::Pipes { stdin: spec.stdin },
         };
@@ -63,8 +61,8 @@ impl Processes {
         Ok((cmd, retain))
     }
 
-    fn describe(&self, p: &Process) -> pb::Process {
-        describe(p, self.daemon.supervisor.lifecycle().instance())
+    async fn describe(&self, p: &Process) -> pb::Process {
+        describe(p, self.daemon.supervisor.lifecycle().instance()).await
     }
 }
 
@@ -104,7 +102,7 @@ fn exit(e: &axe::Exit) -> pb::Exit {
     pb::Exit { exit_code: e.status.code(), signal: e.status.signal(), timed_out: e.timed_out, oom_killed: e.oom_killed }
 }
 
-pub fn describe(p: &Process, instance: &str) -> pb::Process {
+pub async fn describe(p: &Process, instance: &str) -> pb::Process {
     let window = p.output().window();
     let cmd = p.command();
     let mut out = pb::Process {
@@ -119,6 +117,7 @@ pub fn describe(p: &Process, instance: &str) -> pb::Process {
         output_start: window.start,
         output_end: window.end,
         instance_id: instance.to_string(),
+        stdin_offset: p.stdin_offset().await,
         ..pb::Process::default()
     };
     if let ProcStatus::Exited(e) = p.status() {
@@ -164,8 +163,7 @@ fn follow(
 ) -> EventStream<pb::ProcessEvent> {
     async_stream(move |tx| async move {
         let _owner = owner;
-        let mut started = describe(&process, &instance);
-        started.stdin_offset = process.stdin_offset().await;
+        let started = describe(&process, &instance).await;
         tx.send(event(pb::process_event::Event::Started(started))).await?;
         loop {
             let item = if follow { tx.until(reader.next()).await? } else { reader.try_next() };
@@ -179,8 +177,7 @@ fn follow(
             return Ok(());
         }
         tx.until(process.wait()).await?;
-        let mut exited = describe(&process, &instance);
-        exited.stdin_offset = process.stdin_offset().await;
+        let exited = describe(&process, &instance).await;
         tx.send(event(pb::process_event::Event::Exited(exited))).await
     })
 }
@@ -197,8 +194,7 @@ impl pb::processes_server::Processes for Processes {
             .supervisor
             .spawn(cmd, SpawnOptions { retain_bytes, keep: true, attach: None })
             .map_err(status)?;
-        let mut p = self.describe(&process);
-        p.stdin_offset = process.stdin_offset().await;
+        let p = self.describe(&process).await;
         Ok(Response::new(p))
     }
 
@@ -240,15 +236,13 @@ impl pb::processes_server::Processes for Processes {
     async fn wait(&self, req: Request<pb::ProcessRef>) -> Result<Response<pb::Process>, Status> {
         let process = self.lookup(Some(&req.into_inner()))?;
         process.wait().await;
-        let mut p = self.describe(&process);
-        p.stdin_offset = process.stdin_offset().await;
+        let p = self.describe(&process).await;
         Ok(Response::new(p))
     }
 
     async fn get(&self, req: Request<pb::ProcessRef>) -> Result<Response<pb::Process>, Status> {
         let process = self.lookup(Some(&req.into_inner()))?;
-        let mut p = self.describe(&process);
-        p.stdin_offset = process.stdin_offset().await;
+        let p = self.describe(&process).await;
         Ok(Response::new(p))
     }
 
@@ -257,8 +251,7 @@ impl pb::processes_server::Processes for Processes {
         let mut processes = Vec::new();
         for p in self.daemon.supervisor.list() {
             if want.iter().all(|(k, v)| p.command().labels.get(k) == Some(v)) {
-                let mut d = self.describe(&p);
-                d.stdin_offset = p.stdin_offset().await;
+                let d = self.describe(&p).await;
                 processes.push(d);
             }
         }
@@ -303,7 +296,7 @@ impl pb::processes_server::Processes for Processes {
     async fn resize(&self, req: Request<pb::ResizeRequest>) -> Result<Response<pb::ResizeResponse>, Status> {
         let req = req.into_inner();
         let process = self.lookup(req.process.as_ref())?;
-        process.resize(WinSize { cols: req.cols as u16, rows: req.rows as u16 }).map_err(status)?;
+        process.resize(WinSize::saturating(req.cols, req.rows)).map_err(status)?;
         Ok(Response::new(pb::ResizeResponse {}))
     }
 

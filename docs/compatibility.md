@@ -20,7 +20,7 @@ axed's Agent Sandbox adapter (`crates/axed/src/adapters/agent_sandbox`, on by de
 | Temporary files during upload | `.sandboxd-tmp-*` visible in the target directory, and seen by watchers | Unnamed `O_TMPFILE`, invisible until commit. Falls back to `.axe-tmp-*` on filesystems without `O_TMPFILE` | Partial uploads stay invisible and crashes leave no debris |
 | `DELETE` with an invalid `recursive` value on a missing path | 404 | 400 | Parameters are validated before the filesystem is touched |
 | Symlink swap during a request | Can redirect the operation outside the root (check-then-use) | Cannot | Resolution uses held descriptors |
-| `--http-idle-timeout` | Closes idle keep-alive connections | Accepted and ignored | An idle connection costs a few kilobytes in axed |
+| `--http-idle-timeout` | Closes idle keep-alive connections | Same, and also closes connections stalled mid-transfer | All listeners share one connection cap of half the descriptor limit |
 
 ## Watcher
 

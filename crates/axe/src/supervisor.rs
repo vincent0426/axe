@@ -404,12 +404,12 @@ impl Supervisor {
         for p in &running {
             let _ = p.signal(libc::SIGTERM, false);
         }
-        let all_exited = futures_join_all(running.iter().map(|p| p.wait()));
+        let all_exited = wait_all(running.iter().map(|p| p.wait()));
         if tokio::time::timeout(grace, all_exited).await.is_err() {
             for p in &running {
                 p.kill_tree();
             }
-            futures_join_all(running.iter().map(|p| p.wait())).await;
+            wait_all(running.iter().map(|p| p.wait())).await;
         }
         let leftovers: Vec<_> = self
             .lock()
@@ -421,7 +421,7 @@ impl Supervisor {
     }
 }
 
-async fn futures_join_all<F: std::future::Future>(futs: impl Iterator<Item = F>) {
+async fn wait_all<F: std::future::Future>(futs: impl Iterator<Item = F>) {
     for f in futs {
         f.await;
     }

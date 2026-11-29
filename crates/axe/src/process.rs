@@ -35,6 +35,13 @@ pub struct WinSize {
     pub rows: u16,
 }
 
+impl WinSize {
+    /// From wire sizes, which are wider than the kernel's.
+    pub fn saturating(cols: u32, rows: u32) -> Self {
+        WinSize { cols: cols.try_into().unwrap_or(u16::MAX), rows: rows.try_into().unwrap_or(u16::MAX) }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stdio {
     /// Separate stdout and stderr pipes. `stdin` keeps a pipe open for
