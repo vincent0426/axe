@@ -32,7 +32,7 @@ kernel="$cache/$(basename "$(dirname "$(dirname "$key")")")-$(basename "$key")-$
 
 # Rootfs: static busybox, static axed, and an init that mounts the kernel
 # filesystems and execs axed so it runs as PID 1.
-docker build -q -t axe "$repo" >/dev/null
+docker build -q --target static -t axe "$repo" >/dev/null
 root="$work/rootfs"; mkdir -p "$root"
 cid=$(docker create busybox:1.37.0-musl); docker export "$cid" | tar -x -C "$root"; docker rm "$cid" >/dev/null
 cid=$(docker create axe); mkdir -p "$root/usr/local/bin"

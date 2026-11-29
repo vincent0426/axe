@@ -71,15 +71,21 @@ AXE targets Linux. On other systems, build and test inside the dev container wit
 
 ## Run it
 
-Build the image, which holds static `axed` and `axectl` binaries on a scratch base, small enough to copy into any image:
+The default image is sandboxd's runtime image with axed in its place: the same Debian base, user 1000, `/workspace`, ports 8080 and 9090, and `/usr/local/bin/sandboxd` (a link to axed). Swap it into an Agent Sandbox template and change nothing else.
 
 ```sh
 docker build -t axe .
-docker run --rm -p 9090:9090 axe --root-dir /workspace --agent-sandbox=false
+docker run --rm -p 8080:8080 -p 9090:9090 axe
+```
+
+The `static` target holds only the static `axed` and `axectl` binaries, small enough to copy into any image:
+
+```sh
+docker build --target static -t axe:static .
 ```
 
 ```dockerfile
-COPY --from=axe /axed /usr/local/bin/axed
+COPY --from=axe:static /axed /usr/local/bin/axed
 ENTRYPOINT ["/usr/local/bin/axed", "--listen", "vsock://any:1024?auth=none"]
 ```
 

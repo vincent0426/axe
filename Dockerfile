@@ -1,5 +1,6 @@
-# Static axed/axectl binaries, small enough to inject into any image:
-#   COPY --from=ghcr.io/axe-rs/axe /axed /usr/local/bin/axed
+# Two images:
+#   docker build -t axed .                  sandboxd's runtime image, with axed in its place
+#   docker build -t axed:static --target static .   the static binaries alone, to COPY into any image
 FROM rust:1-alpine AS build
 RUN apk add --no-cache musl-dev
 WORKDIR /src
@@ -9,6 +10,22 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cargo build --release --locked -p axed -p axectl \
  && cp target/release/axed target/release/axectl /
 
-FROM scratch
+FROM scratch AS static
 COPY --from=build /axed /axectl /
 ENTRYPOINT ["/axed"]
+
+# Matches sandboxd's image, so its manifests work unchanged: the same base,
+# user, workspace and ports, and /usr/local/bin/sandboxd for templates that
+# copy the binary out into another image. The binary is static, so the copy
+# runs anywhere.
+FROM debian:bookworm-slim
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates procps \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=build /axed /axectl /usr/local/bin/
+RUN ln -s axed /usr/local/bin/sandboxd \
+    && mkdir -p /workspace && chown 1000:1000 /workspace
+WORKDIR /workspace
+USER 1000
+EXPOSE 8080 9090
+ENTRYPOINT ["/usr/local/bin/axed"]
