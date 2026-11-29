@@ -84,3 +84,22 @@ async fn removing_the_watched_directory_ends_the_watch() {
     assert!(matches!(events.last(), Some(Event::Error { terminal: true, .. })), "{events:?}");
     assert!(w.next_batch(WINDOW).await.unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn uploads_appear_only_under_their_final_name() {
+    use std::io::Write;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = Root::new(tmp.path()).unwrap();
+    let mut w = Watcher::new(&root, "", false).unwrap();
+
+    let mut upload = root.create("final.txt", 0o644, axe::fs::WriteMode::Replace).unwrap();
+    upload.file().write_all(b"data").unwrap();
+    upload.commit().unwrap();
+
+    let events = collect_until(&mut w, |e| e.contains(&change(ChangeKind::Create, "final.txt"))).await;
+    let stray: Vec<_> = events
+        .iter()
+        .filter(|e| matches!(e, Event::Change { path, .. } if path != "final.txt"))
+        .collect();
+    assert!(stray.is_empty(), "temporary names leaked: {stray:?}");
+}

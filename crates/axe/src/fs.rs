@@ -29,7 +29,7 @@ use rustix::io::Errno;
 use crate::error::{Error, Result};
 
 const MAX_SYMLINKS: usize = 40;
-const TEMP_PREFIX: &str = ".axe-tmp-";
+pub(crate) const TEMP_PREFIX: &str = ".axe-tmp-";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {

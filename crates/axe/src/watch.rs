@@ -232,6 +232,9 @@ impl Watcher {
             return;
         }
         let (Some(dir), Some(name)) = (self.dirs.get(&wd), name) else { return };
+        if is_upload_temp(&name) {
+            return;
+        }
         let path = join(dir, &name);
         let kind = if mask.intersects(ReadFlags::CREATE | ReadFlags::MOVED_TO) {
             ChangeKind::Create
@@ -302,6 +305,14 @@ impl Watcher {
             self.dirs.remove(&wd);
         }
     }
+}
+
+/// AXE's own in-flight uploads: the unnamed `O_TMPFILE` (which inotify
+/// names `#<inode>`) and the temporary link renamed over the target. A
+/// committed upload still shows up as a create of the real path.
+fn is_upload_temp(name: &str) -> bool {
+    name.starts_with(crate::fs::TEMP_PREFIX)
+        || name.strip_prefix('#').is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn proc_path(fd: &OwnedFd) -> String {
