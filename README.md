@@ -83,6 +83,8 @@ Every sandboxd flag is accepted with the same meaning: `--listen-host`, `--grpc-
 | `--retain-bytes` | `1048576` | Output retained per process when the client does not choose. |
 | `--max-retain-bytes` | `67108864` | Largest retention a client may request. |
 | `--max-finished` | `256` | Finished detached processes kept for reattach before the oldest is forgotten. |
+| `--output-budget-bytes` | `268435456` | Ceiling on output retained across all processes. A spawn evicts the oldest finished records to fit and fails with `RESOURCE_EXHAUSTED` when running processes fill it. |
+| `--max-processes` | `1024` | Most processes tracked at once, running or finished. |
 | `--log-format` | `json` | `json` or `text`. Set the level with `AXE_LOG`, for example `AXE_LOG=debug`. |
 
 ## Security model

@@ -97,6 +97,12 @@ struct Args {
     /// Finished detached processes kept for reattach.
     #[arg(long, default_value_t = 256)]
     max_finished: usize,
+    /// Ceiling on output retained across all processes.
+    #[arg(long, default_value_t = 256 << 20)]
+    output_budget_bytes: usize,
+    /// Most processes tracked at once, running or finished.
+    #[arg(long, default_value_t = 1024)]
+    max_processes: usize,
     /// Log format.
     #[arg(long, value_enum, default_value = "json")]
     log_format: LogFormat,
@@ -176,6 +182,8 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             default_retain_bytes: args.retain_bytes,
             max_retain_bytes: args.max_retain_bytes,
             max_finished: args.max_finished,
+            output_budget_bytes: args.output_budget_bytes,
+            max_processes: args.max_processes,
             chunk_size,
             ..Config::default()
         },

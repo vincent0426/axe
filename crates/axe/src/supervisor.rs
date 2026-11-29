@@ -18,6 +18,13 @@ pub struct Config {
     pub max_retain_bytes: usize,
     /// Finished processes kept for reattach before the oldest is forgotten.
     pub max_finished: usize,
+    /// Ceiling on the sum of every tracked process's retention, so output
+    /// memory is bounded no matter how many processes clients start. A
+    /// spawn evicts the oldest finished records to fit, and fails with
+    /// `ResourceExhausted` when running processes alone fill the budget.
+    pub output_budget_bytes: usize,
+    /// Most processes tracked at once, running or finished.
+    pub max_processes: usize,
     /// Largest single read from a process's output.
     pub chunk_size: usize,
     /// How long to wait for output descriptors held open by descendants
@@ -31,6 +38,8 @@ impl Default for Config {
             default_retain_bytes: 1 << 20,
             max_retain_bytes: 64 << 20,
             max_finished: 256,
+            output_budget_bytes: 256 << 20,
+            max_processes: 1024,
             chunk_size: 64 << 10,
             drain_grace: Duration::from_secs(5),
         }
@@ -65,6 +74,30 @@ struct Registry {
     processes: BTreeMap<ProcessId, Entry>,
     finished: VecDeque<ProcessId>,
     closed: bool,
+    /// Retention reserved by every process from spawn until it is forgotten.
+    reserved_bytes: usize,
+    reserved_slots: usize,
+}
+
+impl Registry {
+    fn release(&mut self, retain: usize) {
+        self.reserved_bytes -= retain;
+        self.reserved_slots -= 1;
+    }
+
+    /// Forgets the oldest finished record. Returns false if there is none.
+    fn evict_oldest(&mut self) -> bool {
+        while let Some(old) = self.finished.pop_front() {
+            if let Some(e) = self.processes.remove(&old) {
+                self.release(e.retain);
+                if let Some(cg) = &e.process.cgroup {
+                    cg.destroy();
+                }
+                return true;
+            }
+        }
+        false
+    }
 }
 
 #[derive(Debug)]
@@ -72,6 +105,7 @@ struct Entry {
     process: Arc<Process>,
     keep: bool,
     retired: bool,
+    retain: usize,
 }
 
 impl Supervisor {
@@ -79,6 +113,7 @@ impl Supervisor {
         let config = Config {
             default_retain_bytes: config.default_retain_bytes.max(config.chunk_size),
             max_retain_bytes: config.max_retain_bytes.max(config.default_retain_bytes).max(config.chunk_size),
+            output_budget_bytes: config.output_budget_bytes.max(config.max_retain_bytes),
             ..config
         };
         Reaper::global();
@@ -123,6 +158,18 @@ impl Supervisor {
             if reg.closed {
                 return Err(Error::FailedPrecondition("supervisor is shutting down".into()));
             }
+            while reg.reserved_bytes + retain > self.config.output_budget_bytes
+                || reg.reserved_slots >= self.config.max_processes
+            {
+                if !reg.evict_oldest() {
+                    return Err(Error::ResourceExhausted(format!(
+                        "running processes hold the whole budget ({} processes, {} output bytes reserved)",
+                        reg.reserved_slots, reg.reserved_bytes
+                    )));
+                }
+            }
+            reg.reserved_bytes += retain;
+            reg.reserved_slots += 1;
             loop {
                 reg.next_id = reg.next_id.checked_add(1).unwrap_or(1);
                 let id = ProcessId(reg.next_id);
@@ -131,20 +178,29 @@ impl Supervisor {
                 }
             }
         };
-        let cgroup = self.cgroups.as_ref().map(|c| c.create(id, &command.limits)).transpose()?;
-        let this = self.this.clone();
-        let (process, reader) = process::launch(id, command, retain, opts.attach, cgroup, &self.launch, move |id| {
-            if let Some(sup) = this.upgrade() {
-                sup.finished(id);
+        let launched = self.cgroups.as_ref().map(|c| c.create(id, &command.limits)).transpose().and_then(|cgroup| {
+            let this = self.this.clone();
+            process::launch(id, command, retain, opts.attach, cgroup, &self.launch, move |id| {
+                if let Some(sup) = this.upgrade() {
+                    sup.finished(id);
+                }
+            })
+        });
+        let (process, reader) = match launched {
+            Ok(l) => l,
+            Err(e) => {
+                self.lock().release(retain);
+                return Err(e);
             }
-        })?;
+        };
 
         let mut reg = self.lock();
         let finished_early = !matches!(process.status(), Status::Running);
         if finished_early && !opts.keep {
+            reg.release(retain);
             return Ok((process, reader));
         }
-        reg.processes.insert(id, Entry { process: Arc::clone(&process), keep: opts.keep, retired: false });
+        reg.processes.insert(id, Entry { process: Arc::clone(&process), keep: opts.keep, retired: false, retain });
         if finished_early {
             self.retire(&mut reg, id);
         }
@@ -162,18 +218,15 @@ impl Supervisor {
         match reg.processes.get_mut(&id) {
             Some(e) if e.retired => {}
             Some(e) if !e.keep => {
+                let retain = e.retain;
                 reg.processes.remove(&id);
+                reg.release(retain);
             }
             Some(e) => {
                 e.retired = true;
                 reg.finished.push_back(id);
                 while reg.finished.len() > self.config.max_finished {
-                    let old = reg.finished.pop_front().expect("non-empty");
-                    if let Some(e) = reg.processes.remove(&old)
-                        && let Some(cg) = &e.process.cgroup
-                    {
-                        cg.destroy();
-                    }
+                    reg.evict_oldest();
                 }
             }
             None => {}
@@ -200,7 +253,9 @@ impl Supervisor {
             process.wait().await;
         }
         let mut reg = self.lock();
-        reg.processes.remove(&id);
+        if let Some(e) = reg.processes.remove(&id) {
+            reg.release(e.retain);
+        }
         reg.finished.retain(|&p| p != id);
         drop(reg);
         if let Some(cg) = &process.cgroup {

@@ -189,3 +189,30 @@ async fn usage_is_accounted_on_exit() {
     assert!(exit.usage.user_cpu + exit.usage.system_cpu > Duration::ZERO);
     assert!(exit.usage.peak_memory_bytes > 0);
 }
+
+#[tokio::test]
+async fn output_budget_evicts_finished_records_then_refuses() {
+    let sup = Supervisor::new(
+        Config {
+            output_budget_bytes: 4 << 20,
+            max_retain_bytes: 2 << 20,
+            drain_grace: Duration::from_millis(300),
+            ..Config::default()
+        },
+        None,
+    );
+    let opts = SpawnOptions { retain_bytes: 2 << 20, keep: true, attach: None };
+    let (done, _) = sup.spawn(sh("true"), opts).unwrap();
+    done.wait().await;
+    let (running, _) = sup.spawn(sh("sleep 30"), opts).unwrap();
+
+    let (second, _) = sup.spawn(sh("sleep 30"), opts).unwrap();
+    assert!(sup.get(done.id()).is_none(), "the finished record made room");
+
+    let err = sup.spawn(sh("true"), opts).unwrap_err();
+    assert!(matches!(err, Error::ResourceExhausted(_)), "{err:?}");
+
+    sup.remove(second.id(), true).await.unwrap();
+    sup.spawn(sh("true"), opts).expect("removal returned the reservation");
+    running.kill_tree();
+}
