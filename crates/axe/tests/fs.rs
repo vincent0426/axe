@@ -1,9 +1,16 @@
+use std::ffi::CString;
 use std::io::Write;
+use std::os::fd::OwnedFd;
+use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, UNIX_EPOCH};
 
 use axe::Error;
 use axe::fs::{ExtractLimits, Kind, Opened, Root, Transfer, WriteMode};
+use rustix::fs::{Mode, OFlags, mkdirat, openat};
 
 struct Sandbox {
     _tmp: tempfile::TempDir,
@@ -259,4 +266,20 @@ fn dir_path_resolves_working_directories_inside_the_root() {
     denied(sb.root.dir_path("out"));
     sb.put("f", b"");
     assert!(matches!(sb.root.dir_path("f"), Err(Error::InvalidArgument(_))));
+}
+
+#[test]
+fn timestamps_before_the_epoch_and_after_year_9999_are_reported() {
+    let sb = Sandbox::new();
+    let times = [
+        ("old", UNIX_EPOCH - Duration::from_secs(1)),
+        ("future", UNIX_EPOCH + Duration::from_secs(253_402_300_800)),
+    ];
+    for (name, t) in times {
+        sb.put(name, b"x");
+        std::fs::File::options().write(true).open(sb.host(name)).unwrap().set_modified(t).unwrap();
+        assert_eq!(sb.root.stat(name).unwrap().modified, t);
+        assert!(matches!(sb.root.open(name).unwrap(), Opened::File(_, e) if e.modified == t));
+    }
+    assert_eq!(sb.root.list("", Some(1), 10).unwrap().len(), 2);
 }

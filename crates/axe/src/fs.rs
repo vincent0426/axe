@@ -990,8 +990,17 @@ fn entry(name: String, st: &rustix::fs::Stat) -> Entry {
         FileType::RegularFile => Kind::File,
         _ => Kind::Other,
     };
-    let modified = UNIX_EPOCH + Duration::new(st.st_mtime as u64, st.st_mtime_nsec as u32);
+    let modified = system_time(st.st_mtime as i64, st.st_mtime_nsec as i64);
     Entry { name, kind, size: st.st_size as u64, modified, mode: st.st_mode & 0o777 }
+}
+
+/// Converts a raw `stat` timestamp, which sandboxed code may set to any
+/// value, falling back to the epoch for values `SystemTime` cannot hold.
+fn system_time(secs: i64, nsecs: i64) -> SystemTime {
+    let whole = Duration::from_secs(secs.unsigned_abs());
+    let base = if secs >= 0 { UNIX_EPOCH.checked_add(whole) } else { UNIX_EPOCH.checked_sub(whole) };
+    let frac = Duration::from_nanos(u64::try_from(nsecs).unwrap_or(0).min(999_999_999));
+    base.and_then(|t| t.checked_add(frac)).unwrap_or(UNIX_EPOCH)
 }
 
 /// The last component of a request path, `/` for the root.
