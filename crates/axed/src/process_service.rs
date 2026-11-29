@@ -228,7 +228,7 @@ impl pb::process_service_server::ProcessService for ProcessService {
         match req.payload {
             Some(pb::write_stdin_request::Payload::Eof(())) => process.close_stdin().await.map_err(status)?,
             Some(pb::write_stdin_request::Payload::Input(data)) if !data.is_empty() => {
-                process.write_stdin(&data).await.map_err(status)?
+                process.write_stdin(&data, None).await.map(drop).map_err(status)?
             }
             _ => {}
         }

@@ -64,6 +64,19 @@ pub struct Command {
     pub stdio: Stdio,
     pub limits: Limits,
     pub labels: BTreeMap<String, String>,
+    /// Run as this user instead of the daemon's.
+    pub user: Option<User>,
+    /// Client-chosen name, unique among running processes.
+    pub name: Option<String>,
+    /// Idempotency key: spawning again with the same key returns the
+    /// process the first spawn created.
+    pub request_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct User {
+    pub uid: u32,
+    pub gid: u32,
 }
 
 impl Command {
@@ -75,6 +88,9 @@ impl Command {
             stdio: Stdio::Pipes { stdin: false },
             limits: Limits::default(),
             labels: BTreeMap::new(),
+            user: None,
+            name: None,
+            request_id: None,
         }
     }
 }
@@ -103,20 +119,38 @@ enum Stdin {
 #[derive(Debug)]
 pub struct Process {
     id: ProcessId,
+    handle: String,
     pid: i32,
     pidfd: Option<OwnedFd>,
     command: Command,
     started_at: SystemTime,
     output: Arc<OutputLog>,
-    stdin: AsyncMutex<Option<Stdin>>,
+    stdin: AsyncMutex<StdinState>,
     pty: Option<Arc<AsyncFd<OwnedFd>>>,
     status: watch::Receiver<Status>,
     pub(crate) cgroup: Option<crate::cgroup::Cgroup>,
 }
 
+#[derive(Debug)]
+struct StdinState {
+    sink: Option<Stdin>,
+    /// Bytes accepted so far.
+    offset: u64,
+}
+
 impl Process {
     pub fn id(&self) -> ProcessId {
         self.id
+    }
+
+    /// Opaque, never-reused identifier for clients.
+    pub fn handle(&self) -> &str {
+        &self.handle
+    }
+
+    /// Bytes of stdin accepted so far.
+    pub async fn stdin_offset(&self) -> u64 {
+        self.stdin.lock().await.offset
     }
 
     pub fn pid(&self) -> i32 {
@@ -171,26 +205,47 @@ impl Process {
         }
     }
 
-    pub async fn write_stdin(&self, data: &[u8]) -> Result<()> {
+    /// Writes `data` to stdin and returns the new stdin offset. With
+    /// `expected`, the bytes are taken to start at that offset: a retry of a
+    /// write that already landed is acknowledged without writing twice, and
+    /// a write that would leave a hole is refused.
+    pub async fn write_stdin(&self, data: &[u8], expected: Option<u64>) -> Result<u64> {
         let mut stdin = self.stdin.lock().await;
-        match stdin.as_mut() {
-            None => Err(Error::FailedPrecondition(format!("process {} has no stdin", self.id))),
-            Some(Stdin::Pipe(tx)) => tx.write_all(data).await.context(|| "write stdin".into()),
-            Some(Stdin::Pty(master)) => write_all_fd(master, data).await.context(|| "write stdin".into()),
+        let mut data = data;
+        if let Some(at) = expected {
+            let end = at + data.len() as u64;
+            if at > stdin.offset {
+                return Err(Error::FailedPrecondition(format!(
+                    "stdin offset {at} is past the {} bytes accepted so far",
+                    stdin.offset
+                )));
+            }
+            if end <= stdin.offset {
+                return Ok(stdin.offset);
+            }
+            data = &data[(stdin.offset - at) as usize..];
         }
+        let written = match stdin.sink.as_mut() {
+            None => return Err(Error::FailedPrecondition(format!("process {} has no stdin", self.id))),
+            Some(Stdin::Pipe(tx)) => tx.write_all(data).await,
+            Some(Stdin::Pty(master)) => write_all_fd(master, data).await,
+        };
+        written.context(|| "write stdin".into())?;
+        stdin.offset += data.len() as u64;
+        Ok(stdin.offset)
     }
 
     /// Closes the stdin pipe. A terminal has no EOF to send: the caller
     /// writes Ctrl-D instead, so PTY processes are rejected.
     pub async fn close_stdin(&self) -> Result<()> {
         let mut stdin = self.stdin.lock().await;
-        if matches!(stdin.as_ref(), Some(Stdin::Pty(_))) {
+        if matches!(stdin.sink.as_ref(), Some(Stdin::Pty(_))) {
             return Err(Error::FailedPrecondition(format!(
                 "process {} has a PTY; write 0x04 (Ctrl-D) at the start of a line to end input, or send a signal",
                 self.id
             )));
         }
-        stdin.take();
+        stdin.sink.take();
         Ok(())
     }
 
@@ -312,6 +367,9 @@ pub(crate) fn launch(
     };
     let mut cmd = std::process::Command::new(program);
     cmd.args(&command.argv[1..]).current_dir(&command.cwd);
+    if let Some(user) = command.user {
+        cmd.uid(user.uid).gid(user.gid);
+    }
     for (k, v) in &command.env {
         cmd.env(k, v);
     }
@@ -377,12 +435,13 @@ pub(crate) fn launch(
     let (status_tx, status_rx) = watch::channel(Status::Running);
     let process = Arc::new(Process {
         id,
+        handle: crate::lifecycle::random_id(),
         pid,
         pidfd,
         command,
         started_at,
         output,
-        stdin: AsyncMutex::new(stdin),
+        stdin: AsyncMutex::new(StdinState { sink: stdin, offset: 0 }),
         pty: pty_master,
         status: status_rx,
         cgroup,
@@ -570,7 +629,7 @@ async fn monitor(
         usage = stats.usage.unwrap_or(usage);
         oom_killed = stats.oom_killed;
     }
-    process.stdin.lock().await.take();
+    process.stdin.lock().await.sink.take();
     let exit = Exit { status: reaped.status, usage, at: SystemTime::now(), timed_out, oom_killed };
     status.send_replace(Status::Exited(exit));
     log.close();

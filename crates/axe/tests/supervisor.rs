@@ -81,7 +81,7 @@ async fn stdin_pipe_delivers_bytes_and_eof() {
     let mut cmd = Command::new(["cat"], "/");
     cmd.stdio = Stdio::Pipes { stdin: true };
     let (p, reader) = sup.spawn(cmd, ATTACHED).unwrap();
-    p.write_stdin(b"hello").await.unwrap();
+    p.write_stdin(b"hello", None).await.unwrap();
     p.close_stdin().await.unwrap();
     let (out, _) = collect(reader.unwrap()).await;
     assert_eq!(out, b"hello");
@@ -97,7 +97,7 @@ async fn pty_is_a_controlling_terminal_with_the_requested_size() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     p.resize(WinSize { cols: 120, rows: 40 }).unwrap();
     assert!(matches!(p.close_stdin().await, Err(Error::FailedPrecondition(_))));
-    p.write_stdin(b"hi\n").await.unwrap();
+    p.write_stdin(b"hi\n", None).await.unwrap();
     let (out, err) = collect(reader.unwrap()).await;
     let text = String::from_utf8_lossy(&out);
     assert!(err.is_empty(), "pty merges stderr into stdout");
@@ -215,4 +215,47 @@ async fn output_budget_evicts_finished_records_then_refuses() {
     sup.remove(second.id(), true).await.unwrap();
     sup.spawn(sh("true"), opts).expect("removal returned the reservation");
     running.kill_tree();
+}
+
+#[tokio::test]
+async fn request_id_makes_spawn_idempotent() {
+    let sup = supervisor();
+    let mut cmd = sh("sleep 30");
+    cmd.request_id = Some("req-1".into());
+    let opts = SpawnOptions { keep: true, ..Default::default() };
+    let (first, _) = sup.spawn(cmd.clone(), opts).unwrap();
+    let (again, _) = sup.spawn(cmd, opts).unwrap();
+    assert_eq!(first.handle(), again.handle());
+    assert_eq!(sup.list().len(), 1);
+    first.kill_tree();
+}
+
+#[tokio::test]
+async fn names_are_unique_among_running_processes_only() {
+    let sup = supervisor();
+    let mut cmd = sh("sleep 0.2");
+    cmd.name = Some("build".into());
+    let opts = SpawnOptions { keep: true, ..Default::default() };
+    let (first, _) = sup.spawn(cmd.clone(), opts).unwrap();
+    assert!(matches!(sup.spawn(cmd.clone(), opts), Err(Error::Conflict(_))));
+    assert_eq!(sup.get_by_name("build").unwrap().handle(), first.handle());
+    first.wait().await;
+    let (second, _) = sup.spawn(cmd, opts).expect("the name is free once its process exits");
+    assert_ne!(second.handle(), first.handle());
+    assert_eq!(sup.get_by_handle(first.handle()).unwrap().id(), first.id(), "finished records stay addressable");
+}
+
+#[tokio::test]
+async fn stdin_offsets_make_retried_writes_safe() {
+    let sup = supervisor();
+    let mut cmd = Command::new(["cat"], "/");
+    cmd.stdio = Stdio::Pipes { stdin: true };
+    let (p, reader) = sup.spawn(cmd, ATTACHED).unwrap();
+    assert_eq!(p.write_stdin(b"abc", Some(0)).await.unwrap(), 3);
+    assert_eq!(p.write_stdin(b"abc", Some(0)).await.unwrap(), 3, "a retried write is acknowledged, not repeated");
+    assert_eq!(p.write_stdin(b"cde", Some(2)).await.unwrap(), 5, "an overlapping retry writes only the new bytes");
+    assert!(matches!(p.write_stdin(b"x", Some(9)).await, Err(Error::FailedPrecondition(_))));
+    p.close_stdin().await.unwrap();
+    let (out, _) = collect(reader.unwrap()).await;
+    assert_eq!(out, b"abcde");
 }

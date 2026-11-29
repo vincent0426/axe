@@ -1,6 +1,6 @@
 //! The registry of supervised processes and the policy around them.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
@@ -72,6 +72,11 @@ pub struct Supervisor {
 struct Registry {
     next_id: i32,
     processes: BTreeMap<ProcessId, Entry>,
+    by_handle: HashMap<String, ProcessId>,
+    /// Names of running processes only: a name is free again once its
+    /// process exits.
+    by_name: HashMap<String, ProcessId>,
+    by_request: HashMap<String, ProcessId>,
     finished: VecDeque<ProcessId>,
     closed: bool,
     /// Retention reserved by every process from spawn until it is forgotten.
@@ -80,6 +85,39 @@ struct Registry {
 }
 
 impl Registry {
+    fn insert(&mut self, entry: Entry) {
+        let p = &entry.process;
+        let id = p.id();
+        self.by_handle.insert(p.handle().to_string(), id);
+        if let Some(n) = &p.command().name {
+            self.by_name.insert(n.clone(), id);
+        }
+        if let Some(r) = &p.command().request_id {
+            self.by_request.insert(r.clone(), id);
+        }
+        self.processes.insert(id, entry);
+    }
+
+    /// Forgets a record entirely and returns its reservation.
+    fn forget(&mut self, id: ProcessId) -> Option<Entry> {
+        let e = self.processes.remove(&id)?;
+        self.by_handle.remove(e.process.handle());
+        self.unname(&e.process);
+        if let Some(r) = &e.process.command().request_id {
+            self.by_request.remove(r);
+        }
+        self.release(e.retain);
+        Some(e)
+    }
+
+    fn unname(&mut self, p: &Process) {
+        if let Some(n) = &p.command().name
+            && self.by_name.get(n) == Some(&p.id())
+        {
+            self.by_name.remove(n);
+        }
+    }
+
     fn release(&mut self, retain: usize) {
         self.reserved_bytes -= retain;
         self.reserved_slots -= 1;
@@ -88,8 +126,7 @@ impl Registry {
     /// Forgets the oldest finished record. Returns false if there is none.
     fn evict_oldest(&mut self) -> bool {
         while let Some(old) = self.finished.pop_front() {
-            if let Some(e) = self.processes.remove(&old) {
-                self.release(e.retain);
+            if let Some(e) = self.forget(old) {
                 if let Some(cg) = &e.process.cgroup {
                     cg.destroy();
                 }
@@ -166,6 +203,18 @@ impl Supervisor {
             if reg.closed {
                 return Err(Error::FailedPrecondition("supervisor is shutting down".into()));
             }
+            if let Some(existing) = command.request_id.as_ref().and_then(|r| reg.by_request.get(r)) {
+                let p = Arc::clone(&reg.processes[existing].process);
+                let reader = opts.attach.map(|lossless| p.reader(Some(0), lossless));
+                return Ok((p, reader));
+            }
+            if let Some(owner) = command.name.as_ref().and_then(|n| reg.by_name.get(n)) {
+                return Err(Error::Conflict(format!(
+                    "name {:?} belongs to running process {}",
+                    command.name.as_deref().unwrap_or_default(),
+                    reg.processes[owner].process.handle()
+                )));
+            }
             while reg.reserved_bytes + retain > self.config.output_budget_bytes
                 || reg.reserved_slots >= self.config.max_processes
             {
@@ -208,7 +257,7 @@ impl Supervisor {
             reg.release(retain);
             return Ok((process, reader));
         }
-        reg.processes.insert(id, Entry { process: Arc::clone(&process), keep: opts.keep, retired: false, retain });
+        reg.insert(Entry { process: Arc::clone(&process), keep: opts.keep, retired: false, retain });
         if finished_early {
             self.retire(&mut reg, id);
         }
@@ -226,12 +275,12 @@ impl Supervisor {
         match reg.processes.get_mut(&id) {
             Some(e) if e.retired => {}
             Some(e) if !e.keep => {
-                let retain = e.retain;
-                reg.processes.remove(&id);
-                reg.release(retain);
+                reg.forget(id);
             }
             Some(e) => {
                 e.retired = true;
+                let p = Arc::clone(&e.process);
+                reg.unname(&p);
                 reg.finished.push_back(id);
                 while reg.finished.len() > self.config.max_finished {
                     reg.evict_oldest();
@@ -243,6 +292,39 @@ impl Supervisor {
 
     pub fn get(&self, id: ProcessId) -> Option<Arc<Process>> {
         self.lock().processes.get(&id).map(|e| Arc::clone(&e.process))
+    }
+
+    pub fn get_by_handle(&self, handle: &str) -> Option<Arc<Process>> {
+        let reg = self.lock();
+        reg.by_handle.get(handle).map(|id| Arc::clone(&reg.processes[id].process))
+    }
+
+    /// The running process with this name.
+    pub fn get_by_name(&self, name: &str) -> Option<Arc<Process>> {
+        let reg = self.lock();
+        reg.by_name.get(name).map(|id| Arc::clone(&reg.processes[id].process))
+    }
+
+    /// Freezes (or thaws) every running process tree through its cgroup, as
+    /// a quiesce point before a snapshot. Returns how many trees changed
+    /// state before `timeout`.
+    pub async fn set_frozen(&self, frozen: bool, timeout: Duration) -> Result<usize> {
+        if self.cgroups.is_none() {
+            return Err(Error::FailedPrecondition("freezing processes requires cgroup v2 delegation".into()));
+        }
+        let running: Vec<_> =
+            self.list().into_iter().filter(|p| matches!(p.status(), Status::Running) && p.cgroup.is_some()).collect();
+        for p in &running {
+            p.cgroup.as_ref().expect("filtered").request_frozen(frozen)?;
+        }
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let done = running.iter().filter(|p| p.cgroup.as_ref().expect("filtered").is_frozen() == frozen).count();
+            if done == running.len() || tokio::time::Instant::now() >= deadline {
+                return Ok(done);
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 
     pub fn list(&self) -> Vec<Arc<Process>> {
@@ -261,9 +343,7 @@ impl Supervisor {
             process.wait().await;
         }
         let mut reg = self.lock();
-        if let Some(e) = reg.processes.remove(&id) {
-            reg.release(e.retain);
-        }
+        reg.forget(id);
         reg.finished.retain(|&p| p != id);
         drop(reg);
         if let Some(cg) = &process.cgroup {

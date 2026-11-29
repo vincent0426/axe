@@ -126,6 +126,14 @@ impl Cgroup {
         Ok(f.into())
     }
 
+    pub fn request_frozen(&self, frozen: bool) -> Result<()> {
+        self.set("cgroup.freeze", if frozen { "1" } else { "0" })
+    }
+
+    pub fn is_frozen(&self) -> bool {
+        fs::read_to_string(self.path.join("cgroup.events")).is_ok_and(|e| e.lines().any(|l| l.trim() == "frozen 1"))
+    }
+
     pub fn kill(&self) -> io::Result<()> {
         fs::write(self.path.join("cgroup.kill"), "1")
     }

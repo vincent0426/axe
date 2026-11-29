@@ -198,7 +198,8 @@ impl State {
     }
 }
 
-fn random_id() -> String {
+/// 128 random bits as lowercase hex.
+pub(crate) fn random_id() -> String {
     let mut buf = [0u8; 16];
     // SAFETY: getrandom fills the provided buffer.
     let n = unsafe { libc::getrandom(buf.as_mut_ptr().cast(), buf.len(), 0) };
