@@ -593,16 +593,19 @@ impl Root {
             if kind.is_pax_global_extensions() {
                 continue;
             }
-            let size = header.size().map_err(archive_error)?;
-            entries += 1;
-            if kind.is_file() {
-                bytes += size;
-            }
-            if entries > limits.max_entries || bytes > limits.max_bytes {
-                return Err(Error::ResourceExhausted(format!(
+            let too_big = || {
+                Error::ResourceExhausted(format!(
                     "archive exceeds {} entries or {} bytes of file data",
                     limits.max_entries, limits.max_bytes
-                )));
+                ))
+            };
+            entries += 1;
+            if kind.is_file() {
+                // The entry's size, not the header's: a PAX record overrides the latter.
+                bytes = bytes.checked_add(item.size()).ok_or_else(too_big)?;
+            }
+            if entries > limits.max_entries || bytes > limits.max_bytes {
+                return Err(too_big());
             }
             let perm = header.mode().map_err(archive_error)? & 0o7777;
             let path = item.path().map_err(archive_error)?.into_owned();

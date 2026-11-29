@@ -269,6 +269,24 @@ fn dir_path_resolves_working_directories_inside_the_root() {
 }
 
 #[test]
+fn extract_counts_the_pax_size_not_the_header_size() {
+    let sb = Sandbox::new();
+    let archive = tar_with(|b| {
+        let record = b"11 size=64\n";
+        let mut pax = tar::Header::new_ustar();
+        pax.set_path("pax").unwrap();
+        pax.set_size(record.len() as u64);
+        pax.set_entry_type(tar::EntryType::XHeader);
+        pax.set_cksum();
+        b.append(&pax, &record[..]).unwrap();
+        b.append(&file_header("big", 0), &[0u8; 64][..]).unwrap();
+    });
+    let tight = ExtractLimits { max_entries: 10, max_bytes: 32 };
+    assert!(matches!(sb.root.extract_tar("out", 0o755, &archive[..], tight), Err(Error::ResourceExhausted(_))));
+    assert!(!sb.host("out/big").exists());
+}
+
+#[test]
 fn timestamps_before_the_epoch_and_after_year_9999_are_reported() {
     let sb = Sandbox::new();
     let times = [
