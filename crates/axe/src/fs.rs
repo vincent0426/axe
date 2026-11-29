@@ -29,6 +29,7 @@ use rustix::io::Errno;
 use crate::error::{Error, Result};
 
 const MAX_SYMLINKS: usize = 40;
+const MAX_ANCESTORS: usize = 1 << 16;
 pub(crate) const TEMP_PREFIX: &str = ".axe-tmp-";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -555,8 +556,9 @@ impl Root {
         let target = (target.st_dev, target.st_ino);
         let root = dir_identity(&self.fd)?;
         let mut cur = dir.try_clone().map_err(|e| Error::io("dup", e))?;
-        loop {
-            let id = dir_identity(&cur)?;
+        let mut id = dir_identity(&cur)?;
+        // Bounded because concurrent renames can keep moving the walk deeper.
+        for _ in 0..MAX_ANCESTORS {
             if id == target {
                 return Ok(true);
             }
@@ -565,7 +567,13 @@ impl Root {
             }
             cur = rustix::fs::openat(&cur, "..", OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())
                 .map_err(|e| errno("open parent", e))?;
+            let parent = dir_identity(&cur)?;
+            if parent == id {
+                return Err(escape());
+            }
+            id = parent;
         }
+        Err(Error::InvalidArgument("directory tree is too deep".into()))
     }
 
     /// Unpacks a tar (optionally gzipped) archive into the directory at
