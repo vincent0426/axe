@@ -330,7 +330,6 @@ impl Root {
         Ok(out)
     }
 
-
     fn stat_path(&self, request: &str) -> Option<rustix::fs::Stat> {
         let loc = self.locate(request, Final::Follow, false).ok()?;
         stat_located(&loc).ok().flatten()
@@ -997,7 +996,12 @@ fn clear_dir(top: &OwnedFd) -> Result<()> {
 }
 
 fn open_subdir(dir: &OwnedFd, name: &OsStr) -> rustix::io::Result<OwnedFd> {
-    rustix::fs::openat(dir, name, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())
+    rustix::fs::openat(
+        dir,
+        name,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
 }
 
 /// Walks keep only the current directory open, so depth is not bounded by
@@ -1012,7 +1016,6 @@ fn reopen_parent(dir: &OwnedFd, expected: (u64, u64)) -> Result<OwnedFd> {
     }
     Ok(parent)
 }
-
 
 fn read_dir_names(dir: &OwnedFd) -> Result<Vec<OsString>> {
     let fd = rustix::fs::openat(dir, ".", OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())
@@ -1074,7 +1077,7 @@ fn entry(name: String, st: &rustix::fs::Stat) -> Entry {
         FileType::RegularFile => Kind::File,
         _ => Kind::Other,
     };
-    let modified = system_time(st.st_mtime as i64, st.st_mtime_nsec as i64);
+    let modified = system_time(st.st_mtime, st.st_mtime_nsec as i64);
     Entry { name, kind, size: st.st_size as u64, modified, mode: st.st_mode & 0o777 }
 }
 

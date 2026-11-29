@@ -289,10 +289,8 @@ fn extract_counts_the_pax_size_not_the_header_size() {
 #[test]
 fn timestamps_before_the_epoch_and_after_year_9999_are_reported() {
     let sb = Sandbox::new();
-    let times = [
-        ("old", UNIX_EPOCH - Duration::from_secs(1)),
-        ("future", UNIX_EPOCH + Duration::from_secs(253_402_300_800)),
-    ];
+    let times =
+        [("old", UNIX_EPOCH - Duration::from_secs(1)), ("future", UNIX_EPOCH + Duration::from_secs(253_402_300_800))];
     for (name, t) in times {
         sb.put(name, b"x");
         std::fs::File::options().write(true).open(sb.host(name)).unwrap().set_modified(t).unwrap();

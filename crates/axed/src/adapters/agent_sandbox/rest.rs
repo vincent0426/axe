@@ -326,7 +326,8 @@ async fn serve_file(
     entry: &Entry,
 ) -> ApiResult {
     let size = entry.size;
-    let last_modified = (entry.modified > SystemTime::UNIX_EPOCH).then(|| httpdate::fmt_http_date(crate::timefmt::clamp(entry.modified)));
+    let last_modified = (entry.modified > SystemTime::UNIX_EPOCH)
+        .then(|| httpdate::fmt_http_date(crate::timefmt::clamp(entry.modified)));
     let mtime_secs = entry.modified.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs();
     let header_time =
         |name| headers.get(name).and_then(|v| v.to_str().ok()).and_then(|v| httpdate::parse_http_date(v).ok());
