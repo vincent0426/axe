@@ -20,7 +20,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use clap::Parser;
 use axe::fs::Root;
 use axe::{Config, Supervisor};
 use axe_proto::axe::v1::files_server::FilesServer;
@@ -28,6 +27,7 @@ use axe_proto::axe::v1::processes_server::ProcessesServer;
 use axe_proto::axe::v1::system_server::SystemServer;
 use axe_proto::process::v1::process_service_server::ProcessServiceServer;
 use axe_proto::watcher::v1::file_watcher_service_server::FileWatcherServiceServer;
+use clap::Parser;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 

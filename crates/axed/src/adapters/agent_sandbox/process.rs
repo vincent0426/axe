@@ -9,10 +9,10 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use futures::Stream;
 use axe::output::{Item, Stream as OutStream};
 use axe::{Command, Limits, Process, ProcessId, SpawnOptions, Stdio, WinSize};
 use axe_proto::process::v1 as pb;
+use futures::Stream;
 use tonic::{Request, Response, Status};
 
 use crate::Daemon;

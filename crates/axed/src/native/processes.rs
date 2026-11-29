@@ -4,10 +4,10 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
-use futures::StreamExt;
 use axe::output::{Item, Stream as OutStream};
 use axe::{Command, Limits, Process, SpawnOptions, Status as ProcStatus, Stdio, WinSize};
 use axe_proto::axe::v1 as pb;
+use futures::StreamExt;
 use tonic::{Request, Response, Status, Streaming};
 
 use crate::Daemon;

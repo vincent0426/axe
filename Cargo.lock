@@ -91,6 +91,83 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
+name = "axe"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "flate2",
+ "libc",
+ "rustix",
+ "tar",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "axe-proto"
+version = "0.1.0"
+dependencies = [
+ "prost",
+ "prost-types",
+ "protox",
+ "tonic",
+ "tonic-prost",
+ "tonic-prost-build",
+]
+
+[[package]]
+name = "axectl"
+version = "0.1.0"
+dependencies = [
+ "axe-proto",
+ "bytes",
+ "clap",
+ "futures",
+ "humantime",
+ "hyper-util",
+ "libc",
+ "prost-types",
+ "rustix",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "tower",
+]
+
+[[package]]
+name = "axed"
+version = "0.1.0"
+dependencies = [
+ "axe",
+ "axe-proto",
+ "axum",
+ "bytes",
+ "clap",
+ "futures",
+ "hex",
+ "httpdate",
+ "humantime",
+ "hyper-util",
+ "libc",
+ "prost-types",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "tokio-stream",
+ "tokio-util",
+ "tonic",
+ "tonic-reflection",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "axum"
 version = "0.8.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -621,83 +698,6 @@ name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
-
-[[package]]
-name = "axe"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "flate2",
- "libc",
- "rustix",
- "tar",
- "tempfile",
- "thiserror",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "axe-proto"
-version = "0.1.0"
-dependencies = [
- "prost",
- "prost-types",
- "protox",
- "tonic",
- "tonic-prost",
- "tonic-prost-build",
-]
-
-[[package]]
-name = "axectl"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "clap",
- "futures",
- "humantime",
- "hyper-util",
- "axe-proto",
- "libc",
- "prost-types",
- "rustix",
- "tokio",
- "tokio-stream",
- "tonic",
- "tower",
-]
-
-[[package]]
-name = "axed"
-version = "0.1.0"
-dependencies = [
- "axum",
- "bytes",
- "clap",
- "futures",
- "hex",
- "httpdate",
- "humantime",
- "hyper-util",
- "axe",
- "axe-proto",
- "libc",
- "prost-types",
- "rustix",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "tokio",
- "tokio-stream",
- "tokio-util",
- "tonic",
- "tonic-reflection",
- "tower",
- "tracing",
- "tracing-subscriber",
-]
 
 [[package]]
 name = "lazy_static"

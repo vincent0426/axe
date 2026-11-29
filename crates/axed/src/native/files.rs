@@ -4,10 +4,10 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures::StreamExt;
 use axe::fs::{Entry, Kind, Opened, Root, Transfer, WriteMode};
 use axe::watch::{ChangeKind, Event, Watcher};
 use axe_proto::axe::v1 as pb;
+use futures::StreamExt;
 use tonic::{Request, Response, Status, Streaming};
 
 use crate::Daemon;

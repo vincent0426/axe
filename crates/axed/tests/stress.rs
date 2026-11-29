@@ -9,9 +9,9 @@ use std::os::fd::AsRawFd;
 use std::process::{Child, Stdio};
 use std::time::{Duration, Instant};
 
-use futures::StreamExt;
 use axe_proto::axe::v1 as pb;
 use axe_proto::axe::v1::processes_client::ProcessesClient;
+use futures::StreamExt;
 use tonic::transport::Channel;
 
 struct Daemon {

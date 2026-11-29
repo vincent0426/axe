@@ -6,12 +6,12 @@ mod terminal;
 use std::io::Write;
 use std::time::Duration;
 
-use clap::{Parser, Subcommand};
-use futures::StreamExt;
 use axe_proto::axe::v1 as pb;
 use axe_proto::axe::v1::files_client::FilesClient;
 use axe_proto::axe::v1::processes_client::ProcessesClient;
 use axe_proto::axe::v1::system_client::SystemClient;
+use clap::{Parser, Subcommand};
+use futures::StreamExt;
 use tokio::io::AsyncReadExt;
 use tonic::metadata::MetadataValue;
 use tonic::service::Interceptor;

@@ -5,14 +5,14 @@ use std::path::PathBuf;
 use std::process::{Child, Stdio};
 use std::time::Duration;
 
-use futures::StreamExt;
-use hyper_util::rt::TokioIo;
 use axe_proto::axe::v1 as pb;
 use axe_proto::axe::v1::files_client::FilesClient;
 use axe_proto::axe::v1::processes_client::ProcessesClient;
 use axe_proto::axe::v1::system_client::SystemClient;
 use axe_proto::process::v1 as ppb;
 use axe_proto::process::v1::process_service_client::ProcessServiceClient;
+use futures::StreamExt;
+use hyper_util::rt::TokioIo;
 use tonic::transport::{Channel, Endpoint};
 
 struct Daemon {

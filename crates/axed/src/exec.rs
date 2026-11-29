@@ -6,9 +6,9 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use futures::Stream;
 use axe::output::{Item, Reader, Stream as OutStream};
 use axe::{Process, Status as ProcStatus, User};
+use futures::Stream;
 use tonic::Status;
 
 use crate::Daemon;
