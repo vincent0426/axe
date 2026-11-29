@@ -20,6 +20,7 @@ struct Daemon {
     channel: Channel,
     root: tempfile::TempDir,
     socket: PathBuf,
+    rest_port: u16,
 }
 
 impl Drop for Daemon {
@@ -37,12 +38,13 @@ async fn start(extra: &[&str]) -> Daemon {
     let grpc = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = grpc.local_addr().unwrap();
     let fd = std::os::fd::AsRawFd::as_raw_fd(&grpc);
+    let rest_port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     // SAFETY: clears close-on-exec on a descriptor we own so axed inherits it.
     unsafe { libc::fcntl(fd, libc::F_SETFD, 0) };
     #[allow(clippy::zombie_processes, reason = "Daemon::drop waits")]
     let child = std::process::Command::new(env!("CARGO_BIN_EXE_axed"))
         .args(["--cgroups", "off", "--log-format", "text", "--listen-host", "127.0.0.1"])
-        .args(["--rest-port", "0"])
+        .arg(format!("--rest-port={rest_port}"))
         .arg(format!("--listen=fd://{fd}"))
         .arg(format!("--listen=unix://{}?auth=none", socket.display()))
         .args(extra)
@@ -58,8 +60,10 @@ async fn start(extra: &[&str]) -> Daemon {
     // Unauthenticated means it answered too.
     for _ in 0..200 {
         match SystemClient::new(channel.clone()).health(pb::HealthRequest {}).await {
-            Ok(_) => return Daemon { child, channel, root, socket },
-            Err(s) if s.code() == tonic::Code::Unauthenticated => return Daemon { child, channel, root, socket },
+            Ok(_) => return Daemon { child, channel, root, socket, rest_port },
+            Err(s) if s.code() == tonic::Code::Unauthenticated => {
+                return Daemon { child, channel, root, socket, rest_port };
+            }
             Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
         }
     }
@@ -334,4 +338,47 @@ fn vsock_connect(cid: u32, port: u32) -> std::io::Result<tokio::net::UnixStream>
         std.set_nonblocking(true)?;
         tokio::net::UnixStream::from_std(std)
     }
+}
+
+/// Downloads go out with sendfile behind placeholder body chunks; every
+/// response on a reused connection must still carry the file's own bytes.
+#[tokio::test]
+async fn file_downloads_on_one_connection_carry_the_file_bytes() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let d = start(&[]).await;
+    let ws = d.root.path().join("ws");
+    let data: Vec<u8> = (0..3_145_731u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+    std::fs::write(ws.join("f"), &data).unwrap();
+    let port = d.rest_port;
+
+    let got = tokio::task::spawn_blocking(move || {
+        let mut tcp = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let req = |method: &str, extra: &str| format!("{method} /v1/files/f HTTP/1.1\r\nHost: axed\r\n{extra}\r\n");
+        let reqs = [req("HEAD", ""), req("GET", ""), req("GET", "Range: bytes=1000000-2100000\r\n")].concat();
+        tcp.write_all(reqs.as_bytes()).unwrap();
+        let mut r = BufReader::new(tcp);
+        let mut bodies = Vec::new();
+        for head_only in [true, false, false] {
+            let mut len = 0;
+            loop {
+                let mut line = String::new();
+                r.read_line(&mut line).unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = v.trim().parse::<usize>().unwrap();
+                }
+            }
+            let mut body = vec![0; if head_only { 0 } else { len }];
+            r.read_exact(&mut body).unwrap();
+            bodies.push(body);
+        }
+        bodies
+    })
+    .await
+    .unwrap();
+    assert!(got[0].is_empty());
+    assert!(got[1] == data, "full download differs from the file");
+    assert!(got[2] == data[1_000_000..=2_100_000], "range download differs from the file");
 }

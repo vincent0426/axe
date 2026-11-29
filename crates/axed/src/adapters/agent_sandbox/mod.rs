@@ -4,4 +4,5 @@
 
 pub mod process;
 pub mod rest;
+mod sendfile;
 pub mod watcher;

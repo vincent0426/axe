@@ -8,8 +8,8 @@ use std::time::{Duration, SystemTime};
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{DefaultBodyLimit, FromRequest, Multipart, Request, State};
-use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequest, Multipart, Request, State};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, Version, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
@@ -20,6 +20,7 @@ use serde::Serialize;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
+use super::sendfile;
 use crate::Daemon;
 use crate::auth::{TOKEN_HEADER, Token};
 use crate::timefmt::rfc3339;
@@ -44,9 +45,9 @@ pub async fn serve(
         .layer(DefaultBodyLimit::disable())
         .layer(middleware::from_fn_with_state(token, authenticate))
         .with_state(daemon);
-    use axum::serve::ListenerExt as _;
-    let listener = listener.tap_io(|tcp| drop(tcp.set_nodelay(true)));
-    axum::serve(listener, app).with_graceful_shutdown(shutdown).await
+    axum::serve(sendfile::Listener(listener), app.into_make_service_with_connect_info::<sendfile::Regions>())
+        .with_graceful_shutdown(shutdown)
+        .await
 }
 
 struct ApiError(StatusCode, &'static str, String);
@@ -309,13 +310,26 @@ async fn get_file(d: Arc<Daemon>, req: Request) -> ApiResult {
             };
             Ok(json(StatusCode::OK, &listing))
         }
-        Opened::File(file, entry) => serve_file(req.headers(), file, &entry).await,
+        Opened::File(file, entry) => {
+            // HTTP/2 copies body chunks into its own frames, so only HTTP/1
+            // can send placeholders.
+            let regions = (req.version() <= Version::HTTP_11)
+                .then(|| req.extensions().get::<ConnectInfo<sendfile::Regions>>())
+                .flatten()
+                .map(|c| c.0.clone());
+            serve_file(req.headers(), regions, file, &entry).await
+        }
     }
 }
 
 /// Streams a file with the conditional and single-range semantics of Go's
 /// `http.ServeContent`.
-async fn serve_file(headers: &HeaderMap, file: std::fs::File, entry: &Entry) -> ApiResult {
+async fn serve_file(
+    headers: &HeaderMap,
+    regions: Option<sendfile::Regions>,
+    file: std::fs::File,
+    entry: &Entry,
+) -> ApiResult {
     let size = entry.size;
     let last_modified = (entry.modified > SystemTime::UNIX_EPOCH).then(|| httpdate::fmt_http_date(entry.modified));
     let mtime_secs = entry.modified.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs();
@@ -359,6 +373,10 @@ async fn serve_file(headers: &HeaderMap, file: std::fs::File, entry: &Entry) -> 
             (StatusCode::PARTIAL_CONTENT, start, end - start + 1)
         }
     };
+    let base = base.status(status).header(header::CONTENT_LENGTH, len);
+    if let Some(regions) = regions {
+        return Ok(base.body(sendfile::body(regions, file, start, len)).expect("valid response"));
+    }
     let mut file = tokio::fs::File::from_std(file);
     // Every read is a hop to the blocking pool; large reads keep a
     // multi-megabyte download to a few dozen hops instead of thousands.
@@ -367,7 +385,7 @@ async fn serve_file(headers: &HeaderMap, file: std::fs::File, entry: &Entry) -> 
         file.seek(SeekFrom::Start(start)).await.map_err(|e| Error::io("seek", e))?;
     }
     let stream = tokio_util::io::ReaderStream::with_capacity(file.take(len), DOWNLOAD_CHUNK);
-    Ok(base.status(status).header(header::CONTENT_LENGTH, len).body(Body::from_stream(stream)).expect("valid response"))
+    Ok(base.body(Body::from_stream(stream)).expect("valid response"))
 }
 
 enum RangeSpec {
