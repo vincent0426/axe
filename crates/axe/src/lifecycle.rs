@@ -139,8 +139,10 @@ impl Lifecycle {
     /// about to act on elapsed time call this first, so a timer that fires
     /// the instant a VM resumes still sees the freeze.
     pub fn observe(&self) -> Option<Resume> {
-        let now = Sample::now();
+        // Sampled under the lock, so a step made by `step_wall_clock` lands
+        // wholly before or after this sample.
         let mut s = self.lock();
+        let now = Sample::now();
         let last = std::mem::replace(&mut s.last, now);
         let mono = now.monotonic.saturating_sub(last.monotonic);
         let boot = now.boottime.saturating_sub(last.boottime);
@@ -171,6 +173,15 @@ impl Lifecycle {
         let mut s = self.lock();
         s.last = Sample::now();
         s.record(Duration::ZERO)
+    }
+
+    /// Runs `step`, which sets the wall clock, without the step itself
+    /// looking like a resume.
+    pub fn step_wall_clock<T>(&self, step: impl FnOnce() -> T) -> T {
+        let mut s = self.lock();
+        let r = step();
+        s.last = Sample::now();
+        r
     }
 
     pub fn run_now(&self) -> RunInstant {

@@ -55,15 +55,15 @@ impl pb::system_server::System for System {
 
     async fn configure(&self, req: Request<pb::ConfigureRequest>) -> Result<Response<pb::ConfigureResponse>, Status> {
         let req = req.into_inner();
+        let life = self.daemon.supervisor.lifecycle();
         let mut correction = None;
         if let Some(t) = req.wall_time {
             let host = SystemTime::try_from(t).map_err(|_| Status::invalid_argument("wall_time is out of range"))?;
-            correction = step_clock(host)?;
+            correction = life.step_wall_clock(|| step_clock(host))?;
         }
         if !req.entropy.is_empty() {
             add_entropy(&req.entropy)?;
         }
-        let life = self.daemon.supervisor.lifecycle();
         if req.resumed {
             life.resumed();
         }
