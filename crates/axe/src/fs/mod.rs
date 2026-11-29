@@ -33,6 +33,9 @@ mod archive;
 pub use archive::ExtractLimits;
 
 const MAX_SYMLINKS: usize = 40;
+/// Resolution holds a descriptor per directory level, so a deeper path
+/// could take the descriptors every other operation needs.
+const MAX_PATH_DEPTH: usize = 256;
 const MAX_ANCESTORS: usize = 1 << 16;
 pub(crate) const TEMP_PREFIX: &str = ".axe-tmp-";
 
@@ -222,7 +225,14 @@ impl Root {
                         prepend(&mut queue, &target);
                     }
                 }
-                FileType::Directory if !is_last => stack.push(fd),
+                FileType::Directory if !is_last => {
+                    if stack.len() > MAX_PATH_DEPTH {
+                        return Err(Error::InvalidArgument(format!(
+                            "path is nested more than {MAX_PATH_DEPTH} levels deep"
+                        )));
+                    }
+                    stack.push(fd);
+                }
                 _ if !is_last => return Err(not_found()),
                 _ => return Ok(Located { dir: stack.pop().expect("non-empty"), name: Some(name), is_root: false }),
             }

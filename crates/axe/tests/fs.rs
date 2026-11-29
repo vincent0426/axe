@@ -359,3 +359,12 @@ fn copy_never_blocks_on_a_file_swapped_for_a_fifo() {
     done.expect("copy blocked opening a FIFO");
     swapper.join().unwrap();
 }
+
+#[test]
+fn paths_nested_past_the_resolution_limit_are_refused() {
+    let sb = Sandbox::new();
+    let path = |depth: usize| vec!["d"; depth].join("/");
+    sb.root.mkdir(&path(200), 0o755, true).unwrap();
+    sb.root.stat(&path(200)).unwrap();
+    assert!(matches!(sb.root.mkdir(&path(300), 0o755, true), Err(Error::InvalidArgument(_))));
+}
