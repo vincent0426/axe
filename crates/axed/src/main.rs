@@ -290,6 +290,12 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         }
         false => None,
     };
+    let open_tcp = args.agent_sandbox || listens.iter().any(|l| matches!(l.endpoint, Endpoint::Tcp(_)));
+    if open_tcp && !token.enabled() {
+        tracing::warn!(
+            "no auth token configured: anyone who can reach the TCP ports can run commands; set --auth-token-file or --auth-token-sha256"
+        );
+    }
     let limit = listen::ConnectionLimit::from_rlimit();
     let mut servers = tokio::task::JoinSet::new();
     let mut endpoints = Vec::new();

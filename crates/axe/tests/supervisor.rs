@@ -247,8 +247,10 @@ async fn names_are_unique_among_running_processes_only() {
     assert!(matches!(sup.spawn(cmd.clone(), opts), Err(Error::Conflict(_))));
     assert_eq!(sup.get_by_name("build").unwrap().handle(), first.handle());
     first.wait().await;
+    assert_eq!(sup.get_by_name("build").unwrap().handle(), first.handle(), "a finished process keeps its name");
     let (second, _) = sup.spawn(cmd, opts).expect("the name is free once its process exits");
     assert_ne!(second.handle(), first.handle());
+    assert_eq!(sup.get_by_name("build").unwrap().handle(), second.handle(), "the running process wins");
     assert_eq!(sup.get_by_handle(first.handle()).unwrap().id(), first.id(), "finished records stay addressable");
 }
 

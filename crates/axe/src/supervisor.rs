@@ -55,7 +55,10 @@ pub struct SpawnOptions {
     /// Records that are not kept vanish as soon as the process finishes.
     pub keep: bool,
     /// Return a reader positioned at the first byte of output. `Some(true)`
-    /// makes it lossless.
+    /// makes it lossless: the process blocks on output the reader has not
+    /// taken, as with a terminal. `Some(false)` never slows the process, and
+    /// the reader gets [`Item::Gap`](crate::output::Item::Gap) for output
+    /// evicted before it read it. `None` returns no reader.
     pub attach: Option<bool>,
 }
 
@@ -165,6 +168,11 @@ struct Entry {
 }
 
 impl Supervisor {
+    /// Creates the supervisor and starts the process-wide reaper thread.
+    /// `cgroups` is the delegated cgroup v2 tree to place each process in,
+    /// from [`Cgroups::setup`]; with `None`, processes run in their own
+    /// process groups under rlimits, and CPU limits and freezing are refused.
+    /// Call it from inside a Tokio runtime.
     pub fn new(config: Config, cgroups: Option<Cgroups>) -> Arc<Self> {
         let config = Config {
             default_retain_bytes: config.default_retain_bytes.max(config.chunk_size),
@@ -202,6 +210,10 @@ impl Supervisor {
         self.registry.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Starts `command`. Returns the process and, when `opts.attach` is set,
+    /// a reader from its first byte of output. The process keeps running
+    /// whether or not anyone reads it; [`Process::reader`] opens more readers
+    /// later, from any retained offset.
     pub fn spawn(&self, command: Command, opts: SpawnOptions) -> Result<(Arc<Process>, Option<Reader>)> {
         let retain = match opts.retain_bytes {
             0 => self.config.default_retain_bytes,
@@ -337,9 +349,13 @@ impl Supervisor {
     }
 
     /// The running process with this name.
+    /// The running process with this name, or else the most recently
+    /// finished one still kept.
     pub fn get_by_name(&self, name: &str) -> Option<Arc<Process>> {
         let reg = self.lock();
-        reg.by_name.get(name).map(|id| Arc::clone(&reg.processes[id].process))
+        let named = |id: &&ProcessId| reg.processes[*id].process.command().name.as_deref() == Some(name);
+        let id = reg.by_name.get(name).or_else(|| reg.finished.iter().rev().find(named))?;
+        Some(Arc::clone(&reg.processes[id].process))
     }
 
     /// Freezes (or thaws) every running process tree through its cgroup, as

@@ -30,7 +30,7 @@ impl Processes {
                 sup.get_by_handle(id).ok_or_else(|| Status::not_found(format!("process {id} not found")))
             }
             Some(pb::process_ref::Ref::Name(n)) => {
-                sup.get_by_name(n).ok_or_else(|| Status::not_found(format!("no running process named {n:?}")))
+                sup.get_by_name(n).ok_or_else(|| Status::not_found(format!("no process named {n:?}")))
             }
             None => Err(Status::invalid_argument("process id or name is required")),
         }

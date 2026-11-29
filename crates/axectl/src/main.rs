@@ -20,8 +20,8 @@ use tonic::transport::Channel;
 #[derive(Parser)]
 #[command(name = "axectl", version, about = "Control processes and files through the AXE daemon")]
 struct Cli {
-    /// axed endpoint: http://host:port, unix:///path or vsock://cid:port.
-    #[arg(long, env = "AXE_ADDR", default_value = "http://127.0.0.1:9090", global = true)]
+    /// axed's gRPC endpoint: host:port, unix:///path or vsock://cid:port.
+    #[arg(long, env = "AXE_ADDR", default_value = "127.0.0.1:9090", global = true)]
     addr: String,
     /// Bearer token for axed.
     #[arg(long, env = "AXE_TOKEN", hide_env_values = true, global = true)]
@@ -104,6 +104,8 @@ enum Cmd {
         /// Keep following output until the process exits.
         #[arg(short, long)]
         follow: bool,
+        /// Start at this byte offset of the output instead of the oldest
+        /// retained byte. `ps` shows how many bytes a process has written.
         #[arg(long)]
         from: Option<u64>,
     },

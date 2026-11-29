@@ -448,7 +448,7 @@ mod tests {
         let l: Listen = "unix:///run/axe.sock".parse().unwrap();
         assert_eq!(l.endpoint, Endpoint::Unix("/run/axe.sock".into()));
         assert!(l.auth);
-        assert!("tcp://0.0.0.0:9090?auth=none".parse::<Listen>().is_err(), "TCP always authenticates");
+        assert!("tcp://0.0.0.0:9090?auth=none".parse::<Listen>().is_err(), "TCP listeners cannot opt out of the token");
         assert!("http://x".parse::<Listen>().is_err());
     }
 }

@@ -23,14 +23,17 @@ pub async fn channel(addr: &str) -> Result<Channel, String> {
         let port: u32 = port.parse().map_err(|e| format!("vsock port: {e}"))?;
         return dial(move || async move { vsock_connect(cid, port) }).await.map_err(|e| format!("connect {addr}: {e}"));
     }
-    Endpoint::from_shared(addr.to_string())
+    let url = if addr.contains("://") { addr.to_string() } else { format!("http://{addr}") };
+    Endpoint::from_shared(url)
         .map_err(|e| format!("invalid address {addr}: {e}"))?
         .connect_timeout(Duration::from_secs(5))
         .tcp_nodelay(true)
         .http2_keep_alive_interval(Duration::from_secs(20))
         .connect()
         .await
-        .map_err(|e| format!("connect {addr}: {e}"))
+        .map_err(|e| {
+            format!("connect {addr}: {e}; is axed listening there? axectl uses its gRPC port, 9090 by default")
+        })
 }
 
 async fn dial<F, Fut>(connect: F) -> Result<Channel, tonic::transport::Error>
