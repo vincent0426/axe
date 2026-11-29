@@ -1,7 +1,6 @@
 //! The Agent Sandbox filesystem and runtime REST API (`/v1/files`,
 //! `/v1/health`, `/v1/metadata`), wire-compatible with sandboxd.
 
-use std::io::SeekFrom;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime};
@@ -17,7 +16,6 @@ use futures::{Stream, StreamExt, TryStreamExt};
 use axe::Error;
 use axe::fs::{Entry, ExtractLimits, Kind, Opened, Root, Transfer, WriteMode};
 use serde::Serialize;
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 use crate::Daemon;
@@ -25,7 +23,9 @@ use crate::auth::{TOKEN_HEADER, Token};
 use crate::timefmt::rfc3339;
 
 const MAX_LISTING_ENTRIES: usize = 10_000;
-const DOWNLOAD_CHUNK: usize = 1 << 20;
+// Small enough that a chunk read from the file is still in cache when it is
+// written to the socket.
+const DOWNLOAD_CHUNK: usize = 1 << 18;
 const EXTRACT_LIMITS: ExtractLimits = ExtractLimits { max_entries: 100_000, max_bytes: 1 << 30 };
 
 pub async fn serve(
@@ -359,15 +359,37 @@ async fn serve_file(headers: &HeaderMap, file: std::fs::File, entry: &Entry) -> 
             (StatusCode::PARTIAL_CONTENT, start, end - start + 1)
         }
     };
-    let mut file = tokio::fs::File::from_std(file);
-    // Every read is a hop to the blocking pool; large reads keep a
-    // multi-megabyte download to a few dozen hops instead of thousands.
-    file.set_max_buf_size(DOWNLOAD_CHUNK);
-    if start > 0 {
-        file.seek(SeekFrom::Start(start)).await.map_err(|e| Error::io("seek", e))?;
-    }
-    let stream = tokio_util::io::ReaderStream::with_capacity(file.take(len), DOWNLOAD_CHUNK);
-    Ok(base.status(status).header(header::CONTENT_LENGTH, len).body(Body::from_stream(stream)).expect("valid response"))
+    Ok(base
+        .status(status)
+        .header(header::CONTENT_LENGTH, len)
+        .body(file_body(file, start, len))
+        .expect("valid response"))
+}
+
+/// Streams `len` bytes of `file` from `start`. One blocking thread reads
+/// straight into the buffers handed to the connection, so each byte is copied
+/// once on its way out instead of through tokio's file buffer as well.
+fn file_body(file: std::fs::File, start: u64, len: u64) -> Body {
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    tokio::task::spawn_blocking(move || {
+        let (mut offset, end) = (start, start + len);
+        while offset < end {
+            let mut buf = Vec::with_capacity((end - offset).min(DOWNLOAD_CHUNK as u64) as usize);
+            let item = match rustix::io::pread(&file, rustix::buffer::spare_capacity(&mut buf), offset) {
+                Ok(0) => Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "file shrank while being read")),
+                Ok(n) => {
+                    offset += n as u64;
+                    Ok(bytes::Bytes::from(buf))
+                }
+                Err(e) => Err(e.into()),
+            };
+            let failed = item.is_err();
+            if tx.blocking_send(item).is_err() || failed {
+                return;
+            }
+        }
+    });
+    Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx))
 }
 
 enum RangeSpec {
@@ -521,28 +543,50 @@ async fn put_file(d: Arc<Daemon>, req: Request) -> ApiResult {
         .into());
     }
 
-    let mut body = upload_body(req).await?;
+    let body = upload_body(req).await?;
     if append && !create_only {
         let file = blocking(&d.root, move |root| root.append(&path, mode)).await?;
-        let mut file = tokio::fs::File::from_std(file);
-        while let Some(chunk) = body.next().await {
-            let chunk = chunk.map_err(|e| ApiError::bad(format!("read body: {e}")))?;
-            file.write_all(&chunk).await.map_err(|e| Error::io("append", e))?;
-        }
-        file.flush().await.map_err(|e| Error::io("append", e))?;
+        write_body(file, body, "append").await?;
         return Ok(StatusCode::NO_CONTENT.into_response());
     }
     let write_mode = if create_only { WriteMode::CreateOnly } else { WriteMode::Replace };
     let mut pending = blocking(&d.root, move |root| root.create(&path, mode, write_mode)).await?;
-    let mut file = tokio::fs::File::from_std(pending.file().try_clone().map_err(|e| Error::io("dup", e))?);
-    while let Some(chunk) = body.next().await {
-        let chunk = chunk.map_err(|e| ApiError::bad(format!("read body: {e}")))?;
-        file.write_all(&chunk).await.map_err(|e| Error::io("write", e))?;
-    }
-    file.flush().await.map_err(|e| Error::io("write", e))?;
-    drop(file);
+    write_body(pending.file().try_clone().map_err(|e| Error::io("dup", e))?, body, "write").await?;
     blocking(&d.root, move |_| pending.commit()).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// Writes an upload body to `file` from one blocking thread, instead of a
+/// hop to the blocking pool for every chunk.
+async fn write_body(file: std::fs::File, mut body: BodyStream, what: &'static str) -> Result<(), ApiError> {
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<bytes::Bytes>(8);
+    let writer = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        let mut file = file;
+        while let Some(chunk) = rx.blocking_recv() {
+            std::io::Write::write_all(&mut file, &chunk)?;
+        }
+        Ok(())
+    });
+    let mut read = Ok(());
+    while let Some(chunk) = body.next().await {
+        match chunk {
+            // A closed channel means the writer failed; its error is reported below.
+            Ok(chunk) => {
+                if tx.send(chunk).await.is_err() {
+                    break;
+                }
+            }
+            Err(e) => {
+                read = Err(ApiError::bad(format!("read body: {e}")));
+                break;
+            }
+        }
+    }
+    drop(tx);
+    let written = writer.await.map_err(|e| Error::io(what, std::io::Error::other(e)))?;
+    read?;
+    written.map_err(|e| Error::io(what, e))?;
+    Ok(())
 }
 
 async fn delete_file(d: Arc<Daemon>, req: Request) -> ApiResult {
