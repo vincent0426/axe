@@ -104,15 +104,11 @@ fn step_clock(host: SystemTime) -> Result<Option<(Duration, bool)>, Status> {
     }
     let since =
         host.duration_since(SystemTime::UNIX_EPOCH).map_err(|_| Status::invalid_argument("wall_time precedes 1970"))?;
-    let ts = libc::timespec { tv_sec: since.as_secs() as libc::time_t, tv_nsec: since.subsec_nanos() as libc::c_long };
-    // SAFETY: clock_settime reads the provided timespec.
-    if unsafe { libc::clock_settime(libc::CLOCK_REALTIME, &ts) } != 0 {
-        let e = std::io::Error::last_os_error();
-        return Err(match e.raw_os_error() {
-            Some(libc::EPERM) => Status::permission_denied("setting the clock needs CAP_SYS_TIME"),
-            _ => Status::internal(format!("clock_settime: {e}")),
-        });
-    }
+    let ts = rustix::time::Timespec { tv_sec: since.as_secs() as i64, tv_nsec: since.subsec_nanos().into() };
+    rustix::time::clock_settime(rustix::time::ClockId::Realtime, ts).map_err(|e| match e {
+        rustix::io::Errno::PERM => Status::permission_denied("setting the clock needs CAP_SYS_TIME"),
+        e => Status::internal(format!("clock_settime: {e}")),
+    })?;
     tracing::info!(step_ms = off.as_millis() as u64, "wall clock stepped by Configure");
     Ok(Some((off, forward)))
 }
