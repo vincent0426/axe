@@ -12,7 +12,7 @@ use tonic::{Request, Response, Status, Streaming};
 
 use crate::Daemon;
 use crate::errors::status;
-use crate::exec::{self, EXECUTE_HARD_LIMIT, EventStream, KillOnDrop, async_stream};
+use crate::exec::{self, EventStream, KillOnDrop, async_stream};
 
 pub struct Processes {
     daemon: Arc<Daemon>,
@@ -225,9 +225,7 @@ impl pb::processes_server::Processes for Processes {
             .spawn(cmd, SpawnOptions { attach: Some(true), ..SpawnOptions::default() })
             .map_err(status)?;
         let _owner = KillOnDrop(Arc::clone(&process));
-        let cap = |n: u64| if n == 0 || n > EXECUTE_HARD_LIMIT { EXECUTE_HARD_LIMIT } else { n } as usize;
-        let (out, err) =
-            exec::capture(reader.expect("attached"), cap(req.stdout_limit_bytes), cap(req.stderr_limit_bytes)).await;
+        let (out, err) = exec::capture(reader.expect("attached"), req.stdout_limit_bytes, req.stderr_limit_bytes).await;
         let e = process.wait().await;
         Ok(Response::new(pb::ExecResponse {
             exit: Some(exit(&e)),

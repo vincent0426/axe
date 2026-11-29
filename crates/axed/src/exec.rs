@@ -82,8 +82,10 @@ pub struct Capture {
 }
 
 impl Capture {
-    pub fn new(limit: usize) -> Self {
-        Capture { data: Vec::new(), limit, truncated: false }
+    /// A limit of 0, or one above `EXECUTE_HARD_LIMIT`, keeps the hard limit.
+    pub fn new(limit: u64) -> Self {
+        let limit = if limit == 0 { EXECUTE_HARD_LIMIT } else { limit.min(EXECUTE_HARD_LIMIT) };
+        Capture { data: Vec::new(), limit: limit as usize, truncated: false }
     }
 
     fn push(&mut self, chunk: &[u8]) {
@@ -96,7 +98,7 @@ impl Capture {
 }
 
 /// Reads a process's whole output into two bounded captures.
-pub async fn capture(mut reader: Reader, stdout_limit: usize, stderr_limit: usize) -> (Capture, Capture) {
+pub async fn capture(mut reader: Reader, stdout_limit: u64, stderr_limit: u64) -> (Capture, Capture) {
     let mut out = Capture::new(stdout_limit);
     let mut err = Capture::new(stderr_limit);
     while let Some(item) = reader.next().await {

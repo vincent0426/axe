@@ -17,7 +17,7 @@ use tonic::{Request, Response, Status};
 
 use crate::Daemon;
 use crate::errors::status;
-use crate::exec::{self, EXECUTE_HARD_LIMIT, KillOnDrop, async_stream};
+use crate::exec::{self, KillOnDrop, async_stream};
 
 #[derive(Debug, Clone, Default)]
 pub struct ExecutionPolicy {
@@ -250,8 +250,7 @@ impl ProcessService {
             .map_err(status)?;
         let _guard = KillOnDrop(Arc::clone(&process));
         let reader = reader.expect("attached spawn returns a reader");
-        let cap = |limit: u64| if limit == 0 { EXECUTE_HARD_LIMIT } else { limit } as usize;
-        let (out, err) = exec::capture(reader, cap(limits.stdout), cap(limits.stderr)).await;
+        let (out, err) = exec::capture(reader, limits.stdout, limits.stderr).await;
         let exit = process.wait().await;
         let reason = if exit.timed_out {
             pb::ExecuteTerminationReason::TimeLimitExceeded
