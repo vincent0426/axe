@@ -93,10 +93,7 @@ impl Cgroups {
             }
             Ok(())
         };
-        if let Err(e) = apply() {
-            cg.remove_if_empty();
-            return Err(e);
-        }
+        apply()?;
         Ok(cg)
     }
 }
@@ -175,6 +172,12 @@ impl Cgroup {
             }
         }
         tracing::warn!(cgroup = %self.path.display(), "cgroup still busy after cgroup.kill; leaving it");
+    }
+}
+
+impl Drop for Cgroup {
+    fn drop(&mut self) {
+        self.remove_if_empty();
     }
 }
 

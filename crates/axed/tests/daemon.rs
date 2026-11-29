@@ -295,6 +295,19 @@ async fn spawns_stay_fast_once_finished_records_are_evicted() {
     settle("evicted records left cgroups behind", || cg.process_cgroups().len() <= 2).await;
 }
 
+#[tokio::test]
+async fn failed_launches_leave_no_cgroup_behind() {
+    let Some(cg) = TestCgroup::new() else { return };
+    let d = start_in(Some(&cg), &[]).await;
+    let mut procs = ProcessesClient::new(d.channel.clone());
+    for _ in 0..20 {
+        let spec = pb::Spec { command: vec!["/nonexistent".into()], ..Default::default() };
+        let err = procs.start(pb::StartRequest { spec: Some(spec), ..Default::default() }).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
+    }
+    assert_eq!(cg.process_cgroups(), Vec::<String>::new());
+}
+
 async fn assert_process_gone(pid: i32) {
     for _ in 0..100 {
         let alive = std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| !s.contains(") Z "));

@@ -441,11 +441,30 @@ pub(crate) fn launch(
     let started_at = SystemTime::now();
     let pidfd = pidfd_open(pid);
 
-    let (io, pty_master) = io.into_async()?;
-    let stdin = match (stdin, &pty_master) {
-        (Some(fd), _) => Some(Stdin::Pipe(pipe::Sender::from_owned_fd(nonblocking(fd)?).context(|| "stdin".into())?)),
-        (None, Some(master)) => Some(Stdin::Pty(Arc::clone(master))),
-        (None, None) => None,
+    let attached = io.into_async().and_then(|(io, pty_master)| {
+        let stdin = match (stdin, &pty_master) {
+            (Some(fd), _) => {
+                Some(Stdin::Pipe(pipe::Sender::from_owned_fd(nonblocking(fd)?).context(|| "stdin".into())?))
+            }
+            (None, Some(master)) => Some(Stdin::Pty(Arc::clone(master))),
+            (None, None) => None,
+        };
+        Ok((io, pty_master, stdin))
+    });
+    let (io, pty_master, stdin) = match attached {
+        Ok(a) => a,
+        Err(e) => {
+            // SAFETY: kills the child just spawned, which leads its own
+            // process group; the reaper collects it.
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+                libc::kill(pid, libc::SIGKILL);
+            }
+            if let Some(cg) = cgroup {
+                tokio::task::spawn_blocking(move || cg.destroy());
+            }
+            return Err(e);
+        }
     };
 
     let (status_tx, status_rx) = watch::channel(Status::Running);
