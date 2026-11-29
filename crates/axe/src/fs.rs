@@ -104,7 +104,7 @@ fn escape() -> Error {
 }
 
 fn not_found() -> Error {
-    Error::NotFound("path does not exist within the sandbox".into())
+    Error::NotFound("path does not exist under the root".into())
 }
 
 fn errno(context: &str, e: Errno) -> Error {
@@ -315,7 +315,7 @@ impl Root {
             };
             if cap.is_some_and(|c| out.len() >= c) {
                 return Err(Error::InvalidArgument(format!(
-                    "listing exceeds {max_entries} entries; lower max_depth or list a subdirectory"
+                    "listing exceeds {max_entries} entries; limit the depth or list a subdirectory"
                 )));
             }
             let e = entry(rel.clone(), &st);
@@ -468,7 +468,7 @@ impl Root {
             }
             if !recursive {
                 return Err(Error::Conflict(
-                    "cannot delete the sandbox root; pass recursive=true to clear its contents".into(),
+                    "cannot delete the root; remove it recursively to clear its contents".into(),
                 ));
             }
             let dir =
@@ -488,7 +488,7 @@ impl Root {
         } else {
             rustix::fs::unlinkat(&loc.dir, &name, AtFlags::REMOVEDIR).map_err(|e| match e {
                 Errno::NOTEMPTY | Errno::EXIST => {
-                    Error::Conflict("directory is not empty; pass recursive=true to remove it".into())
+                    Error::Conflict("directory is not empty; remove it recursively".into())
                 }
                 e => errno("remove", e),
             })
