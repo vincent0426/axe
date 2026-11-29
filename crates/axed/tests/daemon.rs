@@ -609,3 +609,51 @@ async fn native_watches_share_the_daemon_watch_limit() {
     assert_eq!(refused.code(), tonic::Code::ResourceExhausted);
     assert_eq!(open.len(), 64);
 }
+
+/// The idle timeout is for connections waiting on a client, not for
+/// requests the daemon is still working on.
+#[tokio::test]
+async fn rest_requests_slower_than_the_idle_timeout_still_get_answers() {
+    use std::io::{Read, Write};
+    let d = start(&["--http-idle-timeout", "200ms"]).await;
+    let src = d.root.path().join("ws/src");
+    std::fs::create_dir_all(&src).unwrap();
+    for i in 0..2000 {
+        std::fs::write(src.join(i.to_string()), b"x").unwrap();
+    }
+    let port = d.rest_port;
+    let (status, took) = tokio::task::spawn_blocking(move || {
+        let mut tcp = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let started = std::time::Instant::now();
+        tcp.write_all(b"POST /v1/files/src:copy?destination=dst HTTP/1.1\r\nHost: axed\r\nContent-Length: 0\r\n\r\n")
+            .unwrap();
+        let mut head = [0; 12];
+        tcp.read_exact(&mut head).unwrap();
+        (String::from_utf8_lossy(&head[9..12]).into_owned(), started.elapsed())
+    })
+    .await
+    .unwrap();
+    assert_eq!(status, "204", "copy answered with {status} after {took:?}");
+    assert!(took > Duration::from_millis(200), "the copy finished in {took:?}, inside the idle timeout");
+}
+
+/// One byte of the HTTP/2 preface must not hold a connection slot forever.
+#[tokio::test]
+async fn grpc_clients_that_never_finish_the_handshake_are_dropped() {
+    use std::io::{Read, Write};
+    let d = start(&[]).await;
+    let socket = d.socket.clone();
+    let closed = tokio::task::spawn_blocking(move || {
+        let mut s = std::os::unix::net::UnixStream::connect(socket).unwrap();
+        s.write_all(b"P").unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+        let started = std::time::Instant::now();
+        let mut buf = [0; 256];
+        // The server's SETTINGS may arrive first; the connection must then end.
+        while s.read(&mut buf).is_ok_and(|n| n > 0) {}
+        started.elapsed()
+    })
+    .await
+    .unwrap();
+    assert!(closed < Duration::from_secs(20), "closed after {closed:?}");
+}

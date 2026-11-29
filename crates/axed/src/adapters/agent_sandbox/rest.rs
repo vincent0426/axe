@@ -10,7 +10,7 @@ use axe::Error;
 use axe::fs::{Entry, ExtractLimits, Kind, Opened, Transfer, WriteMode};
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequest, Multipart, Request, State};
+use axum::extract::{DefaultBodyLimit, FromRequest, Multipart, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, Version, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -31,14 +31,24 @@ const MAX_LISTING_ENTRIES: usize = 10_000;
 const DOWNLOAD_CHUNK: usize = 1 << 20;
 const EXTRACT_LIMITS: ExtractLimits = ExtractLimits { max_entries: 100_000, max_bytes: 1 << 30 };
 
+/// Serves the REST API until `shutdown`, then lets open requests finish.
+///
+/// hyper's header-read timeout, set to `--http-idle-timeout`, starts each
+/// time a connection waits for a request, so it closes idle keep-alive
+/// connections and clients that trickle headers alike, and never interrupts
+/// a request being processed. Stuck writes and stalled uploads time out
+/// after the same span.
 pub async fn serve(
     listener: TcpListener,
     daemon: Arc<Daemon>,
     token: Token,
-    idle_timeout: Duration,
     limit: ConnectionLimit,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
+    use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+    use tower::Service as _;
+
+    let idle = daemon.agent_sandbox.idle_timeout;
     let app = Router::new()
         .route("/v1/health", any(health))
         .route("/v1/metadata", any(metadata))
@@ -48,12 +58,38 @@ pub async fn serve(
         .layer(DefaultBodyLimit::disable())
         .layer(middleware::from_fn_with_state(token, authenticate))
         .with_state(daemon);
-    axum::serve(
-        sendfile::Listener { tcp: listener, limit, idle_timeout },
-        app.into_make_service_with_connect_info::<sendfile::Regions>(),
-    )
-    .with_graceful_shutdown(shutdown)
-    .await
+    let mut builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
+    // Queued writes keep body chunks intact by pointer, which sendfile's
+    // placeholders rely on.
+    builder.http1().timer(TokioTimer::new()).header_read_timeout(idle).writev(true);
+    builder
+        .http2()
+        .timer(TokioTimer::new())
+        .keep_alive_interval(Some(Duration::from_secs(20)))
+        .keep_alive_timeout(Duration::from_secs(10));
+    let listener = sendfile::Listener { tcp: listener, limit, idle };
+    let graceful = hyper_util::server::graceful::GracefulShutdown::new();
+    tokio::pin!(shutdown);
+    loop {
+        let (conn, regions) = tokio::select! {
+            c = listener.accept() => c,
+            () = &mut shutdown => break,
+        };
+        let app = app.clone();
+        let service = hyper::service::service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
+            req.extensions_mut().insert(regions.clone());
+            app.clone().call(req.map(Body::new))
+        });
+        let conn = builder.serve_connection_with_upgrades(TokioIo::new(conn), service).into_owned();
+        let conn = graceful.watch(conn);
+        tokio::spawn(async move {
+            if let Err(e) = conn.await {
+                tracing::debug!(error = %e, "REST connection ended with an error");
+            }
+        });
+    }
+    graceful.shutdown().await;
+    Ok(())
 }
 
 struct ApiError(StatusCode, &'static str, String);
@@ -309,9 +345,8 @@ async fn get_file(d: Arc<Daemon>, req: Request) -> ApiResult {
             // HTTP/2 copies body chunks into its own frames, so only HTTP/1
             // can send placeholders.
             let regions = (req.version() <= Version::HTTP_11)
-                .then(|| req.extensions().get::<ConnectInfo<sendfile::Regions>>())
-                .flatten()
-                .map(|c| c.0.clone());
+                .then(|| req.extensions().get::<sendfile::Regions>().cloned())
+                .flatten();
             serve_file(req.headers(), regions, file, &entry).await
         }
     }
@@ -418,8 +453,23 @@ fn parse_mode(v: Option<&str>, default: u32) -> Result<u32, ApiError> {
 
 type BodyStream = std::pin::Pin<Box<dyn Stream<Item = std::io::Result<bytes::Bytes>> + Send>>;
 
+/// The upload body, failing once the client sends nothing for `stall`.
+async fn upload_body(req: Request, stall: Duration) -> Result<BodyStream, ApiError> {
+    let body = tokio::time::timeout(stall, file_part(req))
+        .await
+        .map_err(|_| ApiError::bad("upload stalled before the file part began"))??;
+    Ok(Box::pin(futures::stream::unfold(Some(body), move |body| async move {
+        let mut body = body?;
+        match tokio::time::timeout(stall, body.next()).await {
+            Ok(Some(item)) => Some((item, Some(body))),
+            Ok(None) => None,
+            Err(_) => Some((Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "upload stalled")), None)),
+        }
+    })))
+}
+
 /// The upload body: raw, or the `file` part of a multipart form.
-async fn upload_body(req: Request) -> Result<BodyStream, ApiError> {
+async fn file_part(req: Request) -> Result<BodyStream, ApiError> {
     let is_multipart = req
         .headers()
         .get(header::CONTENT_TYPE)
@@ -493,7 +543,7 @@ async fn put_file(d: Arc<Daemon>, req: Request) -> ApiResult {
         if append || create_only || want.is_some() {
             return Err(ApiError::bad("extract cannot be used with append, type, or If-None-Match"));
         }
-        let body = upload_body(req).await?;
+        let body = upload_body(req, d.agent_sandbox.idle_timeout).await?;
         let reader = tokio_util::io::SyncIoBridge::new(tokio_util::io::StreamReader::new(body));
         blocking(&d.root, move |root| root.extract_tar(&path, mode, reader, EXTRACT_LIMITS)).await?;
         return Ok(StatusCode::NO_CONTENT.into_response());
@@ -528,7 +578,7 @@ async fn put_file(d: Arc<Daemon>, req: Request) -> ApiResult {
         .into());
     }
 
-    let mut body = upload_body(req).await?;
+    let mut body = upload_body(req, d.agent_sandbox.idle_timeout).await?;
     if append && !create_only {
         let file = blocking(&d.root, move |root| root.append(&path, mode)).await?;
         let mut file = tokio::fs::File::from_std(file);

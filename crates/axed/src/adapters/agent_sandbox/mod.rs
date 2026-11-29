@@ -12,4 +12,7 @@ pub struct Settings {
     pub policy: process::ExecutionPolicy,
     /// Only environment variables with this prefix appear on /v1/metadata.
     pub metadata_env_prefix: String,
+    /// `--http-idle-timeout`: how long a REST connection may wait for a
+    /// request, sit with writes stuck, or stall an upload.
+    pub idle_timeout: std::time::Duration,
 }

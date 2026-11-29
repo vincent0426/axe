@@ -14,6 +14,8 @@ futures.workspace = true
 hex = "0.4"
 httpdate = "1"
 humantime = "2"
+hyper = { version = "1", features = ["server", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["tokio", "server-auto", "server-graceful", "http1", "http2"] }
 axe.workspace = true
 axe-proto.workspace = true
 libc.workspace = true
@@ -27,10 +29,9 @@ tokio-stream = "0.1"
 tokio-util = { version = "0.7", features = ["io", "io-util"] }
 tonic.workspace = true
 tonic-reflection = "0.14"
+tower = "0.5"
 tracing.workspace = true
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "json", "ansi"] }
 
 [dev-dependencies]
-tower = "0.5"
-hyper-util = { version = "0.1", features = ["tokio"] }
 tempfile = "3"

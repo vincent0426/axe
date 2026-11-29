@@ -20,7 +20,7 @@ use tokio::io::unix::AsyncFd;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use tokio::time::{Instant, Sleep};
+use tokio::time::Sleep;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Endpoint {
@@ -195,7 +195,7 @@ impl Acceptor {
 
     /// Connections as a stream, skipping per-connection accept errors so one
     /// bad client cannot stop the listener. Each connection holds a slot of
-    /// `limit` and is closed if it sends nothing for `FIRST_BYTE_TIMEOUT`.
+    /// `limit` and is closed unless it opens HTTP/2 within `HANDSHAKE_TIMEOUT`.
     pub fn incoming(self, limit: ConnectionLimit) -> impl Stream<Item = io::Result<Guarded<Conn>>> + Send {
         futures::stream::unfold((self, limit), |(acceptor, limit)| async move {
             loop {
@@ -203,7 +203,7 @@ impl Acceptor {
                 match acceptor.accept().await {
                     Ok(c) => {
                         return Some((
-                            Ok(Guarded::new(c, permit, Timeout::FirstByte(FIRST_BYTE_TIMEOUT))),
+                            Ok(Guarded::new(c, permit, Timeout::Http2Handshake(HANDSHAKE_TIMEOUT))),
                             (acceptor, limit),
                         ));
                     }
@@ -229,9 +229,10 @@ impl tonic::transport::server::Connected for Guarded<Conn> {
     fn connect_info(&self) -> Self::ConnectInfo {}
 }
 
-/// gRPC clients start with the HTTP/2 preface at once; HTTP/2 keepalive
-/// pings cover idle connections after that.
-const FIRST_BYTE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a gRPC client has to complete the opening of HTTP/2: the
+/// connection preface and its first SETTINGS frame. HTTP/2 keepalive pings
+/// cover the connection after that.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Caps open client connections across every listener, so clients cannot
 /// take the descriptors that spawning processes and opening files need.
@@ -256,48 +257,75 @@ impl ConnectionLimit {
 }
 
 pub enum Timeout {
-    /// Close unless the client sends something within this long.
-    FirstByte(Duration),
-    /// Close after this long without reading or writing anything.
-    Idle(Duration),
+    /// gRPC: the HTTP/2 preface and first frame must arrive within this
+    /// long. Counting bytes, not activity, so trickling them does not help.
+    Http2Handshake(Duration),
+    /// REST: the first byte must arrive within this long (hyper times each
+    /// request head after that), and writes may not stay stuck longer, which
+    /// means the client stopped reading.
+    Http(Duration),
 }
+
+const PREFACE: usize = 24;
+const FRAME_HEADER: usize = 9;
 
 /// A connection holding a slot of its listener's [`ConnectionLimit`], closed
 /// with `TimedOut` when its [`Timeout`] passes.
 pub struct Guarded<C> {
     inner: C,
     _slot: OwnedSemaphorePermit,
-    idle: Option<Duration>,
-    deadline: Option<Pin<Box<Sleep>>>,
+    /// Until the connection has opened: the first byte, or the HTTP/2 handshake.
+    opening: Option<Pin<Box<Sleep>>>,
+    handshake: bool,
+    seen: usize,
+    frame_len: [u8; 3],
+    write_stall: Option<Duration>,
+    stalled: Option<Pin<Box<Sleep>>>,
 }
 
 impl<C> Guarded<C> {
     pub fn new(inner: C, slot: OwnedSemaphorePermit, timeout: Timeout) -> Self {
-        let (idle, first) = match timeout {
-            Timeout::FirstByte(d) => (None, d),
-            Timeout::Idle(d) => (Some(d), d),
+        let (open_within, handshake, write_stall) = match timeout {
+            Timeout::Http2Handshake(d) => (d, true, None),
+            Timeout::Http(d) => (d, false, Some(d)),
         };
-        Self { inner, _slot: slot, idle, deadline: Some(Box::pin(tokio::time::sleep(first))) }
-    }
-
-    pub fn get_ref(&self) -> &C {
-        &self.inner
-    }
-
-    fn progressed(&mut self) {
-        match (self.idle, &mut self.deadline) {
-            (Some(d), Some(sleep)) => sleep.as_mut().reset(Instant::now() + d),
-            _ => self.deadline = None,
+        Self {
+            inner,
+            _slot: slot,
+            opening: Some(Box::pin(tokio::time::sleep(open_within))),
+            handshake,
+            seen: 0,
+            frame_len: [0; 3],
+            write_stall,
+            stalled: None,
         }
     }
 
-    fn expired(&mut self, cx: &mut Context<'_>) -> bool {
-        self.deadline.as_mut().is_some_and(|sleep| sleep.as_mut().poll(cx).is_ready())
+    /// Counts bytes read while opening and disarms the deadline once the
+    /// connection has opened: any byte for HTTP, or the preface and the whole
+    /// first frame for HTTP/2, whose length is bytes 0..3 of its header.
+    fn opened(&mut self, bytes: &[u8]) {
+        if !self.handshake {
+            if !bytes.is_empty() {
+                self.opening = None;
+            }
+            return;
+        }
+        for (i, b) in bytes.iter().enumerate() {
+            if let Some(slot) = (self.seen + i).checked_sub(PREFACE).filter(|at| *at < 3) {
+                self.frame_len[slot] = *b;
+            }
+        }
+        self.seen += bytes.len();
+        let [a, b, c] = self.frame_len.map(usize::from);
+        if self.seen >= PREFACE + FRAME_HEADER + (a << 16 | b << 8 | c) {
+            self.opening = None;
+        }
     }
 }
 
 fn timed_out() -> io::Error {
-    io::Error::new(io::ErrorKind::TimedOut, "connection idle too long")
+    io::Error::new(io::ErrorKind::TimedOut, "connection timed out")
 }
 
 impl<C: AsyncRead + Unpin> AsyncRead for Guarded<C> {
@@ -305,28 +333,31 @@ impl<C: AsyncRead + Unpin> AsyncRead for Guarded<C> {
         let before = buf.filled().len();
         match Pin::new(&mut self.inner).poll_read(cx, buf) {
             Poll::Ready(r) => {
-                if buf.filled().len() > before {
-                    self.progressed();
+                if self.opening.is_some() {
+                    self.opened(&buf.filled()[before..]);
                 }
                 Poll::Ready(r)
             }
-            Poll::Pending if self.expired(cx) => Poll::Ready(Err(timed_out())),
-            Poll::Pending => Poll::Pending,
+            Poll::Pending => {
+                let expired = self.opening.as_mut().is_some_and(|sleep| sleep.as_mut().poll(cx).is_ready());
+                if expired { Poll::Ready(Err(timed_out())) } else { Poll::Pending }
+            }
         }
     }
 }
 
 impl<C: AsyncWrite + Unpin> Guarded<C> {
     fn track(&mut self, cx: &mut Context<'_>, r: Poll<io::Result<usize>>) -> Poll<io::Result<usize>> {
+        let Some(limit) = self.write_stall else { return r };
         match r {
-            Poll::Ready(Ok(n)) if n > 0 => {
-                if self.idle.is_some() {
-                    self.progressed();
-                }
-                Poll::Ready(Ok(n))
+            Poll::Pending => {
+                let sleep = self.stalled.get_or_insert_with(|| Box::pin(tokio::time::sleep(limit)));
+                if sleep.as_mut().poll(cx).is_ready() { Poll::Ready(Err(timed_out())) } else { Poll::Pending }
             }
-            Poll::Pending if self.expired(cx) => Poll::Ready(Err(timed_out())),
-            r => r,
+            r => {
+                self.stalled = None;
+                r
+            }
         }
     }
 }

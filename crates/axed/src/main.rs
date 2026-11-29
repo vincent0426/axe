@@ -91,7 +91,8 @@ struct Args {
     /// Bound on graceful shutdown.
     #[arg(long, default_value = "10s", value_parser = humantime::parse_duration)]
     shutdown_timeout: Duration,
-    /// Close idle HTTP keep-alive connections after this long.
+    /// Close REST connections that wait this long for a request, have
+    /// writes stuck this long, or stall an upload this long.
     #[arg(long, default_value = "60s", value_parser = humantime::parse_duration)]
     http_idle_timeout: Duration,
     /// Largest stdout/stderr chunk read from a process. 0 selects 64 KiB.
@@ -238,6 +239,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 args.metadata_env_prefix
             },
+            idle_timeout: args.http_idle_timeout,
         },
         shutdown: shutdown_rx.clone(),
         watches: watching::WatchSlots::new(64),
@@ -278,7 +280,6 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             rest_listener,
             Arc::clone(&daemon),
             token,
-            args.http_idle_timeout,
             limit,
             wait_for(shutdown_rx),
         )))

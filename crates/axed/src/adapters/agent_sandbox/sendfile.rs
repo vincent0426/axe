@@ -9,15 +9,12 @@
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, IoSlice};
-use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use axum::body::Body;
-use axum::extract::connect_info::Connected;
-use axum::serve::IncomingStream;
 use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncWrite, Interest, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
@@ -45,12 +42,6 @@ struct Region {
 #[derive(Clone, Default)]
 pub struct Regions(Arc<Mutex<VecDeque<Region>>>);
 
-impl Connected<IncomingStream<'_, Listener>> for Regions {
-    fn connect_info(stream: IncomingStream<'_, Listener>) -> Self {
-        stream.io().get_ref().regions.clone()
-    }
-}
-
 /// A body of `len` bytes of `file` from `start`. Only for an HTTP/1 response
 /// on the connection that owns `regions`.
 pub fn body(regions: Regions, file: File, start: u64, len: u64) -> Body {
@@ -74,22 +65,29 @@ pub fn body(regions: Regions, file: File, start: u64, len: u64) -> Body {
 pub struct Listener {
     pub tcp: TcpListener,
     pub limit: ConnectionLimit,
-    pub idle_timeout: Duration,
+    pub idle: Duration,
 }
 
-impl axum::serve::Listener for Listener {
-    type Io = Guarded<Conn>;
-    type Addr = SocketAddr;
-
-    async fn accept(&mut self) -> (Guarded<Conn>, SocketAddr) {
-        let slot = self.limit.acquire().await;
-        let (tcp, addr) = axum::serve::Listener::accept(&mut self.tcp).await;
-        drop(tcp.set_nodelay(true));
-        (Guarded::new(Conn { tcp, regions: Regions::default() }, slot, Timeout::Idle(self.idle_timeout)), addr)
-    }
-
-    fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.tcp.local_addr()
+impl Listener {
+    /// The next connection and the regions its download bodies record into.
+    pub async fn accept(&self) -> (Guarded<Conn>, Regions) {
+        loop {
+            let slot = self.limit.acquire().await;
+            match self.tcp.accept().await {
+                Ok((tcp, _)) => {
+                    drop(tcp.set_nodelay(true));
+                    let regions = Regions::default();
+                    let conn = Conn { tcp, regions: regions.clone() };
+                    return (Guarded::new(conn, slot, Timeout::Http(self.idle)), regions);
+                }
+                Err(e) => {
+                    tracing::debug!(error = %e, "accept failed");
+                    if matches!(e.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                }
+            }
+        }
     }
 }
 

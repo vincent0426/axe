@@ -147,6 +147,7 @@ dependencies = [
  "hex",
  "httpdate",
  "humantime",
+ "hyper",
  "hyper-util",
  "libc",
  "prost-types",
