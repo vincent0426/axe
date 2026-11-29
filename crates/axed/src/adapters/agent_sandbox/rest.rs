@@ -17,7 +17,6 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::any;
 use futures::{Stream, StreamExt, TryStreamExt};
 use serde::Serialize;
-use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 
 use super::sendfile;
@@ -468,6 +467,15 @@ async fn upload_body(req: Request, stall: Option<Duration>) -> Result<BodyStream
     })))
 }
 
+/// Writes an upload chunk before the next is read. hyper reads the next
+/// chunk into the same buffer only once this one is dropped; holding chunks
+/// across a hand-off to the blocking pool made every read allocate afresh,
+/// which musl serves straight from the kernel: about 2,900 page faults and a
+/// half again as long per 64 MiB upload.
+fn write_chunk(file: &mut std::fs::File, chunk: &[u8]) -> std::io::Result<()> {
+    tokio::task::block_in_place(|| std::io::Write::write_all(file, chunk))
+}
+
 async fn within<F: std::future::Future>(
     limit: Option<Duration>,
     f: F,
@@ -590,24 +598,19 @@ async fn put_file(d: Arc<Daemon>, req: Request) -> ApiResult {
 
     let mut body = upload_body(req, d.agent_sandbox.idle_timeout).await?;
     if append && !create_only {
-        let file = blocking(&d.root, move |root| root.append(&path, mode)).await?;
-        let mut file = tokio::fs::File::from_std(file);
+        let mut file = blocking(&d.root, move |root| root.append(&path, mode)).await?;
         while let Some(chunk) = body.next().await {
             let chunk = chunk.map_err(|e| ApiError::bad(format!("read body: {e}")))?;
-            file.write_all(&chunk).await.map_err(|e| Error::io("append", e))?;
+            write_chunk(&mut file, &chunk).map_err(|e| Error::io("append", e))?;
         }
-        file.flush().await.map_err(|e| Error::io("append", e))?;
         return Ok(StatusCode::NO_CONTENT.into_response());
     }
     let write_mode = if create_only { WriteMode::CreateOnly } else { WriteMode::Replace };
     let mut pending = blocking(&d.root, move |root| root.create(&path, mode, write_mode)).await?;
-    let mut file = tokio::fs::File::from_std(pending.file().try_clone().map_err(|e| Error::io("dup", e))?);
     while let Some(chunk) = body.next().await {
         let chunk = chunk.map_err(|e| ApiError::bad(format!("read body: {e}")))?;
-        file.write_all(&chunk).await.map_err(|e| Error::io("write", e))?;
+        write_chunk(pending.file(), &chunk).map_err(|e| Error::io("write", e))?;
     }
-    file.flush().await.map_err(|e| Error::io("write", e))?;
-    drop(file);
     blocking(&d.root, move |_| pending.commit()).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
