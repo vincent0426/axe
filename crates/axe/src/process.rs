@@ -121,12 +121,15 @@ pub struct Process {
     id: ProcessId,
     handle: String,
     pid: i32,
-    pidfd: Option<OwnedFd>,
+    /// Released at exit, with the terminal: a finished record kept for
+    /// reattach holds no descriptors.
+    pidfd: std::sync::Mutex<Option<OwnedFd>>,
     command: Command,
     started_at: SystemTime,
     output: Arc<OutputLog>,
     stdin: AsyncMutex<StdinState>,
-    pty: Option<Arc<AsyncFd<OwnedFd>>>,
+    pty: std::sync::Mutex<Option<Arc<AsyncFd<OwnedFd>>>>,
+    terminal: bool,
     status: watch::Receiver<Status>,
     pub(crate) cgroup: Option<crate::cgroup::Cgroup>,
 }
@@ -166,7 +169,7 @@ impl Process {
     }
 
     pub fn has_pty(&self) -> bool {
-        self.pty.is_some()
+        self.terminal
     }
 
     pub fn status(&self) -> Status {
@@ -250,7 +253,8 @@ impl Process {
     }
 
     pub fn resize(&self, size: WinSize) -> Result<()> {
-        let master = match (&self.pty, self.status()) {
+        let pty = self.pty.lock().unwrap_or_else(|e| e.into_inner());
+        let master = match (pty.as_ref(), self.status()) {
             (Some(master), Status::Running) => master,
             _ => {
                 return Err(Error::FailedPrecondition(format!(
@@ -270,7 +274,7 @@ impl Process {
             return Ok(());
         }
         let rc = if leader_only {
-            match &self.pidfd {
+            match self.pidfd.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                 // SAFETY: pidfd_send_signal with a null siginfo.
                 Some(fd) => unsafe {
                     libc::syscall(libc::SYS_pidfd_send_signal, fd.as_raw_fd(), signal, std::ptr::null::<u8>(), 0) as i32
@@ -437,12 +441,13 @@ pub(crate) fn launch(
         id,
         handle: crate::lifecycle::random_id(),
         pid,
-        pidfd,
+        pidfd: std::sync::Mutex::new(pidfd),
         command,
         started_at,
         output,
         stdin: AsyncMutex::new(StdinState { sink: stdin, offset: 0 }),
-        pty: pty_master,
+        terminal: pty_master.is_some(),
+        pty: std::sync::Mutex::new(pty_master),
         status: status_rx,
         cgroup,
     });
@@ -630,6 +635,8 @@ async fn monitor(
         oom_killed = stats.oom_killed;
     }
     process.stdin.lock().await.sink.take();
+    process.pidfd.lock().unwrap_or_else(|e| e.into_inner()).take();
+    process.pty.lock().unwrap_or_else(|e| e.into_inner()).take();
     let exit = Exit { status: reaped.status, usage, at: SystemTime::now(), timed_out, oom_killed };
     status.send_replace(Status::Exited(exit));
     log.close();
