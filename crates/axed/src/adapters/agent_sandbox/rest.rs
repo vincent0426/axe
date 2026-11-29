@@ -467,13 +467,29 @@ async fn upload_body(req: Request, stall: Option<Duration>) -> Result<BodyStream
     })))
 }
 
-/// Writes an upload chunk before the next is read. hyper reads the next
-/// chunk into the same buffer only once this one is dropped; holding chunks
-/// across a hand-off to the blocking pool made every read allocate afresh,
-/// which musl serves straight from the kernel: about 2,900 page faults and a
-/// half again as long per 64 MiB upload.
-fn write_chunk(file: &mut std::fs::File, chunk: &[u8]) -> std::io::Result<()> {
-    tokio::task::block_in_place(|| std::io::Write::write_all(file, chunk))
+/// Writes the upload body to `file` on the blocking pool. Each chunk is
+/// copied out and dropped before the write: hyper reads the next chunk while
+/// this one is written, and reuses its read buffer only if the last chunk is
+/// gone. Otherwise every read allocates afresh, which musl maps straight from
+/// the kernel: about 3,000 page faults and half again as long per 64 MiB.
+async fn write_body(file: std::fs::File, body: &mut BodyStream, what: &'static str) -> Result<(), ApiError> {
+    let mut state = Some((file, Vec::new()));
+    while let Some(chunk) = body.next().await {
+        let chunk = chunk.map_err(|e| ApiError::bad(format!("read body: {e}")))?;
+        let (mut file, mut buf) = state.take().expect("restored after every write");
+        buf.clear();
+        buf.extend_from_slice(&chunk);
+        drop(chunk);
+        let (written, f, b) = tokio::task::spawn_blocking(move || {
+            let r = std::io::Write::write_all(&mut file, &buf);
+            (r, file, buf)
+        })
+        .await
+        .map_err(|e| Error::io(what, std::io::Error::other(e)))?;
+        written.map_err(|e| Error::io(what, e))?;
+        state = Some((f, b));
+    }
+    Ok(())
 }
 
 async fn within<F: std::future::Future>(
@@ -598,19 +614,14 @@ async fn put_file(d: Arc<Daemon>, req: Request) -> ApiResult {
 
     let mut body = upload_body(req, d.agent_sandbox.idle_timeout).await?;
     if append && !create_only {
-        let mut file = blocking(&d.root, move |root| root.append(&path, mode)).await?;
-        while let Some(chunk) = body.next().await {
-            let chunk = chunk.map_err(|e| ApiError::bad(format!("read body: {e}")))?;
-            write_chunk(&mut file, &chunk).map_err(|e| Error::io("append", e))?;
-        }
+        let file = blocking(&d.root, move |root| root.append(&path, mode)).await?;
+        write_body(file, &mut body, "append").await?;
         return Ok(StatusCode::NO_CONTENT.into_response());
     }
     let write_mode = if create_only { WriteMode::CreateOnly } else { WriteMode::Replace };
     let mut pending = blocking(&d.root, move |root| root.create(&path, mode, write_mode)).await?;
-    while let Some(chunk) = body.next().await {
-        let chunk = chunk.map_err(|e| ApiError::bad(format!("read body: {e}")))?;
-        write_chunk(pending.file(), &chunk).map_err(|e| Error::io("write", e))?;
-    }
+    let file = pending.file().try_clone().map_err(|e| Error::io("dup", e))?;
+    write_body(file, &mut body, "write").await?;
     blocking(&d.root, move |_| pending.commit()).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
