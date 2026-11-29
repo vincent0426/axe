@@ -855,9 +855,18 @@ fn copy_entry(from: &OwnedFd, from_name: &OsStr, to: &OwnedFd, to_name: &OsStr) 
     let perm = st.st_mode & 0o7777;
     match FileType::from_raw_mode(st.st_mode) {
         FileType::RegularFile => {
-            let src =
-                rustix::fs::openat(from, from_name, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())
-                    .map_err(|e| errno("open source", e))?;
+            // Non-blocking and rechecked: the entry may have been swapped for a FIFO since the stat.
+            let src = rustix::fs::openat(
+                from,
+                from_name,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+                Mode::empty(),
+            )
+            .map_err(|e| errno("open source", e))?;
+            let st = rustix::fs::fstat(&src).map_err(|e| errno("stat", e))?;
+            if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+                return Err(Error::InvalidArgument("unsupported file type".into()));
+            }
             let to_dup = to.try_clone().map_err(|e| Error::io("dup", e))?;
             let mut w = PendingWrite::start(to_dup, to_name.to_os_string(), perm, WriteMode::Replace)?;
             io::copy(&mut File::from(src), w.file()).map_err(|e| Error::io("copy", e))?;

@@ -301,3 +301,34 @@ fn timestamps_before_the_epoch_and_after_year_9999_are_reported() {
     }
     assert_eq!(sb.root.list("", Some(1), 10).unwrap().len(), 2);
 }
+
+#[test]
+fn copy_never_blocks_on_a_file_swapped_for_a_fifo() {
+    let sb = Arc::new(Sandbox::new());
+    let stop = Arc::new(AtomicBool::new(false));
+    let swapper = {
+        let (sb, stop) = (sb.clone(), stop.clone());
+        std::thread::spawn(move || {
+            let fifo = CString::new(sb.host("fifo").into_os_string().into_vec()).unwrap();
+            while !stop.load(Ordering::Relaxed) {
+                std::fs::write(sb.host("file"), "x").unwrap();
+                std::fs::rename(sb.host("file"), sb.host("src")).unwrap();
+                // SAFETY: `fifo` is a valid NUL-terminated path.
+                assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o644) }, 0);
+                std::fs::rename(sb.host("fifo"), sb.host("src")).unwrap();
+            }
+        })
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let copier = sb.clone();
+    std::thread::spawn(move || {
+        for _ in 0..2000 {
+            let _ = copier.root.transfer("src", "dst", Transfer::Copy, true);
+        }
+        tx.send(()).unwrap();
+    });
+    let done = rx.recv_timeout(Duration::from_secs(20));
+    stop.store(true, Ordering::Relaxed);
+    done.expect("copy blocked opening a FIFO");
+    swapper.join().unwrap();
+}
