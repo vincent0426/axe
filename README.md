@@ -15,6 +15,22 @@ AXE runs inside an already-isolated environment, such as a container, a gVisor o
 - **Whole-tree limits and accounting.** With a delegated cgroup v2 subtree, every process gets its own cgroup for `cgroup.kill`, memory, CPU and task limits, and CPU and peak-memory accounting. Without one, AXE falls back to process groups and rlimits.
 - **A bounded daemon.** Unary `Execute` caps buffered output, and idle processes hold no output buffers.
 
+## Measured against sandboxd
+
+[bench/RESULTS.md](bench/RESULTS.md) compares axed with upstream sandboxd, both as production builds in identical pinned containers. Each figure is the median of 7 alternating runs, and every result was verified:
+
+| | axed | sandboxd |
+| --- | --- | --- |
+| Idle memory (RSS) | 3.15 MiB | 31.0 MiB |
+| Memory per tracked process | 21.8 KiB | 69.4 KiB |
+| Startup to healthy | 16.9 ms | 156 ms |
+| Unary `Execute` p50 | 0.36 ms | 0.57 ms |
+| Daemon CPU per `Execute` | 150 µs | 340 µs |
+| Daemon CPU per GiB streamed | 0.65 s | 2.04 s |
+| Binary size | 3.7 MB | 37.9 MB |
+
+The upstream Go and Python SDKs pass their full conformance suites against axed unmodified (`conformance/`).
+
 [docs/design.md](docs/design.md) explains these decisions and what AXE leaves out on purpose. [docs/compatibility.md](docs/compatibility.md) lists every intentional difference from sandboxd.
 
 ## Layout
@@ -78,6 +94,8 @@ axed binds `0.0.0.0` by default, like sandboxd, and does not terminate TLS. Rest
 ```sh
 scripts/dev cargo test --workspace     # Linux container via Docker
 conformance/run-go.sh                  # upstream Go SDK against a live axed
+conformance/run-python.sh              # upstream Python SDK against a live axed
+bench/run.sh                           # comparative benchmark against sandboxd
 ```
 
 ## License
