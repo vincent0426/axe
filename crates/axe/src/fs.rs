@@ -279,35 +279,36 @@ impl Root {
     /// target's metadata and never descended into; broken or escaping ones
     /// are omitted.
     pub fn list(&self, request: &str, max_depth: Option<usize>, max_entries: usize) -> Result<Vec<Entry>> {
+        struct Level {
+            id: (u64, u64),
+            names: std::vec::IntoIter<OsString>,
+            prefix: String,
+        }
+        let sorted_names = |dir: &OwnedFd| -> Result<_> {
+            let mut names = read_dir_names(dir)?;
+            names.sort();
+            Ok(names.into_iter())
+        };
         let loc = self.locate(request, Final::Follow, false)?;
-        let dir = open_dir(&loc)?;
+        let mut dir = open_dir(&loc)?;
         let mut out = Vec::new();
-        let base = request.trim_end_matches('/').to_string();
-        let capped = max_depth != Some(1);
-        self.list_into(&dir, &base, "", 1, max_depth, capped.then_some(max_entries), &mut out)?;
-        Ok(out)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn list_into(
-        &self,
-        dir: &OwnedFd,
-        base: &str,
-        prefix: &str,
-        depth: usize,
-        max_depth: Option<usize>,
-        cap: Option<usize>,
-        out: &mut Vec<Entry>,
-    ) -> Result<()> {
-        let mut names = read_dir_names(dir)?;
-        names.sort();
-        for name in names {
-            let rel = if prefix.is_empty() {
+        let base = request.trim_end_matches('/');
+        let cap = (max_depth != Some(1)).then_some(max_entries);
+        let mut stack = vec![Level { id: dir_identity(&dir)?, names: sorted_names(&dir)?, prefix: String::new() }];
+        while let Some(level) = stack.last_mut() {
+            let Some(name) = level.names.next() else {
+                stack.pop();
+                if let Some(parent) = stack.last() {
+                    dir = reopen_parent(&dir, parent.id)?;
+                }
+                continue;
+            };
+            let rel = if level.prefix.is_empty() {
                 name.to_string_lossy().into_owned()
             } else {
-                format!("{prefix}/{}", name.to_string_lossy())
+                format!("{}/{}", level.prefix, name.to_string_lossy())
             };
-            let Ok(st) = rustix::fs::statat(dir, &name, AtFlags::SYMLINK_NOFOLLOW) else { continue };
+            let Ok(st) = rustix::fs::statat(&dir, &name, AtFlags::SYMLINK_NOFOLLOW) else { continue };
             let (st, symlink) = match FileType::from_raw_mode(st.st_mode) {
                 FileType::Symlink => match self.stat_path(&format!("{base}/{rel}")) {
                     Some(target) => (target, true),
@@ -317,27 +318,21 @@ impl Root {
             };
             if cap.is_some_and(|c| out.len() >= c) {
                 return Err(Error::InvalidArgument(format!(
-                    "listing exceeds {} entries; lower max_depth or list a subdirectory",
-                    cap.unwrap_or_default()
+                    "listing exceeds {max_entries} entries; lower max_depth or list a subdirectory"
                 )));
             }
             let e = entry(rel.clone(), &st);
-            let descend = e.kind == Kind::Directory && !symlink && max_depth.is_none_or(|m| depth < m);
+            let descend = e.kind == Kind::Directory && !symlink && max_depth.is_none_or(|m| stack.len() < m);
             out.push(e);
             if descend {
-                let Ok(child) = rustix::fs::openat(
-                    dir,
-                    &name,
-                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                    Mode::empty(),
-                ) else {
-                    continue;
-                };
-                self.list_into(&child, base, &rel, depth + 1, max_depth, cap, out)?;
+                let Ok(child) = open_subdir(&dir, &name) else { continue };
+                stack.push(Level { id: dir_identity(&child)?, names: sorted_names(&child)?, prefix: rel });
+                dir = child;
             }
         }
-        Ok(())
+        Ok(out)
     }
+
 
     fn stat_path(&self, request: &str) -> Option<rustix::fs::Stat> {
         let loc = self.locate(request, Final::Follow, false).ok()?;
@@ -852,7 +847,71 @@ fn create_named_temp(dir: &OwnedFd) -> Result<(OsString, OwnedFd)> {
 
 fn copy_entry(from: &OwnedFd, from_name: &OsStr, to: &OwnedFd, to_name: &OsStr) -> Result<()> {
     let st = rustix::fs::statat(from, from_name, AtFlags::SYMLINK_NOFOLLOW).map_err(|e| errno("stat", e))?;
-    let perm = st.st_mode & 0o7777;
+    if FileType::from_raw_mode(st.st_mode) != FileType::Directory {
+        return copy_leaf(from, from_name, &st, to, to_name);
+    }
+    let temp = temp_name();
+    rustix::fs::mkdirat(to, &temp, Mode::from_raw_mode(0o700)).map_err(|e| errno("mkdir", e))?;
+    let result = copy_tree(from, from_name, to, &temp, st.st_mode & 0o7777)
+        .and_then(|()| rustix::fs::renameat(to, &temp, to, to_name).map_err(|e| errno("rename", e)));
+    if result.is_err() {
+        let _ = remove_tree(to, &temp);
+    }
+    result
+}
+
+/// Copies directory `from/from_name` into the empty directory
+/// `to/to_name`, then gives that `perm`.
+fn copy_tree(from: &OwnedFd, from_name: &OsStr, to: &OwnedFd, to_name: &OsStr, perm: u32) -> Result<()> {
+    struct Level {
+        names: std::vec::IntoIter<OsString>,
+        src: (u64, u64),
+        dst: (u64, u64),
+        perm: u32,
+    }
+    let mut src = open_subdir(from, from_name).map_err(|e| errno("open source", e))?;
+    let mut dst = open_subdir(to, to_name).map_err(|e| errno("open destination", e))?;
+    let mut stack = vec![Level {
+        names: read_dir_names(&src)?.into_iter(),
+        src: dir_identity(&src)?,
+        dst: dir_identity(&dst)?,
+        perm,
+    }];
+    while let Some(level) = stack.last_mut() {
+        let Some(name) = level.names.next() else {
+            let perm = Mode::from_raw_mode(level.perm);
+            stack.pop();
+            let Some(parent) = stack.last() else {
+                return rustix::fs::fchmod(&dst, perm).map_err(|e| errno("chmod", e));
+            };
+            src = reopen_parent(&src, parent.src)?;
+            // Leave before the chmod, which may revoke the search permission `..` needs.
+            let up = reopen_parent(&dst, parent.dst)?;
+            let done = std::mem::replace(&mut dst, up);
+            rustix::fs::fchmod(&done, perm).map_err(|e| errno("chmod", e))?;
+            continue;
+        };
+        let st = rustix::fs::statat(&src, &name, AtFlags::SYMLINK_NOFOLLOW).map_err(|e| errno("stat", e))?;
+        if FileType::from_raw_mode(st.st_mode) != FileType::Directory {
+            copy_leaf(&src, &name, &st, &dst, &name)?;
+            continue;
+        }
+        rustix::fs::mkdirat(&dst, &name, Mode::from_raw_mode(0o700)).map_err(|e| errno("mkdir", e))?;
+        let child_src = open_subdir(&src, &name).map_err(|e| errno("open source", e))?;
+        let child_dst = open_subdir(&dst, &name).map_err(|e| errno("open destination", e))?;
+        stack.push(Level {
+            names: read_dir_names(&child_src)?.into_iter(),
+            src: dir_identity(&child_src)?,
+            dst: dir_identity(&child_dst)?,
+            perm: st.st_mode & 0o7777,
+        });
+        (src, dst) = (child_src, child_dst);
+    }
+    Ok(())
+}
+
+/// Copies a non-directory whose `lstat` is `st`.
+fn copy_leaf(from: &OwnedFd, from_name: &OsStr, st: &rustix::fs::Stat, to: &OwnedFd, to_name: &OsStr) -> Result<()> {
     match FileType::from_raw_mode(st.st_mode) {
         FileType::RegularFile => {
             // Non-blocking and rechecked: the entry may have been swapped for a FIFO since the stat.
@@ -868,7 +927,7 @@ fn copy_entry(from: &OwnedFd, from_name: &OsStr, to: &OwnedFd, to_name: &OsStr) 
                 return Err(Error::InvalidArgument("unsupported file type".into()));
             }
             let to_dup = to.try_clone().map_err(|e| Error::io("dup", e))?;
-            let mut w = PendingWrite::start(to_dup, to_name.to_os_string(), perm, WriteMode::Replace)?;
+            let mut w = PendingWrite::start(to_dup, to_name.to_os_string(), st.st_mode & 0o7777, WriteMode::Replace)?;
             io::copy(&mut File::from(src), w.file()).map_err(|e| Error::io("copy", e))?;
             w.commit()
         }
@@ -878,46 +937,12 @@ fn copy_entry(from: &OwnedFd, from_name: &OsStr, to: &OwnedFd, to_name: &OsStr) 
             rustix::fs::symlinkat(target.as_c_str(), to, &temp).map_err(|e| errno("symlink", e))?;
             rename_into_place(to, &temp, to_name)
         }
-        FileType::Directory => {
-            let temp = temp_name();
-            rustix::fs::mkdirat(to, &temp, Mode::from_raw_mode(0o700)).map_err(|e| errno("mkdir", e))?;
-            let result = (|| {
-                let src = rustix::fs::openat(
-                    from,
-                    from_name,
-                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                    Mode::empty(),
-                )
-                .map_err(|e| errno("open source", e))?;
-                let dst = rustix::fs::openat(
-                    to,
-                    &temp,
-                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                    Mode::empty(),
-                )
-                .map_err(|e| errno("open destination", e))?;
-                for name in read_dir_names(&src)? {
-                    copy_entry(&src, &name, &dst, &name)?;
-                }
-                rustix::fs::fchmod(&dst, Mode::from_raw_mode(perm)).map_err(|e| errno("chmod", e))?;
-                rustix::fs::renameat(to, &temp, to, to_name).map_err(|e| errno("rename", e))
-            })();
-            if result.is_err() {
-                let _ = remove_tree(to, &temp);
-            }
-            result
-        }
         _ => Err(Error::InvalidArgument("unsupported file type".into())),
     }
 }
 
 fn remove_tree(parent: &OwnedFd, name: &OsStr) -> Result<()> {
-    match rustix::fs::openat(
-        parent,
-        name,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    ) {
+    match open_subdir(parent, name) {
         Ok(dir) => clear_dir(&dir)?,
         Err(Errno::NOTDIR | Errno::LOOP) => {
             return rustix::fs::unlinkat(parent, name, AtFlags::empty()).map_err(|e| errno("remove", e));
@@ -931,16 +956,57 @@ fn remove_tree(parent: &OwnedFd, name: &OsStr) -> Result<()> {
     }
 }
 
-fn clear_dir(dir: &OwnedFd) -> Result<()> {
-    for name in read_dir_names(dir)? {
-        match rustix::fs::unlinkat(dir, &name, AtFlags::empty()) {
+fn clear_dir(top: &OwnedFd) -> Result<()> {
+    // Each level: the directory's identity, its unvisited names, and its name in its parent.
+    let mut dir = top.try_clone().map_err(|e| Error::io("dup", e))?;
+    let mut stack = vec![(dir_identity(&dir)?, read_dir_names(&dir)?.into_iter(), OsString::new())];
+    while let Some((_, names, _)) = stack.last_mut() {
+        let Some(name) = names.next() else {
+            let (_, _, name) = stack.pop().expect("non-empty");
+            let Some((parent, _, _)) = stack.last() else { break };
+            dir = reopen_parent(&dir, *parent)?;
+            match rustix::fs::unlinkat(&dir, &name, AtFlags::REMOVEDIR) {
+                Ok(()) | Err(Errno::NOENT) => {}
+                Err(e) => return Err(errno("remove directory", e)),
+            }
+            continue;
+        };
+        match rustix::fs::unlinkat(&dir, &name, AtFlags::empty()) {
             Ok(()) | Err(Errno::NOENT) => {}
-            Err(Errno::ISDIR) => remove_tree(dir, &name)?,
+            Err(Errno::ISDIR) => match open_subdir(&dir, &name) {
+                Ok(child) => {
+                    stack.push((dir_identity(&child)?, read_dir_names(&child)?.into_iter(), name));
+                    dir = child;
+                }
+                Err(Errno::NOTDIR | Errno::LOOP) => {
+                    rustix::fs::unlinkat(&dir, &name, AtFlags::empty()).map_err(|e| errno("remove", e))?;
+                }
+                Err(Errno::NOENT) => {}
+                Err(e) => return Err(errno("open directory", e)),
+            },
             Err(e) => return Err(errno("remove", e)),
         }
     }
     Ok(())
 }
+
+fn open_subdir(dir: &OwnedFd, name: &OsStr) -> rustix::io::Result<OwnedFd> {
+    rustix::fs::openat(dir, name, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())
+}
+
+/// Walks keep only the current directory open, so depth is not bounded by
+/// descriptors, and climb back through `..`. That is checked against the
+/// identity recorded on the way down: a subtree moved mid-walk must not
+/// steer the walk elsewhere, including out of the root.
+fn reopen_parent(dir: &OwnedFd, expected: (u64, u64)) -> Result<OwnedFd> {
+    let parent = rustix::fs::openat(dir, "..", OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())
+        .map_err(|e| errno("open parent", e))?;
+    if dir_identity(&parent)? != expected {
+        return Err(Error::Conflict("directory was moved during the operation".into()));
+    }
+    Ok(parent)
+}
+
 
 fn read_dir_names(dir: &OwnedFd) -> Result<Vec<OsString>> {
     let fd = rustix::fs::openat(dir, ".", OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())

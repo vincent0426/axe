@@ -302,6 +302,35 @@ fn timestamps_before_the_epoch_and_after_year_9999_are_reported() {
     assert_eq!(sb.root.list("", Some(1), 10).unwrap().len(), 2);
 }
 
+/// Builds `depth` nested `d` directories under `base` with a file at the
+/// bottom, walking by descriptor since the full path exceeds `PATH_MAX`.
+fn deep_tree(base: &Path, depth: usize) {
+    let mut dir: OwnedFd = std::fs::File::open(base).unwrap().into();
+    for _ in 0..depth {
+        mkdirat(&dir, "d", Mode::from_raw_mode(0o755)).unwrap();
+        dir = openat(&dir, "d", OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty()).unwrap();
+    }
+    openat(&dir, "f", OFlags::WRONLY | OFlags::CREATE, Mode::from_raw_mode(0o644)).unwrap();
+}
+
+#[test]
+fn deep_trees_are_listed_copied_and_removed() {
+    const DEPTH: usize = 3000;
+    let sb = Sandbox::new();
+    deep_tree(sb.root.path(), DEPTH);
+
+    let listed = sb.root.list("", None, usize::MAX).unwrap();
+    assert_eq!(listed.len(), DEPTH + 1);
+    assert_eq!(listed.last().unwrap().kind, Kind::File);
+
+    sb.root.transfer("d", "copy", Transfer::Copy, false).unwrap();
+    assert_eq!(sb.root.list("copy", None, usize::MAX).unwrap().len(), DEPTH);
+
+    sb.root.remove("d", true).unwrap();
+    sb.root.remove("/", true).unwrap();
+    assert_eq!(std::fs::read_dir(sb.root.path()).unwrap().count(), 0);
+}
+
 #[test]
 fn copy_never_blocks_on_a_file_swapped_for_a_fifo() {
     let sb = Arc::new(Sandbox::new());
