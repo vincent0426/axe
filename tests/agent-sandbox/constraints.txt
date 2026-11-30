@@ -1,0 +1,43 @@
+# Every dependency of the Python suite, pinned. To update, install as
+# python.sh does without PIP_CONSTRAINT and run
+# `pip freeze --exclude k8s-agent-sandbox`.
+aiohttp==3.14.5
+aiohttp-retry==2.9.1
+aiosignal==1.4.0
+annotated-types==0.8.0
+anyio==4.16.0
+attrs==26.1.0
+certifi==2026.11.20
+charset-normalizer==3.5.3
+durationpy==0.12
+frozenlist==1.8.0
+grpcio==1.85.4
+h11==0.16.0
+httpcore==1.0.9
+httpx==0.29.0
+idna==3.20
+iniconfig==2.3.1
+kubernetes==37.0.3
+kubernetes_asyncio==36.1.0
+multidict==7.2.1
+oauthlib==4.0.1
+packaging==26.4
+pluggy==1.7.0
+prometheus_client==0.26.0
+propcache==0.5.4
+protobuf==7.36.2
+pydantic==2.14.4
+pydantic_core==2.50.5
+Pygments==2.21.0
+pytest==9.2.0
+python-dateutil==4.0.0
+PyYAML==6.0.4
+requests==2.34.2
+requests-oauthlib==2.0.0
+six==1.17.0
+typing-inspection==0.4.5
+typing_extensions==4.16.0
+tzdata==2026.6
+urllib3==2.8.0
+websocket-client==1.9.2
+yarl==1.25.1
