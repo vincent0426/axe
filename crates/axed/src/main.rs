@@ -13,6 +13,7 @@ mod exec;
 mod fileio;
 mod listen;
 mod native;
+mod policy;
 mod timefmt;
 mod watching;
 
@@ -23,7 +24,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use axe::fs::Root;
-use axe::{Config, Limits, Supervisor};
+use axe::{Config, Limits, Supervisor, User};
 use axe_proto::axe::v1::files_server::FilesServer;
 use axe_proto::axe::v1::processes_server::ProcessesServer;
 use axe_proto::axe::v1::system_server::SystemServer;
@@ -119,6 +120,33 @@ struct Args {
     /// Most processes tracked at once, running or finished.
     #[arg(long, default_value_t = 1024)]
     max_processes: usize,
+    /// oom_score_adj each supervised process sets for itself before it
+    /// execs, so the kernel's OOM killer picks it before axed.
+    #[arg(long, default_value_t = 500, allow_negative_numbers = true, value_parser = clap::value_parser!(i32).range(-1000..=1000))]
+    child_oom_score_adj: i32,
+    /// User to run processes as when a request names none: a name, uid
+    /// or uid:gid. Checked at startup.
+    #[arg(long, value_name = "USER")]
+    default_user: Option<String>,
+    /// Timeout for a process whose request sets none. Off by default.
+    #[arg(long, value_name = "DURATION", value_parser = flags::duration)]
+    default_timeout: Option<Duration>,
+    /// Memory limit for a process whose request sets none. Off by default.
+    #[arg(long, value_name = "SIZE", value_parser = size::parse)]
+    default_memory: Option<u64>,
+    /// Task limit for a process whose request sets none. Off by default.
+    #[arg(long, value_name = "N")]
+    default_max_tasks: Option<u32>,
+    /// Longest timeout a request may set; a request asking for more fails.
+    /// Also the timeout of a request that sets none, without
+    /// --default-timeout.
+    #[arg(long, value_name = "DURATION", value_parser = flags::duration)]
+    max_timeout: Option<Duration>,
+    /// Largest memory limit a request may set; a request asking for more
+    /// fails. Also the limit of a request that sets none, without
+    /// --default-memory.
+    #[arg(long, value_name = "SIZE", value_parser = size::parse)]
+    max_memory: Option<u64>,
     /// Log format. Defaults to json, or text under --zap-devel or
     /// --zap-encoder=console.
     #[arg(long, value_enum)]
@@ -145,15 +173,38 @@ pub struct Daemon {
     pub watches: watching::WatchSlots,
     /// The soft descriptor limit axed started with, if it raised it.
     pub original_open_files: Option<u64>,
+    pub policy: policy::Policy,
+    /// `--default-user`, resolved.
+    pub default_user: Option<User>,
+    /// Provider protocols served next to axe.v1.
+    pub adapters: Vec<&'static str>,
 }
 
 impl Daemon {
-    /// `limits` for a supervised process, which starts with the soft
-    /// descriptor limit axed started with unless the request sets one.
-    pub fn child_limits(&self, limits: Limits) -> Limits {
-        Limits { open_files_soft: self.original_open_files, ..limits }
+    /// The limits a supervised process gets for `requested`: the daemon's
+    /// policy applied, and the soft descriptor limit axed started with
+    /// unless the request sets one.
+    pub fn child_limits(&self, requested: Limits) -> Result<Limits, axe::Error> {
+        let limits = self.policy.apply(requested)?;
+        Ok(Limits { open_files_soft: self.original_open_files, ..limits })
+    }
+
+    /// The user to run as: `spec` resolved, or `--default-user` when the
+    /// request names none.
+    pub async fn user(&self, spec: String) -> Result<Option<User>, tonic::Status> {
+        if spec.is_empty() {
+            return Ok(self.default_user);
+        }
+        exec::user(spec).await
     }
 }
+
+/// How far below the kernel's default axed puts its own oom_score_adj when
+/// it may (`CAP_SYS_RESOURCE`).
+const OWN_OOM_SCORE_ADJ: i32 = -900;
+
+/// Memory set aside for axed with `memory.min` on its own cgroup leaf.
+const MEMORY_RESERVE: u64 = 16 << 20;
 
 #[allow(clippy::expect_used, reason = "startup invariants: the runtime builder and a select arm guarded by is_some")]
 fn main() {
@@ -205,6 +256,23 @@ async fn run(args: Args, original_open_files: Option<u64>) -> Result<Instant, Bo
         return Err(format!("--grpc-port and --rest-port must differ (both {})", args.grpc_port).into());
     }
     let token = auth::Token::from_args(args.auth_token_sha256.as_deref(), args.auth_token_file.as_deref())?;
+    let policy = policy::Policy {
+        defaults: Limits {
+            timeout: args.default_timeout.filter(|d| !d.is_zero()),
+            memory_bytes: args.default_memory.filter(|m| *m > 0),
+            max_tasks: args.default_max_tasks.filter(|t| *t > 0),
+            ..Limits::default()
+        },
+        max_timeout: args.max_timeout.filter(|d| !d.is_zero()),
+        max_memory: args.max_memory.filter(|m| *m > 0),
+    }
+    .validated()?;
+    let default_user = args
+        .default_user
+        .as_deref()
+        .map(|spec| User::resolve(spec).map_err(|e| format!("--default-user {spec:?}: {e}")))
+        .transpose()?;
+    protect_self();
 
     let root = Arc::new(Root::new(&args.root_dir).map_err(|e| format!("root dir {}: {e}", args.root_dir.display()))?);
     let lenient_root = Arc::new(root.lenient().map_err(|e| format!("root dir {}: {e}", args.root_dir.display()))?);
@@ -220,6 +288,11 @@ async fn run(args: Args, original_open_files: Option<u64>) -> Result<Instant, Bo
             Err(e) => return Err(format!("cgroups required: {e}").into()),
         },
     };
+    if let Some(cg) = &cgroups
+        && let Err(e) = cg.reserve_memory(MEMORY_RESERVE)
+    {
+        tracing::info!(reason = %e, "no memory reserved for axed in its cgroup");
+    }
     let supervisor = Supervisor::new(
         Config {
             default_retain_bytes: args.retain,
@@ -229,6 +302,7 @@ async fn run(args: Args, original_open_files: Option<u64>) -> Result<Instant, Bo
             max_processes: args.max_processes,
             chunk_size: args.sandboxd.chunk_size(),
             capture_budget_bytes: args.capture_budget,
+            child_oom_score_adj: Some(args.child_oom_score_adj),
             ..Config::default()
         },
         cgroups,
@@ -245,7 +319,16 @@ async fn run(args: Args, original_open_files: Option<u64>) -> Result<Instant, Bo
         shutdown: shutdown_rx.clone(),
         watches: watching::WatchSlots::new(64),
         original_open_files,
+        policy,
+        default_user,
+        adapters: [(args.agent_sandbox, "agent-sandbox"), (args.agent_substrate, "agent-substrate")]
+            .into_iter()
+            .filter_map(|(on, name)| on.then_some(name))
+            .collect(),
     });
+    if let Some(path) = &args.auth_token_file {
+        tokio::spawn(auth::watch_file(token.clone(), path.clone()));
+    }
 
     let listens = if args.listen.is_empty() {
         vec![Listen { endpoint: Endpoint::Tcp(SocketAddr::new(args.listen_host, args.grpc_port)), auth: true }]
@@ -272,13 +355,16 @@ async fn run(args: Args, original_open_files: Option<u64>) -> Result<Instant, Bo
             "no auth token configured: anyone who can reach the TCP ports can run commands; set --auth-token-file or --auth-token-sha256"
         );
     }
+    let (health, health_service) = tonic_health::server::health_reporter();
+    health.set_service_status("", tonic_health::ServingStatus::Serving).await;
     let mut limits = listen::ConnectionLimit::split_rlimit(acceptors.len() + usize::from(rest_listener.is_some()));
     let rest_limit = rest_listener.as_ref().and_then(|_| limits.pop());
     let mut servers = tokio::task::JoinSet::new();
     let mut endpoints = Vec::new();
     for ((l, acceptor), limit) in acceptors.into_iter().zip(limits) {
         let token = if l.auth { token.clone() } else { auth::Token::default() };
-        let router = grpc_router(&daemon, token, args.agent_sandbox, args.agent_substrate)?;
+        let router =
+            grpc_router(&daemon, token, args.agent_sandbox, args.agent_substrate)?.add_service(health_service.clone());
         let incoming = acceptor.incoming(limit, nonzero(args.grpc_idle_timeout));
         servers.spawn(router.serve_with_incoming_shutdown(incoming, wait_for(shutdown_rx.clone())));
         endpoints.push(l.endpoint.to_string());
@@ -337,6 +423,7 @@ async fn run(args: Args, original_open_files: Option<u64>) -> Result<Instant, Bo
         None => tracing::info!("shutting down"),
     }
     daemon.ready.store(false, Ordering::SeqCst);
+    health.set_service_status("", tonic_health::ServingStatus::NotServing).await;
     let deadline = Instant::now() + args.shutdown_timeout;
     let grace = Duration::from_secs(2).min(args.shutdown_timeout);
     if tokio::time::timeout(args.shutdown_timeout, supervisor.shutdown(grace)).await.is_err() {
@@ -418,6 +505,22 @@ fn grpc_router(
         .register_encoded_file_descriptor_set(axe_proto::FILE_DESCRIPTOR_SET)
         .build_v1()?;
     Ok(router.add_service(tonic::service::interceptor::InterceptedService::new(reflection, auth)))
+}
+
+/// Makes axed the OOM killer's last choice where it may: lowering its own
+/// `oom_score_adj` needs `CAP_SYS_RESOURCE`. A platform that already set
+/// it lower is left alone.
+#[allow(clippy::disallowed_methods, reason = "the daemon's own /proc/self file")]
+fn protect_self() {
+    let path = "/proc/self/oom_score_adj";
+    let current = std::fs::read_to_string(path).ok().and_then(|s| s.trim().parse::<i32>().ok());
+    if current.is_some_and(|c| c <= OWN_OOM_SCORE_ADJ) {
+        return;
+    }
+    match std::fs::write(path, OWN_OOM_SCORE_ADJ.to_string()) {
+        Ok(()) => tracing::debug!(oom_score_adj = OWN_OOM_SCORE_ADJ, "lowered axed's own oom_score_adj"),
+        Err(e) => tracing::debug!(error = %e, "kept axed's own oom_score_adj; lowering it needs CAP_SYS_RESOURCE"),
+    }
 }
 
 /// Raises the soft descriptor limit to the hard limit, as Go programs such

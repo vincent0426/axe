@@ -15,7 +15,7 @@ use axe_proto::axe::v1::processes_client::ProcessesClient;
 use axe_proto::axe::v1::system_client::SystemClient;
 use axe_proto::process::v1 as ppb;
 use axe_proto::process::v1::process_service_client::ProcessServiceClient;
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 use hyper_util::rt::TokioIo;
 use tonic::transport::{Channel, Endpoint};
 
@@ -188,7 +188,7 @@ fn spec(script: &str) -> pb::Spec {
 }
 
 fn by_id(id: &str) -> pb::ProcessRef {
-    pb::ProcessRef { r#ref: Some(pb::process_ref::Ref::Id(id.into())) }
+    pb::ProcessRef { r#ref: Some(pb::process_ref::Ref::Id(id.into())), ..Default::default() }
 }
 
 fn output(ev: &pb::ProcessEvent) -> Option<(u64, Vec<u8>)> {
@@ -247,7 +247,10 @@ async fn detached_process_survives_disconnect_and_replays_from_offset() {
     assert_eq!(exit.unwrap().exit_code, 4);
 
     procs.remove(pb::RemoveRequest { process: Some(by_id(&p.id)), kill: false }).await.unwrap();
-    assert_eq!(procs.get(by_id(&p.id)).await.unwrap_err().code(), tonic::Code::NotFound);
+    assert_eq!(
+        procs.get(pb::GetRequest { process: Some(by_id(&p.id)) }).await.unwrap_err().code(),
+        tonic::Code::NotFound
+    );
 }
 
 #[tokio::test]
@@ -401,7 +404,7 @@ async fn spawns_stay_fast_once_finished_records_are_evicted() {
             .await
             .unwrap()
             .into_inner();
-        procs.wait(by_id(&p.id)).await.unwrap();
+        procs.wait(pb::WaitRequest { process: Some(by_id(&p.id)) }).await.unwrap();
     }
     procs.list(pb::ListRequest::default()).await.unwrap();
     let took = started.elapsed();
@@ -533,7 +536,7 @@ async fn lossy_attach_reports_dropped_output() {
         .await
         .unwrap()
         .into_inner();
-    procs.wait(by_id(&p.id)).await.unwrap();
+    procs.wait(pb::WaitRequest { process: Some(by_id(&p.id)) }).await.unwrap();
 
     let mut stream = procs
         .attach(pb::AttachRequest {
@@ -926,6 +929,8 @@ async fn rest_requires_the_token_except_for_health() {
 
     let health = http(port, "GET /v1/health HTTP/1.1\r\n\r\n").await;
     assert!(health.starts_with("HTTP/1.1 200"), "{health}");
+    let readyz = http(port, "GET /readyz HTTP/1.1\r\n\r\n").await;
+    assert!(readyz.starts_with("HTTP/1.1 200"), "{readyz}");
     let bearer = http(port, "GET /v1/metadata HTTP/1.1\r\nAuthorization: Bearer s3cret\r\n\r\n").await;
     assert!(bearer.starts_with("HTTP/1.1 200"), "{bearer}");
     let header = http(port, "GET /v1/metadata HTTP/1.1\r\nX-Sandboxd-Token: s3cret\r\n\r\n").await;
@@ -1034,12 +1039,13 @@ async fn configure_checks_everything_before_recording_the_resume() {
         wall_time: Some(prost_types::Timestamp { seconds: -1, nanos: 0 }),
         entropy: vec![7; 64].into(),
         resumed: true,
+        ..Default::default()
     };
     let err = system.configure(before_1970).await.unwrap_err();
     assert_eq!(err.code(), tonic::Code::InvalidArgument, "{err:?}");
     assert_eq!(system.info(pb::InfoRequest {}).await.unwrap().into_inner().generation, 0);
 
-    let with_entropy = pb::ConfigureRequest { wall_time: None, entropy: vec![7; 64].into(), resumed: true };
+    let with_entropy = pb::ConfigureRequest { entropy: vec![7; 64].into(), resumed: true, ..Default::default() };
     let r = system.configure(with_entropy).await.expect("entropy is best effort").into_inner();
     assert_eq!(r.generation, 1);
     assert_eq!(r.entropy_added, has_capability(CAP_SYS_ADMIN));
@@ -1311,7 +1317,7 @@ async fn a_retried_terminal_write_with_eof_ends_input_once() {
     };
     settle_async("the first cat saw end of input", || async { snapshot().await.contains("one") }).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
-    let now = procs.get(by_id(&p.id)).await.unwrap().into_inner();
+    let now = procs.get(pb::GetRequest { process: Some(by_id(&p.id)) }).await.unwrap().into_inner();
     assert_eq!(now.state, pb::State::Running as i32, "a second end-of-file reached the process");
     assert_eq!(now.stdin_offset, 3);
     assert!(!snapshot().await.contains("two"));
@@ -1364,7 +1370,11 @@ async fn a_blocked_stdin_write_does_not_stall_list_or_get() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!blocked.is_finished(), "the write should be stuck on a full pipe");
     let quick = Duration::from_secs(2);
-    let got = tokio::time::timeout(quick, procs.get(by_id(&p.id))).await.expect("Get stalled").unwrap().into_inner();
+    let got = tokio::time::timeout(quick, procs.get(pb::GetRequest { process: Some(by_id(&p.id)) }))
+        .await
+        .expect("Get stalled")
+        .unwrap()
+        .into_inner();
     assert!(got.stdin_offset > 0 && got.stdin_offset < 1 << 20, "{}", got.stdin_offset);
     let list = tokio::time::timeout(quick, procs.list(pb::ListRequest::default())).await.expect("List stalled");
     assert!(list.unwrap().into_inner().processes.iter().any(|q| q.id == p.id));
@@ -1392,4 +1402,294 @@ async fn substrate_signals_to_exited_processes_are_refused() {
     .await;
     let err = procs.signal_process(signal).await.unwrap_err();
     assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err:?}");
+}
+
+fn start_request(spec: pb::Spec) -> pb::StartRequest {
+    pb::StartRequest { spec: Some(spec), ..Default::default() }
+}
+
+fn reason(s: &tonic::Status) -> String {
+    use tonic_types::StatusExt;
+    s.get_details_error_info().map(|i| i.reason).unwrap_or_default()
+}
+
+async fn get(procs: &mut ProcessesClient<Channel>, id: &str) -> pb::Process {
+    procs.get(pb::GetRequest { process: Some(by_id(id)) }).await.unwrap().into_inner()
+}
+
+async fn wait(procs: &mut ProcessesClient<Channel>, id: &str) -> pb::Process {
+    procs.wait(pb::WaitRequest { process: Some(by_id(id)) }).await.unwrap().into_inner()
+}
+
+fn exit_reason(p: &pb::Process) -> pb::ExitReason {
+    pb::ExitReason::try_from(p.exit.as_ref().expect("exited").reason).unwrap()
+}
+
+/// Info as a client holding `token` would ask for it.
+async fn info_with(d: &Daemon, token: &str) -> Result<(), tonic::Status> {
+    let mut req = tonic::Request::new(pb::InfoRequest {});
+    req.metadata_mut().insert("authorization", format!("Bearer {token}").parse().unwrap());
+    SystemClient::new(d.channel.clone()).info(req).await.map(drop)
+}
+
+#[tokio::test]
+async fn exits_report_why_the_process_ended() {
+    let d = start(&[]).await;
+    let mut procs = ProcessesClient::new(d.channel.clone());
+    let run = pb::RunRequest { start: Some(start_request(spec("echo up; sleep 60"))), detach: false };
+    let mut stream = procs.run(run).await.unwrap().into_inner();
+    let Some(Ok(pb::ProcessEvent { event: Some(pb::process_event::Event::Started(p)) })) = stream.next().await else {
+        panic!("the stream did not start with the process")
+    };
+    while output(&stream.next().await.unwrap().unwrap()).is_none() {}
+    drop(stream);
+    assert_eq!(exit_reason(&wait(&mut procs, &p.id).await), pb::ExitReason::OwnerGone);
+
+    let mut timed = spec("sleep 60");
+    let timeout = prost_types::Duration { seconds: 0, nanos: 100_000_000 };
+    timed.limits = Some(pb::Limits { timeout: Some(timeout), ..Default::default() });
+    let p = procs.start(start_request(timed)).await.unwrap().into_inner();
+    let done = wait(&mut procs, &p.id).await;
+    assert_eq!((exit_reason(&done), done.exit.unwrap().exit_code), (pb::ExitReason::TimedOut, 137));
+
+    let p = procs.start(start_request(spec("exit 3"))).await.unwrap().into_inner();
+    assert_eq!(exit_reason(&wait(&mut procs, &p.id).await), pb::ExitReason::Exited);
+
+    let p = procs.start(start_request(spec("sleep 60"))).await.unwrap().into_inner();
+    let remove = pb::RemoveRequest { process: Some(by_id(&p.id)), kill: true };
+    procs.remove(remove.clone()).await.unwrap();
+    let again = procs.remove(remove).await.unwrap_err();
+    assert_eq!(again.code(), tonic::Code::NotFound, "removing a process already gone is NOT_FOUND");
+}
+
+#[tokio::test]
+async fn running_processes_report_live_usage() {
+    let d = start(&[]).await;
+    let mut procs = ProcessesClient::new(d.channel.clone());
+    let p = procs.start(start_request(spec("sleep 60"))).await.unwrap().into_inner();
+    let usage = get(&mut procs, &p.id).await.usage.expect("a running process reports usage");
+    assert_eq!(usage.scope, pb::UsageScope::Leader as i32);
+    assert!(usage.memory_bytes > 0 && usage.tasks >= 1, "{usage:?}");
+    let listed = procs.list(pb::ListRequest::default()).await.unwrap().into_inner();
+    assert!(listed.processes[0].usage.as_ref().is_some_and(|u| u.memory_bytes > 0), "List reports it too");
+}
+
+#[tokio::test]
+async fn running_processes_in_cgroups_report_the_whole_trees_usage() {
+    let Some(cg) = TestCgroup::new() else { return };
+    let d = start_in(Some(&cg), &[]).await;
+    let mut procs = ProcessesClient::new(d.channel.clone());
+    let p = procs.start(start_request(spec("sleep 60 & sleep 60 & wait"))).await.unwrap().into_inner();
+    let mut usage = get(&mut procs, &p.id).await.usage.unwrap();
+    for _ in 0..100 {
+        if usage.tasks >= 3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        usage = get(&mut procs, &p.id).await.usage.unwrap();
+    }
+    assert_eq!(usage.scope, pb::UsageScope::Tree as i32);
+    assert!(usage.tasks >= 3, "the shell and both children: {usage:?}");
+    if cg.0.join(format!("p{}/memory.current", p.id)).exists() {
+        assert!(usage.memory_bytes > 0, "{usage:?}");
+    }
+}
+
+#[tokio::test]
+async fn axed_reserves_memory_in_its_own_cgroup() {
+    let Some(cg) = TestCgroup::new() else { return };
+    let _d = start_in(Some(&cg), &[]).await;
+    let Ok(min) = std::fs::read_to_string(cg.0.join("axed/memory.min")) else {
+        eprintln!("skipping: no memory controller");
+        return;
+    };
+    assert_eq!(min.trim(), (16u64 << 20).to_string());
+}
+
+#[tokio::test]
+async fn children_get_a_raised_oom_score() {
+    let exec = || pb::ExecRequest { spec: Some(spec("cat /proc/self/oom_score_adj")), ..Default::default() };
+    let d = start(&[]).await;
+    let r = ProcessesClient::new(d.channel.clone()).exec(exec()).await.unwrap().into_inner();
+    assert_eq!(r.stdout, &b"500\n"[..]);
+    let own = std::fs::read_to_string(format!("/proc/{}/oom_score_adj", d.child.id())).unwrap();
+    if has_capability(CAP_SYS_RESOURCE) {
+        assert_eq!(own.trim(), "-900", "axed lowers its own score when it may");
+    }
+    let d = start(&["--child-oom-score-adj", "-1"]).await;
+    let r = ProcessesClient::new(d.channel.clone()).exec(exec()).await.unwrap().into_inner();
+    assert_eq!(r.stdout, &b"-1\n"[..]);
+}
+
+const CAP_SYS_RESOURCE: u32 = 24;
+
+#[tokio::test]
+async fn a_default_user_runs_requests_that_name_none() {
+    if !rustix::process::getuid().is_root() {
+        eprintln!("skipping: needs root");
+        return;
+    }
+    let d = start(&["--default-user", "65534:65534"]).await;
+    let mut procs = ProcessesClient::new(d.channel.clone());
+    let exec = |user: &str| pb::ExecRequest {
+        spec: Some(pb::Spec { user: user.into(), ..spec("id -u") }),
+        ..Default::default()
+    };
+    assert_eq!(procs.exec(exec("")).await.unwrap().into_inner().stdout, &b"65534\n"[..]);
+    assert_eq!(procs.exec(exec("0")).await.unwrap().into_inner().stdout, &b"0\n"[..], "a request's own user wins");
+}
+
+#[test]
+fn an_unknown_default_user_fails_startup() {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_axed"))
+        .args(["--default-user", "no-such-user-here", "--agent-sandbox=false", "--cgroups=off"])
+        .args(["--listen", "unix:///nonexistent/axed.sock", "--root-dir", "/"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--default-user"), "{out:?}");
+}
+
+#[tokio::test]
+async fn daemon_wide_limits_apply_to_requests_that_set_none() {
+    let d = start(&["--default-timeout", "100ms", "--max-memory", "64MiB"]).await;
+    let mut procs = ProcessesClient::new(d.channel.clone());
+    let p = procs.start(start_request(spec("sleep 60"))).await.unwrap().into_inner();
+    assert_eq!(exit_reason(&wait(&mut procs, &p.id).await), pb::ExitReason::TimedOut);
+
+    let mut big = spec("true");
+    big.limits = Some(pb::Limits { memory_bytes: Some(1 << 30), ..Default::default() });
+    let err = procs.start(start_request(big)).await.unwrap_err();
+    assert_eq!((err.code(), reason(&err).as_str()), (tonic::Code::InvalidArgument, "LIMIT_EXCEEDED"));
+    assert!(err.message().contains("--max-memory"), "{err:?}");
+
+    let info = SystemClient::new(d.channel.clone()).info(pb::InfoRequest {}).await.unwrap().into_inner();
+    assert_eq!(info.max_limits.unwrap().memory_bytes, Some(64 << 20));
+    assert!(info.default_limits.unwrap().timeout.is_some());
+}
+
+#[tokio::test]
+async fn info_lists_the_features_and_adapters_present() {
+    let d = start(&["--agent-substrate"]).await;
+    let info = SystemClient::new(d.channel.clone()).info(pb::InfoRequest {}).await.unwrap().into_inner();
+    assert_eq!(info.adapters, ["agent-sandbox", "agent-substrate"]);
+    for f in ["exit-reason", "live-usage", "exec-request-id", "error-reasons", "configure-thaw", "grpc-health"] {
+        assert!(info.features.iter().any(|g| g == f), "{f} missing from {:?}", info.features);
+    }
+    assert!(!info.freeze, "no cgroups, no freeze");
+    assert!(info.capture_budget_bytes > 0);
+}
+
+#[tokio::test]
+async fn grpc_health_needs_no_token_and_reports_serving() {
+    use tonic_health::pb::health_check_response::ServingStatus;
+    use tonic_health::pb::health_client::HealthClient;
+    let token = token_file();
+    let d = start(&["--auth-token-file", token.path().to_str().unwrap()]).await;
+    let check = tonic_health::pb::HealthCheckRequest { service: String::new() };
+    let r = HealthClient::new(d.channel.clone()).check(check).await.unwrap().into_inner();
+    assert_eq!(r.status, ServingStatus::Serving as i32);
+}
+
+#[tokio::test]
+async fn a_replaced_token_file_is_reloaded_and_the_old_token_works_for_a_while() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("token");
+    std::fs::write(&path, "old").unwrap();
+    let d = start(&["--auth-token-file", path.to_str().unwrap()]).await;
+    info_with(&d, "old").await.unwrap();
+    // As Kubernetes updates a Secret: a new file renamed into place.
+    std::fs::write(dir.path().join("staged"), "new\n").unwrap();
+    std::fs::rename(dir.path().join("staged"), &path).unwrap();
+    settle_async("the new token is accepted", || info_with(&d, "new").map(|r| r.is_ok())).await;
+    info_with(&d, "old").await.expect("the previous token works during the grace period");
+    assert_eq!(info_with(&d, "other").await.unwrap_err().code(), tonic::Code::Unauthenticated);
+
+    std::fs::write(&path, "").unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    info_with(&d, "new").await.expect("an empty file keeps the current token");
+}
+
+#[tokio::test]
+async fn sighup_reloads_the_token_file() {
+    // The token file is a symlink into a directory axed does not watch, so
+    // only the signal can make it notice the change.
+    let watched = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    std::fs::write(elsewhere.path().join("token"), "old").unwrap();
+    let path = watched.path().join("token");
+    std::os::unix::fs::symlink(elsewhere.path().join("token"), &path).unwrap();
+    let d = start(&["--auth-token-file", path.to_str().unwrap()]).await;
+    std::fs::write(elsewhere.path().join("token"), "new").unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(info_with(&d, "new").await.is_err(), "nothing in the watched directory changed");
+    // SAFETY: signals the daemon this test started.
+    unsafe { libc::kill(d.child.id() as i32, libc::SIGHUP) };
+    settle_async("SIGHUP reloads the token", || info_with(&d, "new").map(|r| r.is_ok())).await;
+}
+
+#[tokio::test]
+async fn a_request_id_reused_for_a_different_spec_is_refused() {
+    let d = start(&[]).await;
+    let mut procs = ProcessesClient::new(d.channel.clone());
+    let keyed = |script: &str| pb::StartRequest { request_id: "k".into(), ..start_request(spec(script)) };
+    let first = procs.start(keyed("sleep 60")).await.unwrap().into_inner();
+    assert_eq!(procs.start(keyed("sleep 60")).await.unwrap().into_inner().id, first.id);
+    let err = procs.start(keyed("sleep 61")).await.unwrap_err();
+    assert_eq!((err.code(), reason(&err).as_str()), (tonic::Code::AlreadyExists, "REQUEST_ID_CONFLICT"));
+
+    let named = pb::StartRequest { name: "n".into(), ..start_request(spec("sleep 60")) };
+    procs.start(named.clone()).await.unwrap();
+    let err = procs.start(named).await.unwrap_err();
+    assert_eq!((err.code(), reason(&err).as_str()), (tonic::Code::AlreadyExists, "NAME_IN_USE"));
+}
+
+#[tokio::test]
+async fn a_retried_exec_with_a_request_id_runs_the_command_once() {
+    let d = start(&[]).await;
+    let mut procs = ProcessesClient::new(d.channel.clone());
+    let exec = pb::ExecRequest {
+        spec: Some(spec("echo run >> count; cat count; exit 3")),
+        request_id: "once".into(),
+        ..Default::default()
+    };
+    let first = procs.exec(exec.clone()).await.unwrap().into_inner();
+    let again = procs.exec(exec).await.unwrap().into_inner();
+    assert_eq!(first.stdout, &b"run\n"[..]);
+    assert_eq!(again.stdout, first.stdout, "the retry returns the first run's output");
+    assert_eq!(again.exit.unwrap().exit_code, 3);
+}
+
+#[tokio::test]
+async fn an_id_from_another_instance_is_reported_as_such() {
+    let d = start(&[]).await;
+    let mut procs = ProcessesClient::new(d.channel.clone());
+    let p = procs.start(start_request(spec("true"))).await.unwrap().into_inner();
+    let stale = pb::ProcessRef { instance_id: "an-earlier-instance".into(), ..by_id(&p.id) };
+    let err = procs.get(pb::GetRequest { process: Some(stale) }).await.unwrap_err();
+    assert_eq!((err.code(), reason(&err).as_str()), (tonic::Code::NotFound, "INSTANCE_CHANGED"));
+    let current = pb::ProcessRef { instance_id: p.instance_id, ..by_id(&p.id) };
+    procs.get(pb::GetRequest { process: Some(current) }).await.expect("the current instance's ids resolve");
+}
+
+#[tokio::test]
+async fn starts_are_refused_while_frozen_and_configure_thaws() {
+    let Some(cg) = TestCgroup::new() else { return };
+    let d = start_in(Some(&cg), &[]).await;
+    let mut procs = ProcessesClient::new(d.channel.clone());
+    let mut system = SystemClient::new(d.channel.clone());
+    procs.start(start_request(spec("sleep 60"))).await.unwrap();
+    let frozen = system.freeze(pb::FreezeRequest { frozen: true, timeout: None }).await.unwrap().into_inner();
+    assert_eq!(frozen.changed, 1);
+    assert!(system.health(pb::HealthRequest {}).await.unwrap().into_inner().frozen);
+    let err = procs.start(start_request(spec("true"))).await.unwrap_err();
+    assert_eq!((err.code(), reason(&err).as_str()), (tonic::Code::FailedPrecondition, "FROZEN"));
+    let exec = pb::ExecRequest { spec: Some(spec("true")), ..Default::default() };
+    assert_eq!(reason(&procs.exec(exec).await.unwrap_err()), "FROZEN");
+
+    let thaw = pb::ConfigureRequest { resumed: true, thaw: true, ..Default::default() };
+    let r = system.configure(thaw).await.unwrap().into_inner();
+    assert_eq!((r.thawed, r.generation), (1, 1));
+    assert!(!system.health(pb::HealthRequest {}).await.unwrap().into_inner().frozen);
+    procs.start(start_request(spec("true"))).await.expect("starts work again after the thaw");
 }

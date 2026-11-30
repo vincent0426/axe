@@ -2,6 +2,10 @@
 
 use axe::Error;
 use tonic::Code;
+use tonic_types::{ErrorDetails, StatusExt};
+
+/// The `google.rpc.ErrorInfo` domain of every reason axed reports.
+pub const DOMAIN: &str = "axe.v1";
 
 /// How one error is reported on each surface. `message` replaces the
 /// error's own text on REST, as sandboxd words it.
@@ -24,6 +28,12 @@ fn classify(e: &Error) -> Class {
         Error::FailedPrecondition(_) => class(Code::FailedPrecondition, 412, "FAILED_PRECONDITION", None),
         Error::Conflict(_) => class(Code::AlreadyExists, 409, "CONFLICT", None),
         Error::ResourceExhausted(_) => class(Code::ResourceExhausted, 413, "RESOURCE_EXHAUSTED", None),
+        Error::NameInUse(_) | Error::RequestIdConflict(_) => class(Code::AlreadyExists, 409, "CONFLICT", None),
+        Error::RequestExpired(_) | Error::ProcessExited(_) | Error::Frozen(_) => {
+            class(Code::FailedPrecondition, 412, "FAILED_PRECONDITION", None)
+        }
+        Error::BudgetExhausted(_) => class(Code::ResourceExhausted, 413, "RESOURCE_EXHAUSTED", None),
+        Error::LimitExceeded(_) => class(Code::InvalidArgument, 400, "INVALID_ARGUMENT", None),
         Error::Io { source, .. } => match source.raw_os_error() {
             Some(libc::ENOENT | libc::ENOTDIR) => {
                 class(Code::NotFound, 404, "NOT_FOUND", Some("path does not exist within the sandbox"))
@@ -68,8 +78,32 @@ pub fn is_not_a_directory(e: &Error) -> bool {
     }
 }
 
+/// The machine-readable reason a client branches on, beyond the code.
+fn reason(e: &Error) -> Option<&'static str> {
+    Some(match e {
+        Error::NameInUse(_) => "NAME_IN_USE",
+        Error::RequestIdConflict(_) => "REQUEST_ID_CONFLICT",
+        Error::RequestExpired(_) => "REQUEST_EXPIRED",
+        Error::BudgetExhausted(_) => "BUDGET_EXHAUSTED",
+        Error::ProcessExited(_) => "PROCESS_EXITED",
+        Error::LimitExceeded(_) => "LIMIT_EXCEEDED",
+        Error::Frozen(_) => "FROZEN",
+        _ => return None,
+    })
+}
+
 pub fn status(e: Error) -> tonic::Status {
-    tonic::Status::new(classify(&e).code, e.to_string())
+    let code = classify(&e).code;
+    match reason(&e) {
+        Some(r) => with_reason(code, e.to_string(), r),
+        None => tonic::Status::new(code, e.to_string()),
+    }
+}
+
+/// A status carrying `reason` as a `google.rpc.ErrorInfo` detail.
+pub fn with_reason(code: Code, message: impl Into<String>, reason: &str) -> tonic::Status {
+    let details = ErrorDetails::with_error_info(reason, DOMAIN, std::collections::HashMap::new());
+    tonic::Status::with_error_details(code, message, details)
 }
 
 /// HTTP status and API error code for a REST response.
@@ -92,6 +126,13 @@ mod tests {
             (Error::FailedPrecondition("x".into()), Code::FailedPrecondition, 412),
             (Error::Conflict("x".into()), Code::AlreadyExists, 409),
             (Error::ResourceExhausted("x".into()), Code::ResourceExhausted, 413),
+            (Error::NameInUse("x".into()), Code::AlreadyExists, 409),
+            (Error::RequestIdConflict("x".into()), Code::AlreadyExists, 409),
+            (Error::RequestExpired("x".into()), Code::FailedPrecondition, 412),
+            (Error::BudgetExhausted("x".into()), Code::ResourceExhausted, 413),
+            (Error::ProcessExited("x".into()), Code::FailedPrecondition, 412),
+            (Error::LimitExceeded("x".into()), Code::InvalidArgument, 400),
+            (Error::Frozen("x".into()), Code::FailedPrecondition, 412),
             (io(libc::ENOENT), Code::NotFound, 404),
             (io(libc::ENOTDIR), Code::NotFound, 404),
             (io(libc::EACCES), Code::PermissionDenied, 403),
@@ -112,5 +153,14 @@ mod tests {
             assert_eq!(http(&e).0, http_status, "{what}");
             assert_eq!(status(e).code(), code, "{what}");
         }
+    }
+
+    #[test]
+    fn statuses_clients_branch_on_carry_their_reason() {
+        let info = |e| status(e).get_details_error_info();
+        let got = info(Error::NameInUse("x".into())).expect("a reason");
+        assert_eq!((got.reason.as_str(), got.domain.as_str()), ("NAME_IN_USE", DOMAIN));
+        assert_eq!(info(Error::Frozen("x".into())).unwrap().reason, "FROZEN");
+        assert!(info(Error::NotFound("x".into())).is_none());
     }
 }

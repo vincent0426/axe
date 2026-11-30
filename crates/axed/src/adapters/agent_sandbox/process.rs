@@ -11,7 +11,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axe::output::{Delivery, Item, Stream as OutStream};
-use axe::{CaptureLimits, Command, Limits, Owned, Process, ProcessId, Replay, SignalTarget, SpawnOptions, WinSize};
+use axe::{
+    CaptureLimits, Command, ExitReason, Limits, Owned, Process, ProcessId, Replay, SignalTarget, SpawnOptions, WinSize,
+};
 use axe_proto::process::v1 as pb;
 use futures::Stream;
 use tonic::{Request, Response, Status};
@@ -155,13 +157,14 @@ impl ProcessService {
 
 /// Builds an engine command from the wire config, confining the working
 /// directory to the sandbox root.
-pub fn command(daemon: &Daemon, config: Option<&pb::ProcessConfig>) -> Result<Command, Status> {
+fn command(daemon: &Daemon, config: Option<&pb::ProcessConfig>, timeout: Option<Duration>) -> Result<Command, Status> {
     let config =
         config.filter(|c| !c.command.is_empty()).ok_or_else(|| Status::invalid_argument("command is required"))?;
     let cwd = exec::cwd(&daemon.agent_sandbox.root, config.cwd.as_deref().unwrap_or(""))?;
     let mut cmd = Command::new(config.command.iter().cloned(), cwd);
     cmd.env = config.env_vars.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-    cmd.limits = daemon.child_limits(Limits::default());
+    cmd.limits = daemon.child_limits(Limits { timeout, ..Limits::default() }).map_err(status)?;
+    cmd.user = daemon.default_user;
     Ok(cmd)
 }
 
@@ -187,7 +190,7 @@ impl pb::process_service_server::ProcessService for ProcessService {
     #[allow(clippy::expect_used, reason = "an attached spawn always returns a reader")]
     async fn start(&self, req: Request<pb::StartRequest>) -> Result<Response<StartStream>, Status> {
         let req = req.into_inner();
-        let mut cmd = command(&self.daemon, req.config.as_ref())?;
+        let mut cmd = command(&self.daemon, req.config.as_ref(), None)?;
         cmd.stdio = exec::stdio(req.pty.map(|p| (p.cols, p.rows)), true);
         let (process, reader) = self
             .daemon
@@ -297,11 +300,10 @@ impl ProcessService {
         config: Option<pb::ProcessConfig>,
         limits: ExecLimits,
     ) -> Result<pb::ExecuteWithLimitsResponse, Status> {
-        let mut cmd = command(&self.daemon, config.as_ref())?;
-        cmd.limits.timeout = limits.time;
+        let cmd = command(&self.daemon, config.as_ref(), limits.time)?;
         let capture = CaptureLimits { stdout_bytes: limits.stdout, stderr_bytes: limits.stderr };
         let r = self.daemon.supervisor.capture(cmd, capture).await.map_err(status)?;
-        let reason = if r.exit.timed_out {
+        let reason = if r.exit.reason == ExitReason::TimedOut {
             pb::ExecuteTerminationReason::TimeLimitExceeded
         } else {
             pb::ExecuteTerminationReason::Exited

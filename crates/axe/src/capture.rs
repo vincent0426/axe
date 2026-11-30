@@ -6,9 +6,9 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use crate::error::Result;
-use crate::output::{Delivery, Item, Stream};
-use crate::process::{Command, Exit, Owned};
+use crate::error::{Error, Result};
+use crate::output::{Delivery, Item, Reader, Stream};
+use crate::process::{Command, Exit, Owned, Process};
 use crate::supervisor::{SpawnOptions, Supervisor};
 
 /// Most bytes a capture keeps per stream, whatever its limit says.
@@ -56,20 +56,61 @@ impl Supervisor {
         let (process, reader) = self.spawn(command, opts)?;
         let process = Owned::new(process);
         #[allow(clippy::expect_used, reason = "an invariant of this function; a failure is a bug, not input")]
-        let mut reader = reader.expect("an attached spawn returns a reader");
-        let mut out = Buffer::new(limits.stdout_bytes, Arc::clone(&self.capture_budget));
-        let mut err = Buffer::new(limits.stderr_bytes, Arc::clone(&self.capture_budget));
-        while let Some(item) = reader.next().await {
-            if let Item::Chunk(c) = item {
-                match c.stream {
-                    Stream::Stdout => out.push(&c.data),
-                    Stream::Stderr => err.push(&c.data),
-                }
-            }
-        }
+        let (out, err) = self.collect(reader.expect("an attached spawn returns a reader"), limits).await?;
         let exit = process.wait().await;
         Ok(Captured { exit, stdout: out.finish(), stderr: err.finish(), elapsed: started.elapsed() })
     }
+
+    /// [`Supervisor::capture`] made safe to retry under `request_id`. The
+    /// process is kept like a spawn with [`SpawnOptions::keep`], with
+    /// `retain_bytes` of output (0 for the default), and it runs to the end
+    /// even if this future is dropped. A capture repeating the request id
+    /// collects the first one's process instead of starting another, from
+    /// its retained output: once that output or the process record is
+    /// evicted, it fails with `RequestExpired`. `elapsed` is then wall time
+    /// from the process's start to its exit.
+    pub async fn capture_once(
+        &self,
+        command: Command,
+        limits: CaptureLimits,
+        request_id: String,
+        retain_bytes: usize,
+    ) -> Result<Captured> {
+        let opts = SpawnOptions {
+            attach: Some(Delivery::Lossless),
+            keep: true,
+            request_id: Some(request_id),
+            retain_bytes,
+            ..SpawnOptions::default()
+        };
+        let (process, reader) = self.spawn(command, opts)?;
+        #[allow(clippy::expect_used, reason = "an invariant of this function; a failure is a bug, not input")]
+        let (out, err) = self.collect(reader.expect("an attached spawn returns a reader"), limits).await?;
+        let exit = process.wait().await;
+        Ok(Captured { exit, stdout: out.finish(), stderr: err.finish(), elapsed: since_start(&process, &exit) })
+    }
+
+    async fn collect(&self, mut reader: Reader, limits: CaptureLimits) -> Result<(Buffer, Buffer)> {
+        let mut out = Buffer::new(limits.stdout_bytes, Arc::clone(&self.capture_budget));
+        let mut err = Buffer::new(limits.stderr_bytes, Arc::clone(&self.capture_budget));
+        while let Some(item) = reader.next().await {
+            match item {
+                Item::Chunk(c) => match c.stream {
+                    Stream::Stdout => out.push(&c.data),
+                    Stream::Stderr => err.push(&c.data),
+                },
+                // Only a retry starts from evicted output.
+                Item::Gap { .. } => {
+                    return Err(Error::RequestExpired("output of the first run is no longer retained".into()));
+                }
+            }
+        }
+        Ok((out, err))
+    }
+}
+
+fn since_start(process: &Process, exit: &Exit) -> Duration {
+    exit.at.duration_since(process.started_at()).unwrap_or_default()
 }
 
 /// Keeps a prefix of a stream. Every byte kept holds a permit from the

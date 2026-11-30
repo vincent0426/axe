@@ -12,6 +12,13 @@
 // continues from the last offset it saw. Process ids are opaque strings that
 // are never reused, and they belong to one daemon instance: after a cold
 // boot the instance id changes and old ids are unknown.
+//
+// Errors a client branches on carry a google.rpc.ErrorInfo in the status
+// details, with domain "axe.v1" and one of these reasons: NAME_IN_USE,
+// REQUEST_ID_CONFLICT (ALREADY_EXISTS); BUDGET_EXHAUSTED
+// (RESOURCE_EXHAUSTED); PROCESS_EXITED, REQUEST_EXPIRED, FROZEN
+// (FAILED_PRECONDITION); LIMIT_EXCEEDED (INVALID_ARGUMENT);
+// INSTANCE_CHANGED (NOT_FOUND).
 
 syntax = "proto3";
 
@@ -31,7 +38,8 @@ service Processes {
   rpc Run(RunRequest) returns (stream ProcessEvent);
 
   // Exec runs a command to completion and returns its output, keeping a
-  // bounded prefix of each stream.
+  // bounded prefix of each stream. Without a request_id the process is
+  // killed if the call ends early.
   rpc Exec(ExecRequest) returns (ExecResponse);
 
   // Attach replays retained output from an offset and then follows the
@@ -40,9 +48,10 @@ service Processes {
   rpc Attach(AttachRequest) returns (stream ProcessEvent);
 
   // Wait returns the process once it has exited.
-  rpc Wait(ProcessRef) returns (Process);
+  rpc Wait(WaitRequest) returns (Process);
 
-  rpc Get(ProcessRef) returns (Process);
+  // Get describes a process. A running one reports its resource usage now.
+  rpc Get(GetRequest) returns (Process);
   rpc List(ListRequest) returns (ListResponse);
 
   // WriteInput writes to stdin. Naming the offset the bytes start at makes
@@ -59,7 +68,8 @@ service Processes {
   rpc Resize(ResizeRequest) returns (ResizeResponse);
 
   // Remove forgets a finished process. A running one is rejected with
-  // FAILED_PRECONDITION unless kill is set.
+  // FAILED_PRECONDITION unless kill is set. A process already forgotten is
+  // NOT_FOUND, so a retried Remove that gets NOT_FOUND has succeeded.
   rpc Remove(RemoveRequest) returns (RemoveResponse);
 }
 
@@ -70,6 +80,18 @@ message ProcessRef {
     // most recent one still kept.
     string name = 2;
   }
+  // The instance_id the client learned the process under. When set and the
+  // daemon's differs (it cold-booted), the call fails with NOT_FOUND and
+  // reason INSTANCE_CHANGED instead of a plain NOT_FOUND.
+  string instance_id = 3;
+}
+
+message GetRequest {
+  ProcessRef process = 1;
+}
+
+message WaitRequest {
+  ProcessRef process = 1;
 }
 
 message Terminal {
@@ -114,8 +136,13 @@ message StartRequest {
   // Unique among running processes; frees when the process exits. Starting
   // a second process with a name in use fails with ALREADY_EXISTS.
   string name = 2;
-  // Idempotency key. Repeating a start with the same request_id returns the
-  // process the first one created, for as long as the daemon remembers it.
+  // Idempotency key. Repeating a start with the same request_id and the
+  // same spec, name, labels and retain_bytes returns the process the first
+  // one created. A different request under the same key fails with
+  // ALREADY_EXISTS (REQUEST_ID_CONFLICT). Once the daemon has evicted that
+  // process, a repeat fails with FAILED_PRECONDITION (REQUEST_EXPIRED) for
+  // as long as the daemon remembers the key (the last 4096 evicted).
+  // Exec shares the keys.
   string request_id = 3;
   map<string, string> labels = 4;
   // Output bytes retained for replay. 0 selects the daemon default.
@@ -134,6 +161,15 @@ message ExecRequest {
   // than 256 MiB, selects 256 MiB.
   uint64 stdout_limit_bytes = 2;
   uint64 stderr_limit_bytes = 3;
+  // Idempotency key, as in StartRequest. With one, the process is kept
+  // like a started one and runs to the end even if the call ends early,
+  // and a repeat returns the first run's result from its retained output.
+  // A repeat fails with FAILED_PRECONDITION (REQUEST_EXPIRED) once that
+  // output or the process record has been evicted.
+  string request_id = 4;
+  // Output bytes retained for a repeat with the same request_id. 0 selects
+  // the daemon default. Ignored without a request_id.
+  uint64 retain_bytes = 5;
 }
 
 message ExecResponse {
@@ -151,18 +187,60 @@ enum State {
   STATE_EXITED = 2;
 }
 
+// Why a process ended. When axed killed the tree, the first cause it acted
+// on wins, whatever status that left.
+enum ExitReason {
+  EXIT_REASON_UNSPECIFIED = 0;
+  // The leader exited on its own.
+  EXIT_REASON_EXITED = 1;
+  // A signal ended the leader, from anything but axed's own kills
+  // (Signal included).
+  EXIT_REASON_SIGNALED = 2;
+  // Limits.timeout ran out.
+  EXIT_REASON_TIMED_OUT = 3;
+  // The kernel killed the tree for exceeding memory_bytes. Cgroups only.
+  EXIT_REASON_OOM_KILLED = 4;
+  // A client killed it: Remove with kill.
+  EXIT_REASON_KILLED = 5;
+  // The call that owned it ended: Run without detach, or Exec without a
+  // request_id.
+  EXIT_REASON_OWNER_GONE = 6;
+  // The daemon stopped it while shutting down.
+  EXIT_REASON_SHUTDOWN = 7;
+}
+
 message Exit {
   // Shell convention: the exit status, or 128 + signal number.
   int32 exit_code = 1;
   optional int32 signal = 2;
-  bool timed_out = 3;
-  bool oom_killed = 4;
+  reserved 3, 4;
+  reserved "timed_out", "oom_killed";
+  ExitReason reason = 5;
+}
+
+// What a usage figure covers.
+enum UsageScope {
+  USAGE_SCOPE_UNSPECIFIED = 0;
+  // The whole tree, from its cgroup.
+  USAGE_SCOPE_TREE = 1;
+  // Only the leader (from /proc while running, from wait4 at exit), for a
+  // process without a cgroup.
+  USAGE_SCOPE_LEADER = 2;
 }
 
 message Usage {
   google.protobuf.Duration user_cpu = 1;
   google.protobuf.Duration system_cpu = 2;
+  // memory.peak, or the leader's peak resident set at exit. 0 when unknown,
+  // as for a running process without a cgroup.
   uint64 peak_memory_bytes = 3;
+  // Running processes only: memory in use now (memory.current, or the
+  // leader's resident set).
+  uint64 memory_bytes = 4;
+  // Running processes only: tasks now (pids.current, or the leader's
+  // threads).
+  uint32 tasks = 5;
+  UsageScope scope = 6;
 }
 
 message Process {
@@ -177,6 +255,8 @@ message Process {
   google.protobuf.Timestamp started_at = 8;
   google.protobuf.Timestamp exited_at = 9;
   Exit exit = 10;
+  // Read when the process is described: now for a running process, the
+  // totals for an exited one. Unset if nothing could be read.
   Usage usage = 11;
   // Offset of the oldest retained output byte.
   uint64 output_start = 12;
@@ -452,7 +532,9 @@ service System {
   rpc Configure(ConfigureRequest) returns (ConfigureResponse);
 
   // Freeze stops (or resumes) every running process tree through its
-  // cgroup, as a quiesce point before a snapshot. Requires cgroups.
+  // cgroup, as a quiesce point before a snapshot. Requires cgroups. From a
+  // freeze until the thaw, starting a process (Start, Run, Exec, and the
+  // adapters' starts) fails with FAILED_PRECONDITION (FROZEN).
   rpc Freeze(FreezeRequest) returns (FreezeResponse);
 }
 
@@ -464,6 +546,8 @@ message HealthResponse {
   // The platform asked the daemon to stop (SIGTERM) while it is configured
   // to keep running so the sandbox can be suspended instead.
   bool eviction_pending = 2;
+  // Processes are frozen (Freeze), so starts are refused until a thaw.
+  bool frozen = 3;
 }
 
 message InfoRequest {}
@@ -483,12 +567,32 @@ message InfoResponse {
   uint64 max_retain_bytes = 10;
   uint64 output_budget_bytes = 11;
   uint32 max_processes = 12;
+  // Ceiling on output buffered by every Exec at once.
+  uint64 capture_budget_bytes = 13;
+  // Whether Freeze works: it needs cgroups.
+  bool freeze = 14;
+  // Provider protocols served next to axe.v1: "agent-sandbox",
+  // "agent-substrate".
+  repeated string adapters = 15;
+  // Optional behaviors this daemon has, so clients need not compare
+  // versions: "exit-reason", "live-usage", "exec-request-id",
+  // "error-reasons", "configure-thaw", "grpc-health".
+  repeated string features = 16;
+  // Limits applied to a request that sets none (--default-timeout,
+  // --default-memory, --default-max-tasks).
+  Limits default_limits = 17;
+  // Ceilings a request may not exceed (--max-timeout, --max-memory).
+  Limits max_limits = 18;
 }
 
 message ConfigureRequest {
   google.protobuf.Timestamp wall_time = 1;
   bytes entropy = 2;
   bool resumed = 3;
+  // Thaw frozen processes, after the clock is set and the resume recorded,
+  // as Freeze with frozen false does. Without cgroups nothing can be
+  // frozen and this does nothing.
+  bool thaw = 4;
 }
 
 message ConfigureResponse {
@@ -498,6 +602,8 @@ message ConfigureResponse {
   // Whether the request's entropy reached the kernel pool. False without
   // entropy, or when axed lacks CAP_SYS_ADMIN.
   bool entropy_added = 3;
+  // Process trees thawed by thaw.
+  uint32 thawed = 4;
 }
 
 message FreezeRequest {

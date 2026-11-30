@@ -18,6 +18,12 @@ The first public release. Nothing has been tagged yet; this section lists what t
 - `axed`, the daemon. It serves the native `axe.v1` API (`Processes`, `Files`, `System`) and gRPC reflection on any number of `--listen` endpoints over TCP, Unix sockets, vsock and inherited descriptors, with bearer-token auth per listener.
 - The Kubernetes Agent Sandbox adapter, on by default: sandboxd's `process.v1` and `watcher.v1` gRPC services and its REST API, with sandboxd's command line accepted unchanged. The official Go, Python and TypeScript SDKs run against it unmodified. [sandboxd compatibility](https://axe-engine.mintlify.site/reference/sandboxd-compatibility) lists every intended difference.
 - The Agent Substrate adapter (`--agent-substrate`), serving `ateenv.v1alpha`, and `--on-sigterm=stay` for its eviction contract.
+- Exit reasons (exited, signaled, timed out, OOM-killed, killed, owner gone, shutdown) in the engine's `Exit` and in `axe.v1`, and resource usage for running processes, read on request from the cgroup or, without one, from `/proc` for the leader.
+- Protection for axed as PID 1: children raise their own `oom_score_adj` (`--child-oom-score-adj`), axed lowers its own when it may and reserves `memory.min` in its cgroup, and `--default-user` runs processes unprivileged when a request names no user.
+- Daemon-wide default limits and ceilings, all off by default: `--default-timeout`, `--default-memory`, `--default-max-tasks`, `--max-timeout`, `--max-memory`.
+- `--auth-token-file` reloads on change and on `SIGHUP`, accepting the previous token for 60 seconds.
+- `grpc.health.v1` on every listener, `GET /readyz` on the REST port, and `System.Info` features, adapters and policies.
+- `axe.v1`: idempotent `Exec` with a `request_id`, request id reuse with a different request refused, `google.rpc.ErrorInfo` reasons on the errors clients branch on, `GetRequest` and `WaitRequest`, `ProcessRef.instance_id`, starts refused while frozen, and `thaw` in `Configure`.
 - `axectl`, the command-line client: `run`, `exec`, `attach`, `logs`, `ps`, `kill`, `wait`, `rm`, `watch`, `freeze`, `resumed` and `info`.
 - A Dockerfile with two targets: a default image laid out like sandboxd's runtime image, and a `static` image holding the statically linked musl binaries.
 - End-to-end suites (`tests/run.sh`) for the Agent Sandbox Go and Python SDKs, upstream's templates on kind, Agent Substrate's guest tests, gVisor with checkpoint and restore, and Firecracker with snapshot and restore.

@@ -23,6 +23,7 @@ rustix = { workspace = true, features = ["rand"] }
 tokio = { workspace = true, features = ["macros", "net", "io-util", "io-std", "signal", "sync", "time"] }
 tonic.workspace = true
 tower = "0.5"
+tonic-types = "0.14"
 
 [lints]
 workspace = true

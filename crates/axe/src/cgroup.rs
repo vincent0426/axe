@@ -20,7 +20,7 @@ use rustix::fs::{AtFlags, Mode, OFlags};
 use rustix::process::Pid;
 
 use crate::error::{Error, IoContext, Result};
-use crate::process::{Limits, ProcessId};
+use crate::process::{Limits, LiveUsage, ProcessId, UsageScope};
 use crate::reaper::Usage;
 
 const CONTROLLERS: [&str; 3] = ["cpu", "memory", "pids"];
@@ -38,6 +38,8 @@ pub struct Cgroups {
     base_dir: Arc<OwnedFd>,
     /// Whether the kernel has `cgroup.kill` (Linux 5.14).
     has_kill: bool,
+    /// The child of `base` this process moved itself into.
+    leaf: String,
 }
 
 impl Cgroups {
@@ -88,7 +90,16 @@ impl Cgroups {
         if !has_kill {
             tracing::info!("no cgroup.kill; trees are killed by freezing them and killing each task");
         }
-        Ok(Cgroups { base, base_dir, has_kill })
+        Ok(Cgroups { base, base_dir, has_kill, leaf: leaf.to_string() })
+    }
+
+    /// Sets `memory.min` on this process's own leaf, so memory pressure from
+    /// supervised trees reclaims their memory before this process's. The
+    /// kernel honours it only as far as the cgroups above also protect
+    /// memory. Fails without the memory controller.
+    pub fn reserve_memory(&self, bytes: u64) -> Result<()> {
+        let path = self.base.join(&self.leaf).join("memory.min");
+        fs::write(&path, bytes.to_string()).context(|| format!("write {}", path.display()))
     }
 
     /// A plain directory, or a cgroup without controllers, standing in for
@@ -97,7 +108,12 @@ impl Cgroups {
     #[allow(clippy::unwrap_used, reason = "test helper")]
     pub(crate) fn for_test(base: &Path) -> Cgroups {
         let has_kill = base.join("cgroup.kill").exists();
-        Cgroups { base: base.to_path_buf(), base_dir: Arc::new(open_dir(None, base).unwrap()), has_kill }
+        Cgroups {
+            base: base.to_path_buf(),
+            base_dir: Arc::new(open_dir(None, base).unwrap()),
+            has_kill,
+            leaf: String::new(),
+        }
     }
 
     pub fn base(&self) -> &Path {
@@ -236,6 +252,25 @@ impl Cgroup {
         };
         let oom_killed = field(&read("memory.events"), "oom_kill ").is_some_and(|n| n > 0);
         Stats { usage, oom_killed }
+    }
+
+    /// What the tree uses now. `None` without CPU accounting to read; memory
+    /// reads 0 without the memory controller.
+    pub fn live_usage(&self) -> Option<LiveUsage> {
+        let number = |f: &str| self.read(f).ok().and_then(|t| t.trim().parse::<u64>().ok());
+        let cpu = self.read("cpu.stat").ok()?;
+        let field = |key: &str| cpu.lines().find_map(|l| l.strip_prefix(key)?.trim().parse::<u64>().ok());
+        Some(LiveUsage {
+            scope: UsageScope::Tree,
+            user_cpu: Duration::from_micros(field("user_usec ")?),
+            system_cpu: Duration::from_micros(field("system_usec ")?),
+            memory_bytes: number("memory.current").unwrap_or(0),
+            peak_memory_bytes: number("memory.peak"),
+            // Without the pids controller, the threads the cgroup lists.
+            tasks: number("pids.current")
+                .or_else(|| self.read("cgroup.threads").ok().map(|t| t.lines().count() as u64))
+                .unwrap_or(0),
+        })
     }
 
     fn remove(&self) -> rustix::io::Result<()> {

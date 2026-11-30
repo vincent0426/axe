@@ -14,6 +14,22 @@ use crate::errors::status;
 /// Clock error tolerated before Configure steps the wall clock.
 const CLOCK_TOLERANCE: Duration = Duration::from_millis(50);
 
+/// How long Freeze and Configure wait for trees to change state by default.
+const FREEZE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Optional behaviors Info advertises; see `InfoResponse.features`.
+const FEATURES: [&str; 6] =
+    ["exit-reason", "live-usage", "exec-request-id", "error-reasons", "configure-thaw", "grpc-health"];
+
+fn limits(l: &axe::Limits) -> pb::Limits {
+    pb::Limits {
+        memory_bytes: l.memory_bytes,
+        max_tasks: l.max_tasks,
+        timeout: l.timeout.and_then(|d| prost_types::Duration::try_from(d).ok()),
+        ..pb::Limits::default()
+    }
+}
+
 pub struct System {
     daemon: Arc<Daemon>,
 }
@@ -30,6 +46,7 @@ impl pb::system_server::System for System {
         Ok(Response::new(pb::HealthResponse {
             ready: self.daemon.ready.load(Ordering::SeqCst),
             eviction_pending: self.daemon.eviction_pending.load(Ordering::SeqCst),
+            frozen: self.daemon.supervisor.is_frozen(),
         }))
     }
 
@@ -50,6 +67,12 @@ impl pb::system_server::System for System {
             max_retain_bytes: cfg.max_retain_bytes as u64,
             output_budget_bytes: cfg.output_budget_bytes as u64,
             max_processes: cfg.max_processes as u32,
+            capture_budget_bytes: cfg.capture_budget_bytes as u64,
+            freeze: sup.cgroups().is_some(),
+            adapters: self.daemon.adapters.iter().map(|a| a.to_string()).collect(),
+            features: FEATURES.iter().map(|f| f.to_string()).collect(),
+            default_limits: Some(limits(&self.daemon.policy.defaults)),
+            max_limits: Some(limits(&self.daemon.policy.max_limits())),
         }))
     }
 
@@ -78,6 +101,12 @@ impl pb::system_server::System for System {
         if req.resumed {
             life.resumed();
         }
+        let sup = &self.daemon.supervisor;
+        // Without cgroups nothing can be frozen, so there is nothing to thaw.
+        let thawed = match req.thaw && sup.cgroups().is_some() {
+            true => sup.set_frozen(false, FREEZE_TIMEOUT).await.map_err(status)? as u32,
+            false => 0,
+        };
         Ok(Response::new(pb::ConfigureResponse {
             clock_correction: correction.and_then(|step| {
                 let mut d = prost_types::Duration::try_from(step.by).ok()?;
@@ -89,13 +118,14 @@ impl pb::system_server::System for System {
             }),
             generation: life.generation(),
             entropy_added,
+            thawed,
         }))
     }
 
     async fn freeze(&self, req: Request<pb::FreezeRequest>) -> Result<Response<pb::FreezeResponse>, Status> {
         let req = req.into_inner();
         let timeout = req.timeout.map(|d| crate::exec::duration(d, "timeout")).transpose()?.unwrap_or_default();
-        let timeout = if timeout.is_zero() { Duration::from_secs(5) } else { timeout };
+        let timeout = if timeout.is_zero() { FREEZE_TIMEOUT } else { timeout };
         let sup = &self.daemon.supervisor;
         let total = sup.list().iter().filter(|p| matches!(p.status(), axe::Status::Running)).count() as u32;
         let changed = sup.set_frozen(req.frozen, timeout).await.map_err(status)? as u32;

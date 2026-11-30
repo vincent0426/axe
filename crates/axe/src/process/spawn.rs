@@ -27,6 +27,8 @@ use crate::supervisor::SpawnOptions;
 pub(crate) struct LaunchConfig {
     pub chunk_size: usize,
     pub drain_grace: Duration,
+    /// Written by each child to its own `oom_score_adj`.
+    pub oom_score_adj: Option<String>,
     pub lifecycle: Arc<crate::lifecycle::Lifecycle>,
 }
 
@@ -90,6 +92,7 @@ pub(crate) fn launch(
         user: command.user,
         drop_groups: rustix::process::getuid().is_root(),
         rlimits: &rlimits,
+        oom_score_adj: config.oom_score_adj.as_deref().map(str::as_bytes),
     };
     let child = clone::spawn(&child, cgroup.as_ref()).map_err(|e| spawn_error(program, e))?;
     let pid = child.pid;
@@ -137,6 +140,7 @@ pub(crate) fn launch(
         pty: std::sync::Mutex::new(pty_master),
         status: status_rx,
         reaped: child.reaped,
+        cause: std::sync::OnceLock::new(),
         cgroup,
     });
 
@@ -385,6 +389,7 @@ mod tests {
             user: command.user,
             drop_groups: rustix::process::getuid().is_root(),
             rlimits: &rlimits,
+            oom_score_adj: None,
         };
         let spawned = clone::spawn_as(mode, &child, cgroup).map(|(s, _)| s).map_err(|e| match e {
             clone::Failure::Io(e) => e,

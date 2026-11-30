@@ -17,6 +17,7 @@ use tokio::io::AsyncReadExt;
 use tonic::metadata::MetadataValue;
 use tonic::service::Interceptor;
 use tonic::transport::Channel;
+use tonic_types::StatusExt;
 
 #[derive(Parser)]
 #[command(name = "axectl", version, about = "Control processes and files through the AXE daemon")]
@@ -81,6 +82,10 @@ enum Cmd {
         /// GiB. 0 takes the daemon's default.
         #[arg(long, default_value = "0", value_parser = size::parse)]
         retain: u64,
+        /// Idempotency key: running again with the same key and command
+        /// prints the first process's id instead of starting another.
+        #[arg(long, default_value = "")]
+        request_id: String,
     },
     /// Run a process attached to this terminal; it dies if the client does.
     Exec {
@@ -124,7 +129,8 @@ enum Cmd {
         #[arg(short, long, default_value = "TERM")]
         signal: String,
     },
-    /// Wait for a process to exit and exit with its status.
+    /// Wait for a process to exit, print why it ended and its exit code,
+    /// and exit with its status.
     Wait { process: String },
     /// Forget a finished process.
     Rm {
@@ -153,6 +159,9 @@ enum Cmd {
         /// Skip the entropy, which axed needs CAP_SYS_ADMIN to add.
         #[arg(long)]
         no_entropy: bool,
+        /// Also thaw processes frozen before the snapshot.
+        #[arg(long)]
+        thaw: bool,
     },
     /// Show daemon state and capabilities.
     Info,
@@ -182,6 +191,7 @@ fn process_ref(s: &str) -> pb::ProcessRef {
     let is_id = s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit());
     pb::ProcessRef {
         r#ref: Some(if is_id { pb::process_ref::Ref::Id(s.into()) } else { pb::process_ref::Ref::Name(s.into()) }),
+        ..Default::default()
     }
 }
 
@@ -285,13 +295,13 @@ fn spec(a: &SpecArgs, stdin: bool) -> pb::Spec {
 async fn run(cli: Cli) -> Result<u8, String> {
     let mut c = clients(&cli).await?;
     match cli.command {
-        Cmd::Run { spec: s, attach, interactive, name, label, retain } => {
+        Cmd::Run { spec: s, attach, interactive, name, label, retain, request_id } => {
             let p = c
                 .processes
                 .start(pb::StartRequest {
                     spec: Some(spec(&s, interactive || attach)),
                     name,
-                    request_id: String::new(),
+                    request_id,
                     labels: label.into_iter().collect(),
                     retain_bytes: retain,
                 })
@@ -359,7 +369,9 @@ async fn run(cli: Cli) -> Result<u8, String> {
             Ok(0)
         }
         Cmd::Wait { process } => {
-            let p = c.processes.wait(process_ref(&process)).await.map_err(status)?.into_inner();
+            let req = pb::WaitRequest { process: Some(process_ref(&process)) };
+            let p = c.processes.wait(req).await.map_err(status)?.into_inner();
+            println!("{} {}", state(&p), p.exit.as_ref().map_or(0, |e| e.exit_code));
             Ok(exit_code(&p))
         }
         Cmd::Rm { process, force } => {
@@ -394,13 +406,14 @@ async fn run(cli: Cli) -> Result<u8, String> {
             println!("{} of {} process trees {}", r.changed, r.total, if thaw { "thawed" } else { "frozen" });
             Ok(0)
         }
-        Cmd::Resumed { no_entropy } => {
+        Cmd::Resumed { no_entropy, thaw } => {
             let mut entropy = vec![0; if no_entropy { 0 } else { 64 }];
             rustix::rand::getrandom(&mut entropy, rustix::rand::GetRandomFlags::empty()).map_err(|e| e.to_string())?;
             let req = pb::ConfigureRequest {
                 wall_time: Some(std::time::SystemTime::now().into()),
                 entropy: entropy.into(),
                 resumed: true,
+                thaw,
             };
             let r = c.system.configure(req).await.map_err(status)?.into_inner();
             let step = r.clock_correction.unwrap_or_default();
@@ -409,8 +422,9 @@ async fn run(cli: Cli) -> Result<u8, String> {
                 (false, true) => ", entropy added",
                 (false, false) => ", entropy not added (axed needs CAP_SYS_ADMIN)",
             };
+            let thawed = if thaw { format!(", {} process trees thawed", r.thawed) } else { String::new() };
             println!(
-                "generation {}, clock stepped {:.3}s{entropy}",
+                "generation {}, clock stepped {:.3}s{entropy}{thawed}",
                 r.generation,
                 step.seconds as f64 + f64::from(step.nanos) / 1e9
             );
@@ -424,12 +438,19 @@ async fn run(cli: Cli) -> Result<u8, String> {
             println!("generation     {}", i.generation);
             println!("ready          {}", h.ready);
             println!("eviction       {}", if h.eviction_pending { "pending" } else { "-" });
+            println!("frozen         {}", h.frozen);
             println!("root           {}", i.root_dir);
             println!("pid1           {}", i.pid1);
             println!("subreaper      {}", i.subreaper);
             println!("cgroup         {}", if i.cgroup.is_empty() { "-" } else { &i.cgroup });
             println!("retain         {} (max {})", i.default_retain_bytes, i.max_retain_bytes);
             println!("budget         {} bytes, {} processes", i.output_budget_bytes, i.max_processes);
+            println!("capture        {} bytes", i.capture_budget_bytes);
+            println!("freeze         {}", i.freeze);
+            println!("adapters       {}", list(&i.adapters));
+            println!("features       {}", list(&i.features));
+            println!("defaults       {}", limits(i.default_limits.as_ref()));
+            println!("maximums       {}", limits(i.max_limits.as_ref()));
             Ok(0)
         }
     }
@@ -447,7 +468,65 @@ fn status(s: tonic::Status) -> String {
         tonic::Code::ResourceExhausted => "resource exhausted",
         _ => "error",
     };
-    format!("{what}: {}", s.message())
+    match s.get_details_error_info() {
+        Some(info) => format!("{what} ({}): {}", info.reason, s.message()),
+        None => format!("{what}: {}", s.message()),
+    }
+}
+
+fn list(items: &[String]) -> String {
+    if items.is_empty() { "-".into() } else { items.join(", ") }
+}
+
+fn limits(l: Option<&pb::Limits>) -> String {
+    let Some(l) = l else { return "-".into() };
+    let mut out = Vec::new();
+    if let Some(t) = l.timeout.and_then(|d| Duration::try_from(d).ok()) {
+        out.push(format!("timeout {}", humantime::format_duration(t)));
+    }
+    if let Some(m) = l.memory_bytes {
+        out.push(format!("memory {}", bytes(m)));
+    }
+    if let Some(t) = l.max_tasks {
+        out.push(format!("tasks {t}"));
+    }
+    if out.is_empty() { "-".into() } else { out.join(", ") }
+}
+
+fn bytes(n: u64) -> String {
+    const UNITS: [(u64, &str); 3] = [(1 << 30, "GiB"), (1 << 20, "MiB"), (1 << 10, "KiB")];
+    match UNITS.iter().find(|(size, _)| n >= *size) {
+        Some((size, unit)) => format!("{:.1}{unit}", n as f64 / *size as f64),
+        None => format!("{n}B"),
+    }
+}
+
+/// A running process's state, or why an exited one ended.
+fn state(p: &pb::Process) -> &'static str {
+    if p.state == pb::State::Running as i32 {
+        return "running";
+    }
+    match p.exit.as_ref().and_then(|e| pb::ExitReason::try_from(e.reason).ok()) {
+        Some(pb::ExitReason::Signaled) => "signaled",
+        Some(pb::ExitReason::TimedOut) => "timed-out",
+        Some(pb::ExitReason::OomKilled) => "oom-killed",
+        Some(pb::ExitReason::Killed) => "killed",
+        Some(pb::ExitReason::OwnerGone) => "owner-gone",
+        Some(pb::ExitReason::Shutdown) => "shutdown",
+        _ => "exited",
+    }
+}
+
+/// CPU seconds and memory: in use now while running, the peak after exit.
+/// Figures that cover only the leader, for a process without a cgroup, end
+/// in `*`.
+fn usage(p: &pb::Process) -> (String, String) {
+    let Some(u) = &p.usage else { return ("-".into(), "-".into()) };
+    let secs = |d: Option<prost_types::Duration>| d.map_or(0.0, |d| d.seconds as f64 + f64::from(d.nanos) / 1e9);
+    let mark = if u.scope == pb::UsageScope::Leader as i32 { "*" } else { "" };
+    let memory = if p.state == pb::State::Running as i32 { u.memory_bytes } else { u.peak_memory_bytes };
+    let memory = if memory == 0 { "-".into() } else { format!("{}{mark}", bytes(memory)) };
+    (format!("{:.1}{mark}", secs(u.user_cpu) + secs(u.system_cpu)), memory)
 }
 
 fn parse_signal(s: &str) -> Result<i32, String> {
@@ -475,25 +554,24 @@ fn exit_code(p: &pb::Process) -> u8 {
 }
 
 fn print_table(ps: &[pb::Process]) {
-    println!("{:<32}  {:<12} {:<8} {:<10} {:<5} {:>9}  COMMAND", "ID", "NAME", "PID", "STATE", "EXIT", "OUTPUT");
+    println!(
+        "{:<32}  {:<12} {:<8} {:<10} {:<5} {:>7} {:>9} {:>9}  COMMAND",
+        "ID", "NAME", "PID", "STATE", "EXIT", "CPU", "MEM", "OUTPUT"
+    );
     for p in ps {
-        let state = match (&p.exit, pb::State::try_from(p.state)) {
-            (Some(e), _) if e.oom_killed => "oom-killed",
-            (Some(e), _) if e.timed_out => "timed-out",
-            (_, Ok(pb::State::Running)) => "running",
-            (_, Ok(pb::State::Exited)) => "exited",
-            _ => "?",
-        };
         let exit = p.exit.as_ref().map(|e| e.exit_code.to_string()).unwrap_or_else(|| "-".into());
         let pid = if p.pid > 0 { p.pid.to_string() } else { "-".into() };
         let name = if p.name.is_empty() { "-" } else { &p.name };
+        let (cpu, mem) = usage(p);
         println!(
-            "{:<32}  {:<12} {:<8} {:<10} {:<5} {:>9}  {}",
+            "{:<32}  {:<12} {:<8} {:<10} {:<5} {:>7} {:>9} {:>9}  {}",
             p.id,
             name,
             pid,
-            state,
+            state(p),
             exit,
+            cpu,
+            mem,
             p.output_end,
             p.command.join(" ")
         );
@@ -554,7 +632,7 @@ async fn follow(
         Some(Err(s)) => return Err(status(s.clone())),
         _ => return Err("stream ended before the process was described".into()),
     };
-    let target = pb::ProcessRef { r#ref: Some(pb::process_ref::Ref::Id(started.id.clone())) };
+    let target = pb::ProcessRef { r#ref: Some(pb::process_ref::Ref::Id(started.id.clone())), ..Default::default() };
     let raw = interactive && started.terminal && terminal::is_tty();
     let guard = raw.then(terminal::RawMode::enable).transpose().map_err(|e| format!("terminal: {e}"))?;
     let (detach_tx, detach_rx) = tokio::sync::oneshot::channel();
@@ -715,10 +793,10 @@ mod tests {
         async fn exec(&self, _: Request<pb::ExecRequest>) -> Result<Response<pb::ExecResponse>, Status> {
             no()
         }
-        async fn wait(&self, _: Request<pb::ProcessRef>) -> Result<Response<pb::Process>, Status> {
+        async fn wait(&self, _: Request<pb::WaitRequest>) -> Result<Response<pb::Process>, Status> {
             no()
         }
-        async fn get(&self, _: Request<pb::ProcessRef>) -> Result<Response<pb::Process>, Status> {
+        async fn get(&self, _: Request<pb::GetRequest>) -> Result<Response<pb::Process>, Status> {
             no()
         }
         async fn list(&self, _: Request<pb::ListRequest>) -> Result<Response<pb::ListResponse>, Status> {

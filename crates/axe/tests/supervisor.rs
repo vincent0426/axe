@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 use axe::fs::Root;
 use axe::output::{Delivery, Item, Reader, Stream};
 use axe::{
-    Command, Config, Error, ExitStatus, IfRunning, Limits, SignalTarget, SpawnOptions, Status, Stdio, Supervisor,
-    WinSize, WorkDir,
+    CaptureLimits, Command, Config, Error, ExitReason, ExitStatus, IfRunning, Limits, Owned, SignalTarget,
+    SpawnOptions, Status, Stdio, Supervisor, UsageScope, WinSize, WorkDir,
 };
 
 fn supervisor() -> Arc<Supervisor> {
@@ -150,7 +150,7 @@ async fn timeout_kills_the_tree_and_is_reported() {
     cmd.limits = Limits { timeout: Some(Duration::from_millis(100)), ..Limits::default() };
     let (p, _) = sup.spawn(cmd, SpawnOptions { keep: true, ..Default::default() }).unwrap();
     let exit = p.wait().await;
-    assert!(exit.timed_out);
+    assert_eq!(exit.reason, ExitReason::TimedOut);
     assert_eq!(exit.status, ExitStatus::Signaled(libc::SIGKILL));
 }
 
@@ -234,7 +234,7 @@ async fn output_budget_evicts_finished_records_then_refuses() {
     assert!(sup.get(done.id()).is_none(), "the finished record made room");
 
     let err = sup.spawn(sh("true"), opts.clone()).unwrap_err();
-    assert!(matches!(err, Error::ResourceExhausted(_)), "{err:?}");
+    assert!(matches!(err, Error::BudgetExhausted(_)), "{err:?}");
 
     sup.remove(second.id(), IfRunning::Kill).await.unwrap();
     let (last, _) = sup.spawn(sh("true"), opts).expect("removal returned the reservation");
@@ -257,12 +257,165 @@ async fn request_id_makes_spawn_idempotent() {
 }
 
 #[tokio::test]
+async fn a_request_id_reused_for_a_different_spawn_is_refused() {
+    let sup = supervisor();
+    let opts = SpawnOptions { keep: true, request_id: Some("req".into()), ..Default::default() };
+    let mut cmd = sh("sleep 30");
+    cmd.env = vec![("A".into(), "1".into()), ("B".into(), "2".into())];
+    let (first, _) = sup.spawn(cmd.clone(), opts.clone()).unwrap();
+    let mut reordered = cmd.clone();
+    reordered.env.reverse();
+    let (again, _) = sup.spawn(reordered, opts.clone()).expect("environment order is not a difference");
+    assert_eq!(again.id(), first.id());
+    let err = sup.spawn(sh("sleep 31"), opts.clone()).unwrap_err();
+    assert!(matches!(err, Error::RequestIdConflict(_)), "{err:?}");
+    let labelled = SpawnOptions { labels: [("k".into(), "v".into())].into(), ..opts };
+    assert!(matches!(sup.spawn(cmd, labelled), Err(Error::RequestIdConflict(_))));
+    first.kill_tree();
+    first.wait().await;
+}
+
+#[tokio::test]
+async fn a_request_id_whose_process_was_evicted_expires() {
+    let sup = Supervisor::new(Config { max_finished: 1, ..Config::default() }, None).unwrap();
+    let keyed = |r: &str| SpawnOptions { keep: true, request_id: Some(r.into()), ..Default::default() };
+    let (first, _) = sup.spawn(sh("true"), keyed("first")).unwrap();
+    first.wait().await;
+    let (second, _) = sup.spawn(sh("true"), keyed("second")).unwrap();
+    second.wait().await;
+    assert!(sup.get(first.id()).is_none(), "evicted by the newer record");
+    let err = sup.spawn(sh("true"), keyed("first")).unwrap_err();
+    assert!(matches!(err, Error::RequestExpired(_)), "a retry must not run the command again: {err:?}");
+
+    sup.remove(second.id(), IfRunning::Fail).await.unwrap();
+    sup.spawn(sh("true"), keyed("second")).expect("a key removed on purpose may start again");
+}
+
+#[tokio::test]
+async fn a_retried_capture_returns_the_first_runs_result() {
+    let sup = supervisor();
+    let mark = tempfile::NamedTempFile::new().unwrap();
+    let script = "echo once >> \"$0\"; echo out; echo err >&2; exit 4";
+    let cmd = Command::new(["sh", "-c", script, &mark.path().display().to_string()], slash());
+    let first = sup.capture_once(cmd.clone(), CaptureLimits::default(), "x".into(), 0).await.unwrap();
+    let again = sup.capture_once(cmd, CaptureLimits::default(), "x".into(), 0).await.unwrap();
+    for r in [&first, &again] {
+        assert_eq!((&r.stdout.data[..], &r.stderr.data[..]), (&b"out\n"[..], &b"err\n"[..]));
+        assert_eq!(r.exit.status, ExitStatus::Exited(4));
+    }
+    assert_eq!(std::fs::read_to_string(mark.path()).unwrap(), "once\n", "the command ran once");
+
+    // A first call dropped midway leaves the process running for the retry.
+    let dropped = sup.capture_once(sh("sleep 0.3; echo late"), CaptureLimits::default(), "y".into(), 0);
+    assert!(tokio::time::timeout(Duration::from_millis(50), dropped).await.is_err());
+    let late = sup.capture_once(sh("sleep 0.3; echo late"), CaptureLimits::default(), "y".into(), 0).await.unwrap();
+    assert_eq!(&late.stdout.data[..], b"late\n");
+    assert_eq!(late.exit.reason, ExitReason::Exited);
+}
+
+#[tokio::test]
+async fn a_retried_capture_whose_output_was_evicted_fails() {
+    let sup = supervisor();
+    let cmd = sh("head -c 300000 /dev/zero");
+    let opts = SpawnOptions { keep: true, request_id: Some("big".into()), retain_bytes: 65536, ..Default::default() };
+    let (p, _) = sup.spawn(cmd.clone(), opts).unwrap();
+    p.wait().await;
+    let err = sup.capture_once(cmd, CaptureLimits::default(), "big".into(), 65536).await.unwrap_err();
+    assert!(matches!(err, Error::RequestExpired(_)), "{err:?}");
+}
+
+#[tokio::test]
+async fn exits_say_why_the_process_ended() {
+    let sup = supervisor();
+    let keep = || SpawnOptions { keep: true, ..Default::default() };
+    let (p, _) = sup.spawn(sh("exit 2"), keep()).unwrap();
+    assert_eq!(p.wait().await.reason, ExitReason::Exited);
+
+    let (p, _) = sup.spawn(sh("sleep 30"), keep()).unwrap();
+    p.signal(libc::SIGKILL, SignalTarget::Group).unwrap();
+    assert_eq!(p.wait().await.reason, ExitReason::Signaled, "a caller's signal is not the engine's kill");
+
+    let (p, _) = sup.spawn(sh("sleep 30"), keep()).unwrap();
+    p.kill_tree();
+    assert_eq!(p.wait().await.reason, ExitReason::Killed);
+
+    let (p, _) = sup.spawn(sh("sleep 30"), keep()).unwrap();
+    drop(Owned::new(Arc::clone(&p)));
+    let exit = p.wait().await;
+    assert_eq!((exit.reason, exit.status), (ExitReason::OwnerGone, ExitStatus::Signaled(libc::SIGKILL)));
+
+    let (p, _) = sup.spawn(sh("sleep 30"), keep()).unwrap();
+    let removed = p.clone();
+    sup.remove(removed.id(), IfRunning::Kill).await.unwrap();
+    assert_eq!(p.wait().await.reason, ExitReason::Killed);
+
+    let (p, _) = sup.spawn(sh("sleep 30"), keep()).unwrap();
+    sup.shutdown(Duration::from_secs(5)).await;
+    let exit = p.wait().await;
+    assert_eq!((exit.reason, exit.status), (ExitReason::Shutdown, ExitStatus::Signaled(libc::SIGTERM)));
+}
+
+#[tokio::test]
+async fn a_process_that_exited_on_its_own_keeps_its_reason_when_its_owner_leaves() {
+    let sup = Supervisor::new(Config { drain_grace: Duration::from_secs(2), ..Config::default() }, None).unwrap();
+    // The leader exits at once; the background child holds the output open,
+    // so the process is still draining when its owner goes away.
+    let (p, _) = sup.spawn(sh("sleep 5 & exit 0"), SpawnOptions { keep: true, ..Default::default() }).unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(matches!(p.status(), Status::Running), "output is still draining");
+    drop(Owned::new(Arc::clone(&p)));
+    assert_eq!(p.wait().await.reason, ExitReason::Exited);
+}
+
+#[tokio::test]
+async fn a_running_process_reports_its_leaders_usage_without_a_cgroup() {
+    let sup = supervisor();
+    let (p, _) = sup
+        .spawn(
+            sh("i=0; while [ $i -lt 200000 ]; do i=$((i+1)); done; sleep 30"),
+            SpawnOptions { keep: true, ..Default::default() },
+        )
+        .unwrap();
+    let mut usage = p.usage().expect("running processes report usage");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while usage.user_cpu + usage.system_cpu == Duration::ZERO && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        usage = p.usage().unwrap();
+    }
+    assert_eq!(usage.scope, UsageScope::Leader);
+    assert!(usage.user_cpu + usage.system_cpu > Duration::ZERO, "{usage:?}");
+    assert!(usage.memory_bytes > 0, "{usage:?}");
+    assert!(usage.tasks >= 1, "{usage:?}");
+    assert_eq!(usage.peak_memory_bytes, None);
+    p.kill_tree();
+    p.wait().await;
+    assert!(p.usage().is_none(), "the exit has the totals");
+}
+
+#[tokio::test]
+async fn children_raise_their_own_oom_score() {
+    let sup = Supervisor::new(Config { child_oom_score_adj: Some(500), ..Config::default() }, None).unwrap();
+    let r = sup.capture(sh("cat /proc/self/oom_score_adj"), CaptureLimits::default()).await.unwrap();
+    assert_eq!(&r.stdout.data[..], b"500\n");
+    let own = std::fs::read_to_string("/proc/self/oom_score_adj").unwrap();
+    assert_ne!(own.trim(), "500", "the embedding process keeps its own score");
+    if rustix::process::getuid().is_root() {
+        let mut cmd = sh("cat /proc/self/oom_score_adj");
+        cmd.user = Some(axe::User { uid: 65534, gid: 65534 });
+        let r = sup.capture(cmd, CaptureLimits::default()).await.unwrap();
+        assert_eq!(&r.stdout.data[..], b"500\n", "set before the user changes");
+    }
+    let refused = Supervisor::new(Config { child_oom_score_adj: Some(1001), ..Config::default() }, None);
+    assert!(matches!(refused, Err(Error::InvalidArgument(_))));
+}
+
+#[tokio::test]
 async fn names_are_unique_among_running_processes_only() {
     let sup = supervisor();
     let cmd = sh("sleep 30");
     let opts = SpawnOptions { keep: true, name: Some("build".into()), ..Default::default() };
     let (first, _) = sup.spawn(cmd.clone(), opts.clone()).unwrap();
-    assert!(matches!(sup.spawn(cmd.clone(), opts.clone()), Err(Error::Conflict(_))));
+    assert!(matches!(sup.spawn(cmd.clone(), opts.clone()), Err(Error::NameInUse(_))));
     assert_eq!(sup.get_by_name("build").unwrap().id(), first.id());
     first.kill_tree();
     first.wait().await;
@@ -330,7 +483,7 @@ async fn a_blocked_stdin_writer_does_not_hold_back_the_exit() {
     let exit = tokio::time::timeout(Duration::from_secs(10), p.wait()).await.expect("exit published");
     assert_eq!(exit.status, ExitStatus::Exited(0));
     let written = tokio::time::timeout(Duration::from_secs(10), writer).await.expect("writer released").unwrap();
-    assert!(matches!(written, Err(Error::FailedPrecondition(_))), "{written:?}");
+    assert!(matches!(written, Err(Error::ProcessExited(_))), "{written:?}");
     p.kill_tree();
 }
 
@@ -575,7 +728,8 @@ async fn forgetting_a_record_leaves_a_newer_holder_of_its_name_and_request_id() 
     assert_eq!(sup.get_by_name("n").unwrap().id(), second.id(), "forgetting the first left the name alone");
     let (third, _) = sup.spawn(sh("sleep 30"), SpawnOptions { name: None, ..opts.clone() }).unwrap();
     sup.remove(second.id(), IfRunning::Kill).await.unwrap();
-    assert_eq!(sup.spawn(sh("true"), opts).unwrap().0.id(), third.id(), "the request id still names the third");
+    let repeat = sup.spawn(sh("sleep 30"), SpawnOptions { name: None, ..opts }).unwrap().0;
+    assert_eq!(repeat.id(), third.id(), "the request id still names the third");
     sup.shutdown(Duration::from_secs(5)).await;
 }
 
@@ -685,7 +839,8 @@ async fn end_input_sends_a_terminal_eof_once_without_moving_the_stdin_offset() {
     p.end_input().await.expect("ending input again does nothing");
     assert_eq!(p.stdin_offset(), 3, "the end-of-file character is not input");
     assert_eq!(p.write_stdin(b"hi\n", Some(0)).await.unwrap(), 3, "a retried write is still acknowledged");
-    assert!(matches!(p.write_stdin(b"more\n", None).await, Err(Error::FailedPrecondition(_))));
+    let more = p.write_stdin(b"more\n", None).await;
+    assert!(matches!(more, Err(Error::FailedPrecondition(_) | Error::ProcessExited(_))), "{more:?}");
     let exit = tokio::time::timeout(Duration::from_secs(10), p.wait()).await.expect("cat saw end of input");
     assert_eq!(exit.status, ExitStatus::Exited(0));
     let (out, _) = collect(reader.unwrap()).await;

@@ -9,8 +9,12 @@ use tokio::sync::Semaphore;
 use crate::cgroup::Cgroups;
 use crate::error::{Error, Result};
 use crate::output::{Delivery, Reader};
-use crate::process::{self, Command, LaunchConfig, Process, ProcessId, SignalTarget, Status};
+use crate::process::{self, Command, ExitReason, LaunchConfig, Process, ProcessId, SignalTarget, Status};
 use crate::reaper::Reaper;
+
+/// Expired request ids remembered, beyond which the oldest is forgotten and
+/// a retry with it starts the command again.
+const MAX_EXPIRED: usize = 4096;
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -23,7 +27,7 @@ pub struct Config {
     /// Ceiling on the sum of every tracked process's retention, so output
     /// memory is bounded no matter how many processes clients start. A
     /// spawn evicts the oldest finished records to fit, and fails with
-    /// `ResourceExhausted` when running processes alone fill the budget.
+    /// `BudgetExhausted` when running processes alone fill the budget.
     pub output_budget_bytes: usize,
     /// Most processes tracked at once, running or finished.
     pub max_processes: usize,
@@ -37,6 +41,14 @@ pub struct Config {
     /// at once. Separate from `output_budget_bytes`, which reserves whole
     /// retention windows up front, while captures grow with actual output.
     pub capture_budget_bytes: usize,
+    /// `oom_score_adj` each child sets for itself before it execs, from
+    /// -1000 to 1000. A higher value makes the kernel's OOM killer pick
+    /// the child before the embedding process. Raising it needs no
+    /// privilege; lowering it below the embedding process's own value
+    /// needs `CAP_SYS_RESOURCE`. `None` leaves children with the embedding
+    /// process's value. Best effort: a kernel that refuses keeps the
+    /// inherited value.
+    pub child_oom_score_adj: Option<i32>,
 }
 
 impl Default for Config {
@@ -50,6 +62,7 @@ impl Default for Config {
             chunk_size: 64 << 10,
             drain_grace: Duration::from_secs(5),
             capture_budget_bytes: 256 << 20,
+            child_oom_score_adj: None,
         }
     }
 }
@@ -64,6 +77,9 @@ impl Config {
         }
         if self.max_processes == 0 {
             return invalid("max_processes must be at least 1".into());
+        }
+        if let Some(adj) = self.child_oom_score_adj.filter(|a| !(-1000..=1000).contains(a)) {
+            return invalid(format!("child_oom_score_adj {adj} is outside -1000..=1000"));
         }
         if self.default_retain_bytes > self.max_retain_bytes {
             return invalid(format!(
@@ -135,9 +151,16 @@ struct Registry {
     /// Names of running or launching processes only: a name is free again
     /// once its process exits.
     by_name: HashMap<String, ProcessId>,
-    by_request: HashMap<String, ProcessId>,
+    /// Each request id's process and the fingerprint of the spawn that
+    /// started it.
+    by_request: HashMap<String, (ProcessId, u64)>,
+    /// Request ids whose processes were evicted, newest last, so a retry
+    /// learns the outcome is gone instead of starting the command again.
+    expired: VecDeque<String>,
     finished: VecDeque<ProcessId>,
     closed: bool,
+    /// Set while every running tree is frozen; spawns are refused.
+    frozen: bool,
     /// Retention reserved by every process from spawn until it is forgotten.
     reserved_bytes: usize,
     reserved_slots: usize,
@@ -151,24 +174,28 @@ impl Registry {
     }
 
     /// Takes `name` and `request_id` for `id`.
-    fn index(&mut self, id: ProcessId, name: Option<&str>, request_id: Option<&str>) {
+    fn index(&mut self, id: ProcessId, name: Option<&str>, request_id: Option<&str>, fingerprint: u64) {
         if let Some(n) = name {
             self.by_name.insert(n.to_string(), id);
         }
         if let Some(r) = request_id {
-            self.by_request.insert(r.to_string(), id);
+            self.expired.retain(|e| e != r);
+            self.by_request.insert(r.to_string(), (id, fingerprint));
         }
     }
 
     /// Frees `name` and `request_id` if they still refer to `id`; a newer
     /// process may hold them by now.
     fn unindex(&mut self, id: ProcessId, name: Option<&str>, request_id: Option<&str>) {
-        for (index, key) in [(&mut self.by_name, name), (&mut self.by_request, request_id)] {
-            if let Some(k) = key
-                && index.get(k) == Some(&id)
-            {
-                index.remove(k);
-            }
+        if let Some(n) = name
+            && self.by_name.get(n) == Some(&id)
+        {
+            self.by_name.remove(n);
+        }
+        if let Some(r) = request_id
+            && self.by_request.get(r).is_some_and(|(holder, _)| *holder == id)
+        {
+            self.by_request.remove(r);
         }
     }
 
@@ -186,10 +213,18 @@ impl Registry {
     }
 
     /// Forgets the oldest finished record and returns its process, for the
-    /// caller to bury once the lock is released.
+    /// caller to bury once the lock is released. Its request id expires.
     fn evict_oldest(&mut self) -> Option<Arc<Process>> {
         while let Some(old) = self.finished.pop_front() {
             if let Some(e) = self.forget(old) {
+                if let Some(r) = e.process.request_id()
+                    && !self.by_request.contains_key(r)
+                {
+                    if self.expired.len() >= MAX_EXPIRED {
+                        self.expired.pop_front();
+                    }
+                    self.expired.push_back(r.to_string());
+                }
                 return Some(e.process);
             }
         }
@@ -239,6 +274,7 @@ impl Supervisor {
             launch: LaunchConfig {
                 chunk_size: config.chunk_size,
                 drain_grace: config.drain_grace,
+                oom_score_adj: config.child_oom_score_adj.map(|a| a.to_string()),
                 lifecycle: crate::lifecycle::Lifecycle::start(),
             },
             capture_budget: Arc::new(Semaphore::new(config.capture_budget_bytes.min(Semaphore::MAX_PERMITS))),
@@ -271,11 +307,18 @@ impl Supervisor {
     /// whether or not anyone reads it; [`Process::reader`] opens more readers
     /// later, from any retained offset. To tie the process to its caller,
     /// wrap it in [`Owned`](crate::Owned).
+    ///
+    /// A spawn that repeats a request id gets the process the first spawn
+    /// started, or `RequestIdConflict` if the command or options differ,
+    /// or `RequestExpired` once that process was evicted. While processes
+    /// are frozen ([`Supervisor::set_frozen`]) new spawns fail with
+    /// `Frozen`.
     pub fn spawn(&self, command: Command, opts: SpawnOptions) -> Result<(Arc<Process>, Option<Reader>)> {
+        let fingerprint = fingerprint(&command, &opts);
         let retain = match opts.retain_bytes {
             0 => self.config.default_retain_bytes,
             n if n > self.config.max_retain_bytes => {
-                return Err(Error::InvalidArgument(format!(
+                return Err(Error::LimitExceeded(format!(
                     "retain_bytes {n} exceeds the maximum {}",
                     self.config.max_retain_bytes
                 )));
@@ -294,7 +337,20 @@ impl Supervisor {
                 if reg.closed {
                     return Err(Error::FailedPrecondition("supervisor is shutting down".into()));
                 }
-                let Some(&id) = request_id.as_ref().and_then(|r| reg.by_request.get(r)) else { break };
+                let Some(r) = request_id.as_deref() else { break };
+                let Some(&(id, first)) = reg.by_request.get(r) else {
+                    if reg.expired.iter().any(|e| e == r) {
+                        return Err(Error::RequestExpired(format!(
+                            "the process request id {r:?} started was evicted; its outcome is gone"
+                        )));
+                    }
+                    break;
+                };
+                if first != fingerprint {
+                    return Err(Error::RequestIdConflict(format!(
+                        "request id {r:?} was used for a different command or options"
+                    )));
+                }
                 if let Some(e) = reg.processes.get(&id) {
                     let existing = Arc::clone(&e.process);
                     drop(reg);
@@ -306,8 +362,11 @@ impl Supervisor {
                 // call returns its process or starts one itself.
                 reg = self.launched.wait(reg).unwrap_or_else(|e| e.into_inner());
             }
+            if reg.frozen {
+                return Err(Error::Frozen("processes are frozen; thaw them before starting another".into()));
+            }
             if let Some(owner) = name.as_ref().and_then(|n| reg.by_name.get(n)) {
-                return Err(Error::Conflict(format!(
+                return Err(Error::NameInUse(format!(
                     "name {:?} belongs to running process {owner}",
                     name.as_deref().unwrap_or_default()
                 )));
@@ -318,7 +377,7 @@ impl Supervisor {
                 match reg.evict_oldest() {
                     Some(p) => evicted.push(p),
                     None => {
-                        let err = Error::ResourceExhausted(format!(
+                        let err = Error::BudgetExhausted(format!(
                             "running processes hold the whole budget ({} processes, {} output bytes reserved)",
                             reg.reserved_slots, reg.reserved_bytes
                         ));
@@ -337,7 +396,7 @@ impl Supervisor {
                 }
             };
             reg.starting.insert(id);
-            reg.index(id, name.as_deref(), request_id.as_deref());
+            reg.index(id, name.as_deref(), request_id.as_deref(), fingerprint);
             id
         };
         bury(evicted);
@@ -426,14 +485,30 @@ impl Supervisor {
 
     /// Freezes (or thaws) every running process tree through its cgroup, as
     /// a quiesce point before a snapshot. Returns how many trees changed
-    /// state before `timeout`.
+    /// state before `timeout`. From a freeze until the thaw, spawns fail
+    /// with `Frozen`, so no process runs while the rest are stopped.
     pub async fn set_frozen(&self, frozen: bool, timeout: Duration) -> Result<usize> {
         if self.cgroups.is_none() {
             return Err(Error::FailedPrecondition("freezing processes requires cgroup v2 delegation".into()));
         }
+        // Spawns already launching finish first, so none escapes the freeze.
+        loop {
+            {
+                let mut reg = self.lock();
+                reg.frozen = frozen;
+                if reg.starting.is_empty() {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
         let running: Vec<_> = self.list().into_iter().filter(|p| matches!(p.status(), Status::Running)).collect();
         let cgroups: Vec<_> = running.iter().filter_map(|p| p.cgroup.as_ref()).collect();
-        let requested = crate::cgroup::request_frozen_all(&cgroups, frozen)?;
+        let requested = crate::cgroup::request_frozen_all(&cgroups, frozen).inspect_err(|_| {
+            if frozen {
+                self.lock().frozen = false;
+            }
+        })?;
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
             let done = requested.iter().filter(|cg| cg.is_frozen() == frozen).count();
@@ -442,6 +517,12 @@ impl Supervisor {
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+    }
+
+    /// Whether processes are frozen: from [`Supervisor::set_frozen`] with
+    /// `true` until the thaw.
+    pub fn is_frozen(&self) -> bool {
+        self.lock().frozen
     }
 
     /// Every tracked process, running or finished, oldest first.
@@ -494,12 +575,13 @@ impl Supervisor {
             tokio::time::sleep(Duration::from_millis(1)).await;
         };
         for p in &running {
+            p.mark(ExitReason::Shutdown);
             let _ = p.signal(libc::SIGTERM, SignalTarget::Group);
         }
         let all_exited = wait_all(running.iter().map(|p| p.wait()));
         if tokio::time::timeout(grace, all_exited).await.is_err() {
             for p in &running {
-                p.kill_tree();
+                p.kill_for(ExitReason::Shutdown);
             }
             wait_all(running.iter().map(|p| p.wait())).await;
         }
@@ -508,6 +590,20 @@ impl Supervisor {
             let _ = done.await;
         }
     }
+}
+
+/// What makes two spawns the same request: the command and the options
+/// that shape the process. The environment is compared in key order, as
+/// protocols carry it in maps; a stable sort keeps the order of repeated
+/// keys, which decides the value.
+fn fingerprint(command: &Command, opts: &SpawnOptions) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut env: Vec<_> = command.env.iter().collect();
+    env.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (&command.argv, env, &command.cwd, &command.stdio, &command.limits, &command.user).hash(&mut h);
+    (&opts.name, &opts.labels, opts.retain_bytes, opts.keep).hash(&mut h);
+    h.finish()
 }
 
 async fn wait_all<F: std::future::Future>(futs: impl Iterator<Item = F>) {

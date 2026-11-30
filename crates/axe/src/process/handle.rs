@@ -13,7 +13,7 @@ use tokio::io::unix::AsyncFd;
 use tokio::net::unix::pipe;
 use tokio::sync::{Mutex as AsyncMutex, watch};
 
-use super::{Command, Exit, ProcessId, Status, WinSize};
+use super::{Command, Exit, ExitReason, LiveUsage, ProcessId, Status, UsageScope, WinSize};
 use crate::error::{Error, IoContext, Result};
 use crate::output::{Delivery, OutputLog, Reader};
 use crate::reaper::{ExitStatus, Reaper, Usage};
@@ -58,6 +58,8 @@ pub struct Process {
     /// Set by the reaper when it collects the leader, while its output may
     /// still be draining. From then on its pid may name another process.
     pub(super) reaped: Arc<AtomicBool>,
+    /// Why the engine killed the tree, when it did: the first cause wins.
+    pub(super) cause: std::sync::OnceLock<ExitReason>,
     pub(crate) cgroup: Option<crate::cgroup::Cgroup>,
 }
 
@@ -110,6 +112,26 @@ impl Process {
         *self.status.borrow()
     }
 
+    /// Whether the process runs in its own cgroup, so kills, limits, usage
+    /// and freezing cover the whole tree.
+    pub fn has_cgroup(&self) -> bool {
+        self.cgroup.is_some()
+    }
+
+    /// What the process uses now, read from its cgroup, or from `/proc` for
+    /// the leader alone. `None` once it has exited (its [`Exit`] has the
+    /// totals) or when nothing could be read. Each call reads a few small
+    /// files; nothing is sampled in the background.
+    pub fn usage(&self) -> Option<LiveUsage> {
+        if !matches!(self.status(), Status::Running) {
+            return None;
+        }
+        if let Some(cg) = &self.cgroup {
+            return cg.live_usage();
+        }
+        self.unless_reaped(|| leader_usage(self.pid)).flatten()
+    }
+
     /// The output log, for its window and readers. Only the engine writes
     /// to it.
     pub fn output(&self) -> &Arc<OutputLog> {
@@ -141,8 +163,7 @@ impl Process {
                         status: ExitStatus::Signaled(libc::SIGKILL),
                         usage: Usage::default(),
                         at: SystemTime::now(),
-                        timed_out: false,
-                        oom_killed: false,
+                        reason: ExitReason::Shutdown,
                     },
                 };
             }
@@ -175,14 +196,18 @@ impl Process {
         }
         let mut status = self.status.clone();
         while !data.is_empty() {
-            let sink =
-                stdin.sink.as_mut().ok_or_else(|| Error::FailedPrecondition("the process has no stdin".into()))?;
+            let Some(sink) = stdin.sink.as_mut() else {
+                return Err(match self.status() {
+                    Status::Exited(_) => Error::ProcessExited("the process has exited".into()),
+                    Status::Running => Error::FailedPrecondition("the process has no stdin".into()),
+                });
+            };
             // A child that stops reading must not keep this write, and the
             // stdin lock, from noticing that the process has exited.
             let written = tokio::select! {
                 biased;
                 () = exited(&mut status) => {
-                    return Err(Error::FailedPrecondition("the process exited before reading all of stdin".into()));
+                    return Err(Error::ProcessExited("the process exited before reading all of stdin".into()));
                 }
                 n = write_some(sink, data) => n,
             };
@@ -238,10 +263,9 @@ impl Process {
     pub fn resize(&self, size: WinSize) -> Result<()> {
         let pty = self.pty.lock().unwrap_or_else(|e| e.into_inner());
         let master = match (pty.as_ref(), self.status()) {
+            (_, Status::Exited(_)) => return Err(Error::ProcessExited("the process has exited".into())),
             (Some(master), Status::Running) => master,
-            _ => {
-                return Err(Error::FailedPrecondition("the process has exited or has no PTY".into()));
-            }
+            (None, Status::Running) => return Err(Error::FailedPrecondition("the process has no PTY".into())),
         };
         let ws = rustix::termios::Winsize { ws_col: size.cols, ws_row: size.rows, ws_xpixel: 0, ws_ypixel: 0 };
         rustix::termios::tcsetwinsize(master.get_ref(), ws).context(|| "resize terminal".into())
@@ -281,8 +305,37 @@ impl Process {
     /// Kills the whole process tree: the cgroup when there is one, otherwise
     /// the process group plus every descendant still reachable through /proc.
     /// Once the leader has been reaped only its process group is left to
-    /// kill.
+    /// kill. The exit reports [`ExitReason::Killed`].
     pub fn kill_tree(&self) {
+        self.kill_for(ExitReason::Killed);
+    }
+
+    pub(crate) fn kill_for(&self, reason: ExitReason) {
+        self.mark(reason);
+        self.kill_now();
+    }
+
+    /// Records why the engine is ending the process, unless an earlier
+    /// cause was recorded or the leader is already gone: a process that
+    /// exited on its own keeps its own reason.
+    pub(crate) fn mark(&self, reason: ExitReason) {
+        if !self.reaped.load(Ordering::Acquire) {
+            let _ = self.cause.set(reason);
+        }
+    }
+
+    /// Why the process ended, given its status and whether the kernel
+    /// OOM-killed it.
+    pub(super) fn reason(&self, status: ExitStatus, oom_killed: bool) -> ExitReason {
+        match (self.cause.get(), status) {
+            (Some(&cause), _) => cause,
+            (None, _) if oom_killed => ExitReason::OomKilled,
+            (None, ExitStatus::Signaled(_)) => ExitReason::Signaled,
+            (None, ExitStatus::Exited(_)) => ExitReason::Exited,
+        }
+    }
+
+    fn kill_now(&self) {
         if let Some(cg) = &self.cgroup
             && cg.kill().is_ok()
         {
@@ -317,7 +370,8 @@ impl Process {
 }
 
 /// A process tied to its caller: dropping this kills the process tree if it
-/// is still running, as when the client that started a run goes away.
+/// is still running, as when the client that started a run goes away. The
+/// exit then reports [`ExitReason::OwnerGone`].
 #[derive(Debug)]
 pub struct Owned(Arc<Process>);
 
@@ -342,7 +396,7 @@ impl std::ops::Deref for Owned {
 impl Drop for Owned {
     fn drop(&mut self) {
         if matches!(self.0.status(), Status::Running) {
-            self.0.kill_tree();
+            self.0.kill_for(ExitReason::OwnerGone);
         }
     }
 }
@@ -377,6 +431,29 @@ fn collect_descendants(root: i32, out: &mut Vec<i32>) {
             }
         }
     }
+}
+
+/// The leader's CPU time, resident set and threads from `/proc/<pid>/stat`.
+/// Call it only while the pid cannot be recycled.
+#[allow(clippy::disallowed_methods, reason = "reads /proc, not a client-supplied path")]
+fn leader_usage(pid: i32) -> Option<LiveUsage> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // The command name may hold spaces and parentheses; fields resume after
+    // the last ')', starting with the third.
+    let fields: Vec<&str> = stat.get(stat.rfind(')')? + 1..)?.split_whitespace().collect();
+    let field = |n: usize| fields.get(n - 3)?.parse::<u64>().ok();
+    // SAFETY: sysconf only reads configuration.
+    let (ticks, page) = unsafe { (libc::sysconf(libc::_SC_CLK_TCK), libc::sysconf(libc::_SC_PAGESIZE)) };
+    let (ticks, page) = (u64::try_from(ticks).ok().filter(|t| *t > 0)?, u64::try_from(page).ok()?);
+    let cpu = |t: u64| std::time::Duration::from_nanos(t.saturating_mul(1_000_000_000 / ticks));
+    Some(LiveUsage {
+        scope: UsageScope::Leader,
+        user_cpu: cpu(field(14)?),
+        system_cpu: cpu(field(15)?),
+        memory_bytes: field(24)?.saturating_mul(page),
+        peak_memory_bytes: None,
+        tasks: field(20)?,
+    })
 }
 
 /// Resolves once the process has published its exit, or its monitor is gone.

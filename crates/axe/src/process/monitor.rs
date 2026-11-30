@@ -13,7 +13,7 @@ use tokio::sync::watch;
 use super::handle::Process;
 use super::pool;
 use super::spawn::{AsyncIo, LaunchConfig};
-use super::{Exit, ProcessId, Status};
+use super::{Exit, ExitReason, ProcessId, Status};
 use crate::output::{OutputLog, Stream};
 use crate::reaper::Reaped;
 
@@ -40,7 +40,6 @@ pub(super) async fn monitor(
         }
     }
 
-    let mut timed_out = false;
     #[allow(clippy::expect_used, reason = "the reaper is global and never drops a registered waiter")]
     let reaped = match process.command.limits.timeout {
         Some(limit) => {
@@ -58,8 +57,7 @@ pub(super) async fn monitor(
                             remaining = limit - ran;
                             continue;
                         }
-                        timed_out = true;
-                        process.kill_tree();
+                        process.kill_for(ExitReason::TimedOut);
                         break exited.await;
                     }
                 }
@@ -88,7 +86,8 @@ pub(super) async fn monitor(
     let stdin_closed = process.stdin.try_lock().map(|mut s| s.sink.take()).is_ok();
     process.pidfd.lock().unwrap_or_else(|e| e.into_inner()).take();
     process.pty.lock().unwrap_or_else(|e| e.into_inner()).take();
-    let exit = Exit { status: reaped.status, usage, at: SystemTime::now(), timed_out, oom_killed };
+    let reason = process.reason(reaped.status, oom_killed);
+    let exit = Exit { status: reaped.status, usage, at: SystemTime::now(), reason };
     status.send_replace(Status::Exited(exit));
     log.close();
     if !stdin_closed {

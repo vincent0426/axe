@@ -62,7 +62,7 @@ impl FromStr for ProcessId {
 /// between the two lookups can still redirect the starting directory. That
 /// is a narrow race, and it grants the process nothing it could not do
 /// itself with `chdir`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct WorkDir {
     path: PathBuf,
 }
@@ -77,7 +77,7 @@ impl WorkDir {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct WinSize {
     pub cols: u16,
     pub rows: u16,
@@ -90,7 +90,7 @@ impl WinSize {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Stdio {
     /// Separate stdout and stderr pipes. `stdin` keeps a pipe open for
     /// writing; otherwise stdin is `/dev/null`.
@@ -100,7 +100,7 @@ pub enum Stdio {
     Pty(Option<WinSize>),
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct Limits {
     pub memory_bytes: Option<u64>,
     pub cpu_millis: Option<u32>,
@@ -128,7 +128,7 @@ pub struct Command {
     pub user: Option<User>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct User {
     pub uid: u32,
     pub gid: u32,
@@ -152,8 +152,57 @@ pub struct Exit {
     pub status: ExitStatus,
     pub usage: Usage,
     pub at: SystemTime,
-    pub timed_out: bool,
-    pub oom_killed: bool,
+    pub reason: ExitReason,
+}
+
+/// Why a process ended. When the engine killed the tree, the first cause
+/// it acted on wins, whatever status that left; otherwise the status says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ExitReason {
+    /// The leader exited on its own, with a status.
+    Exited,
+    /// A signal ended the leader, sent by anything but the engine:
+    /// [`Process::signal`] included.
+    Signaled,
+    /// [`Limits::timeout`] ran out.
+    TimedOut,
+    /// The kernel killed the tree for exceeding its cgroup memory limit.
+    /// Seen only with cgroups.
+    OomKilled,
+    /// A caller asked: [`Process::kill_tree`], or
+    /// [`Supervisor::remove`](crate::Supervisor::remove) of a running process.
+    Killed,
+    /// The [`Owned`] handle was dropped, as when the client of a run goes
+    /// away.
+    OwnerGone,
+    /// [`Supervisor::shutdown`](crate::Supervisor::shutdown) stopped it.
+    Shutdown,
+}
+
+/// What a running process uses now, from [`Process::usage`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LiveUsage {
+    pub scope: UsageScope,
+    pub user_cpu: Duration,
+    pub system_cpu: Duration,
+    /// Memory in use: the cgroup's `memory.current`, or the leader's
+    /// resident set.
+    pub memory_bytes: u64,
+    /// The cgroup's `memory.peak`. `None` for the leader alone, and on
+    /// kernels before 5.19.
+    pub peak_memory_bytes: Option<u64>,
+    /// Tasks: the cgroup's `pids.current`, or the leader's threads.
+    pub tasks: u64,
+}
+
+/// What a usage figure covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsageScope {
+    /// The whole tree, from its cgroup.
+    Tree,
+    /// Only the leader, from `/proc`, for a process without a cgroup.
+    Leader,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

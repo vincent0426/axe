@@ -105,7 +105,7 @@ fn spec(script: &str) -> pb::Spec {
 }
 
 fn by_id(id: &str) -> pb::ProcessRef {
-    pb::ProcessRef { r#ref: Some(pb::process_ref::Ref::Id(id.into())) }
+    pb::ProcessRef { r#ref: Some(pb::process_ref::Ref::Id(id.into())), ..Default::default() }
 }
 
 /// Waits until `check` holds, or fails with `what`.
@@ -144,7 +144,7 @@ async fn hundreds_of_concurrent_processes_deliver_every_byte_or_an_exact_gap() {
         .map(|id| {
             let mut procs = d.procs();
             async move {
-                procs.wait(by_id(&id)).await.unwrap();
+                procs.wait(pb::WaitRequest { process: Some(by_id(&id)) }).await.unwrap();
                 let req =
                     pb::AttachRequest { process: Some(by_id(&id)), from_offset: Some(0), lossy: true, no_follow: true };
                 let mut stream = procs.attach(req).await.unwrap().into_inner();
@@ -227,9 +227,11 @@ async fn a_stalled_lossless_reader_blocks_the_writer_instead_of_growing_memory()
     // Read nothing for a while: `yes` must stall on a full pipe.
     tokio::time::sleep(Duration::from_secs(2)).await;
     let rss_stalled = d.rss_kib();
-    let end_stalled = d.procs().get(by_id(&p.id)).await.unwrap().into_inner().output_end;
+    let end_stalled =
+        d.procs().get(pb::GetRequest { process: Some(by_id(&p.id)) }).await.unwrap().into_inner().output_end;
     tokio::time::sleep(Duration::from_secs(1)).await;
-    let end_later = d.procs().get(by_id(&p.id)).await.unwrap().into_inner().output_end;
+    let end_later =
+        d.procs().get(pb::GetRequest { process: Some(by_id(&p.id)) }).await.unwrap().into_inner().output_end;
     assert_eq!(end_stalled, end_later, "the writer kept going while the lossless reader was stalled");
     // Past the reader's cursor sit the retention buffer plus whatever HTTP/2
     // flow-control windows and socket buffers hold in flight.

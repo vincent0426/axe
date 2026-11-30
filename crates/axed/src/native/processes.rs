@@ -6,15 +6,15 @@ use std::time::{Duration, SystemTime};
 
 use axe::output::{Delivery, Item, Stream as OutStream};
 use axe::{
-    CaptureLimits, Command, IfRunning, Limits, Owned, Process, ProcessId, Replay, SignalTarget, SpawnOptions,
-    Status as ProcStatus, WinSize,
+    CaptureLimits, Command, ExitReason, IfRunning, Limits, Owned, Process, ProcessId, Replay, SignalTarget,
+    SpawnOptions, Status as ProcStatus, UsageScope, WinSize,
 };
 use axe_proto::axe::v1 as pb;
 use futures::StreamExt;
-use tonic::{Request, Response, Status, Streaming};
+use tonic::{Code, Request, Response, Status, Streaming};
 
 use crate::Daemon;
-use crate::errors::status;
+use crate::errors::{status, with_reason};
 use crate::exec::{self, EventStream, async_stream};
 
 pub struct Processes {
@@ -28,6 +28,14 @@ impl Processes {
 
     fn lookup(&self, r: Option<&pb::ProcessRef>) -> Result<Arc<Process>, Status> {
         let sup = &self.daemon.supervisor;
+        let instance = sup.lifecycle().instance();
+        if let Some(r) = r.filter(|r| !r.instance_id.is_empty() && r.instance_id != instance) {
+            return Err(with_reason(
+                Code::NotFound,
+                format!("process ids from instance {} are unknown to instance {instance}", r.instance_id),
+                "INSTANCE_CHANGED",
+            ));
+        }
         match r.and_then(|r| r.r#ref.as_ref()) {
             Some(pb::process_ref::Ref::Id(id)) => id
                 .parse::<ProcessId>()
@@ -46,8 +54,8 @@ impl Processes {
             spec.filter(|s| !s.command.is_empty()).ok_or_else(|| Status::invalid_argument("command is required"))?;
         let mut cmd = Command::new(spec.command, exec::cwd(&self.daemon.root, &spec.cwd)?);
         cmd.env = spec.env.into_iter().collect();
-        cmd.limits = self.daemon.child_limits(limits(spec.limits)?);
-        cmd.user = exec::user(spec.user).await?;
+        cmd.limits = self.daemon.child_limits(limits(spec.limits)?).map_err(status)?;
+        cmd.user = self.daemon.user(spec.user).await?;
         cmd.stdio = exec::stdio(spec.terminal.map(|t| (t.cols, t.rows)), spec.stdin);
         Ok(cmd)
     }
@@ -106,7 +114,21 @@ fn duration(d: Duration) -> Option<prost_types::Duration> {
 }
 
 fn exit(e: &axe::Exit) -> pb::Exit {
-    pb::Exit { exit_code: e.status.code(), signal: e.status.signal(), timed_out: e.timed_out, oom_killed: e.oom_killed }
+    let reason = match e.reason {
+        ExitReason::Exited => pb::ExitReason::Exited,
+        ExitReason::Signaled => pb::ExitReason::Signaled,
+        ExitReason::TimedOut => pb::ExitReason::TimedOut,
+        ExitReason::OomKilled => pb::ExitReason::OomKilled,
+        ExitReason::Killed => pb::ExitReason::Killed,
+        ExitReason::OwnerGone => pb::ExitReason::OwnerGone,
+        ExitReason::Shutdown => pb::ExitReason::Shutdown,
+        _ => pb::ExitReason::Unspecified,
+    };
+    pb::Exit { exit_code: e.status.code(), signal: e.status.signal(), reason: reason as i32 }
+}
+
+fn scope(tree: bool) -> i32 {
+    (if tree { pb::UsageScope::Tree } else { pb::UsageScope::Leader }) as i32
 }
 
 fn describe(p: &Process, instance: &str) -> pb::Process {
@@ -126,16 +148,30 @@ fn describe(p: &Process, instance: &str) -> pb::Process {
         stdin_offset: p.stdin_offset(),
         ..pb::Process::default()
     };
-    if let ProcStatus::Exited(e) = p.status() {
-        out.state = pb::State::Exited as i32;
-        out.pid = 0;
-        out.exited_at = timestamp(e.at);
-        out.exit = Some(exit(&e));
-        out.usage = Some(pb::Usage {
-            user_cpu: duration(e.usage.user_cpu),
-            system_cpu: duration(e.usage.system_cpu),
-            peak_memory_bytes: e.usage.peak_memory_bytes,
-        });
+    match p.status() {
+        ProcStatus::Exited(e) => {
+            out.state = pb::State::Exited as i32;
+            out.pid = 0;
+            out.exited_at = timestamp(e.at);
+            out.exit = Some(exit(&e));
+            out.usage = Some(pb::Usage {
+                user_cpu: duration(e.usage.user_cpu),
+                system_cpu: duration(e.usage.system_cpu),
+                peak_memory_bytes: e.usage.peak_memory_bytes,
+                scope: scope(p.has_cgroup()),
+                ..pb::Usage::default()
+            });
+        }
+        ProcStatus::Running => {
+            out.usage = p.usage().map(|u| pb::Usage {
+                user_cpu: duration(u.user_cpu),
+                system_cpu: duration(u.system_cpu),
+                peak_memory_bytes: u.peak_memory_bytes.unwrap_or(0),
+                memory_bytes: u.memory_bytes,
+                tasks: u32::try_from(u.tasks).unwrap_or(u32::MAX),
+                scope: scope(u.scope == UsageScope::Tree),
+            });
+        }
     }
     out
 }
@@ -200,7 +236,15 @@ impl pb::processes_server::Processes for Processes {
         let req = req.into_inner();
         let cmd = self.command(req.spec).await?;
         let limits = CaptureLimits { stdout_bytes: req.stdout_limit_bytes, stderr_bytes: req.stderr_limit_bytes };
-        let r = self.daemon.supervisor.capture(cmd, limits).await.map_err(status)?;
+        let sup = &self.daemon.supervisor;
+        let r = if req.request_id.is_empty() {
+            sup.capture(cmd, limits).await
+        } else {
+            let retain =
+                usize::try_from(req.retain_bytes).map_err(|_| Status::invalid_argument("retain_bytes too large"))?;
+            sup.capture_once(cmd, limits, req.request_id, retain).await
+        }
+        .map_err(status)?;
         Ok(Response::new(pb::ExecResponse {
             exit: Some(exit(&r.exit)),
             stdout_truncated: r.stdout.truncated,
@@ -221,14 +265,14 @@ impl pb::processes_server::Processes for Processes {
         Ok(Response::new(follow(process, reader, instance, replay, None)))
     }
 
-    async fn wait(&self, req: Request<pb::ProcessRef>) -> Result<Response<pb::Process>, Status> {
-        let process = self.lookup(Some(&req.into_inner()))?;
+    async fn wait(&self, req: Request<pb::WaitRequest>) -> Result<Response<pb::Process>, Status> {
+        let process = self.lookup(req.into_inner().process.as_ref())?;
         process.wait().await;
         Ok(Response::new(self.describe(&process)))
     }
 
-    async fn get(&self, req: Request<pb::ProcessRef>) -> Result<Response<pb::Process>, Status> {
-        let process = self.lookup(Some(&req.into_inner()))?;
+    async fn get(&self, req: Request<pb::GetRequest>) -> Result<Response<pb::Process>, Status> {
+        let process = self.lookup(req.into_inner().process.as_ref())?;
         Ok(Response::new(self.describe(&process)))
     }
 

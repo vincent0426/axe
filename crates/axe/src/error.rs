@@ -17,6 +17,33 @@ pub enum Error {
     Conflict(String),
     #[error("{0}")]
     ResourceExhausted(String),
+    /// The name belongs to a running process. A kind of conflict.
+    #[error("{0}")]
+    NameInUse(String),
+    /// The request id was used for a spawn with a different command or
+    /// options. A kind of conflict.
+    #[error("{0}")]
+    RequestIdConflict(String),
+    /// The process a request id started was forgotten, so its outcome is
+    /// gone. A kind of failed precondition.
+    #[error("{0}")]
+    RequestExpired(String),
+    /// Running processes hold the whole output budget or every process
+    /// slot. A kind of resource exhaustion.
+    #[error("{0}")]
+    BudgetExhausted(String),
+    /// The process has exited, so it takes no more input or resizes. A
+    /// kind of failed precondition.
+    #[error("{0}")]
+    ProcessExited(String),
+    /// A requested limit is above what is allowed. A kind of invalid
+    /// argument.
+    #[error("{0}")]
+    LimitExceeded(String),
+    /// Processes are frozen, so none may start until they are thawed. A
+    /// kind of failed precondition.
+    #[error("{0}")]
+    Frozen(String),
     #[error("{context}: {source}")]
     Io {
         context: String,

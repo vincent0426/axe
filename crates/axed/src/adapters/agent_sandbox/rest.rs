@@ -53,6 +53,7 @@ pub async fn serve(
     let idle = daemon.agent_sandbox.idle_timeout;
     let app = Router::new()
         .route("/v1/health", any(health))
+        .route("/readyz", any(health))
         .route("/v1/metadata", any(metadata))
         .route("/v1/files", any(files))
         .route("/v1/files/", any(files))
@@ -138,7 +139,7 @@ impl IntoResponse for ApiError {
 type ApiResult = Result<Response, ApiError>;
 
 async fn authenticate(State(token): State<Token>, req: Request, next: Next) -> Response {
-    if req.uri().path() == "/v1/health" || !token.enabled() {
+    if matches!(req.uri().path(), "/v1/health" | "/readyz") || !token.enabled() {
         return next.run(req).await;
     }
     let authorized = {

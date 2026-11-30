@@ -47,6 +47,8 @@ pub(super) struct Child<'a> {
     pub drop_groups: bool,
     /// `RLIMIT_*`, the soft limit and the hard limit.
     pub rlimits: &'a [(c_int, u64, u64)],
+    /// Written to the child's own `oom_score_adj`, best effort.
+    pub oom_score_adj: Option<&'a [u8]>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -154,6 +156,8 @@ pub(super) fn spawn_as(
         drop_groups: child.drop_groups,
         rlimits: child.rlimits.as_ptr(),
         n_rlimits: child.rlimits.len(),
+        oom_score_adj: child.oom_score_adj.map_or(std::ptr::null(), <[u8]>::as_ptr),
+        n_oom_score_adj: child.oom_score_adj.map_or(0, <[u8]>::len),
         err: AtomicI32::new(0),
     };
     let mut stack = MaybeUninit::<Stack>::uninit();
@@ -253,6 +257,8 @@ struct Ctx {
     drop_groups: bool,
     rlimits: *const (c_int, u64, u64),
     n_rlimits: usize,
+    oom_score_adj: *const u8,
+    n_oom_score_adj: usize,
     /// Set by the child when it fails before `execve`.
     err: AtomicI32,
 }
@@ -320,6 +326,18 @@ unsafe fn exec(ctx: &Ctx) -> Result<(), c_int> {
         }
         if ctx.procs >= 0 {
             check(sys(libc::SYS_write, [ctx.procs as usize, b"0".as_ptr() as usize, 1, 0, 0, 0]))?;
+        }
+        // Before the user changes: a process that switched users can no
+        // longer write its own /proc files. A vfork child sets only its
+        // own value, not that of the parent whose memory it shares.
+        if ctx.n_oom_score_adj > 0 {
+            let path = c"/proc/self/oom_score_adj";
+            let flags = (libc::O_WRONLY | libc::O_CLOEXEC) as usize;
+            let fd = sys(libc::SYS_openat, [libc::AT_FDCWD as isize as usize, path.as_ptr() as usize, flags, 0, 0, 0]);
+            if fd >= 0 {
+                sys(libc::SYS_write, [fd as usize, ctx.oom_score_adj as usize, ctx.n_oom_score_adj, 0, 0, 0]);
+                sys(libc::SYS_close, [fd as usize, 0, 0, 0, 0, 0]);
+            }
         }
         if let Some((uid, gid)) = ctx.user {
             check(sys(libc::SYS_setgid, [gid as usize, 0, 0, 0, 0, 0]))?;
