@@ -45,6 +45,7 @@ A gRPC call gets `UNAUTHENTICATED`.
 - **Unsupported methods** return `405` with an `Allow` header and the plain-text body `method not allowed`.
 - **Booleans** in the query accept `1`, `t`, `T`, `TRUE`, `true`, `True` and `0`, `f`, `F`, `FALSE`, `false`, `False`. An empty value or an absent parameter is `false`. Anything else is `400 INVALID_ARGUMENT` with the message `<name> "<value>" must be a boolean`.
 - **Timeouts.** A connection that waits `--http-idle-timeout` (default `60s`) for a request, has writes stuck that long, or stalls an upload that long is closed.
+- **Query strings** are parsed as Go's `url.ParseQuery` parses them: a parameter with a malformed `%` escape or a `;` is dropped, and the first of repeated parameters counts.
 
 ## GET /v1/health
 
@@ -115,16 +116,19 @@ GET /v1/files/{path}?type=&stat=&recursive=&max_depth=
 
 | Request header | Behavior |
 | --- | --- |
-| `If-Unmodified-Since` | `412` with an empty body if the file changed after the date. |
-| `If-Modified-Since` | `304` with an empty body if the file has not changed since the date. |
+| `If-Match` | `412` with an empty body unless the list contains `*`, since files have no ETag. |
+| `If-Unmodified-Since` | Without `If-Match`: `412` with an empty body if the file changed after the date. |
+| `If-None-Match` | `304` with an empty body if the list contains `*`. Any other value means the file is sent, whatever `If-Modified-Since` says. |
+| `If-Modified-Since` | Without `If-None-Match`: `304` with an empty body if the file has not changed since the date. |
 | `Range: bytes=a-b`, `a-`, `-n` | `206` with `Content-Range: bytes a-b/size`. |
-| `Range` that cannot be satisfied | `416` with `Content-Range: bytes */size` and the body `invalid range: failed to overlap`. |
-| `Range` with several ranges, or not in `bytes=` units | Ignored: a full `200`. |
-| `If-Range` | The range applies only if the value equals the file's `Last-Modified`. |
+| `Range` with several ranges | `206` with a `multipart/byteranges` body, one part per range. Ranges that together exceed the file's size are ignored: a full `200`. |
+| `Range` that starts past the end of the file | `416` with `Content-Range: bytes */size` and the body `invalid range: failed to overlap`. An empty file answers `200` instead. |
+| Malformed `Range`, or not in `bytes=` units | `416` with the body `invalid range`. |
+| `If-Range` | The range applies only if the value is a date in the same second as the file's modification time. An entity tag never matches. |
 
-`HEAD` returns the same headers without a body.
+Dates compare at one-second granularity, as `Last-Modified` carries no fraction. A file modified exactly at the Unix epoch counts as having no known modification time: it gets no `Last-Modified`, and `If-Modified-Since` and `If-Unmodified-Since` are ignored. `HEAD` returns the same headers without a body.
 
-**A directory** returns `200` with a listing. Without `recursive` it lists direct children. Entries are in lexical order, each directory before its contents. Symlinks show their target's metadata and are never descended into; broken symlinks and ones that point outside the root are left out. A listing that passes 10,000 entries is `400`, whatever its depth, including a listing of direct children; limit the depth or list a subdirectory.
+**A directory** returns `200` with a listing. Without `recursive` it lists direct children. Entries are in lexical order, each directory before its contents. Symlinks show their target's metadata and are never descended into; broken symlinks and ones that point outside the root are left out. A recursive listing deeper than one level that passes 10,000 entries is `400`; limit the depth or list a subdirectory. A listing of direct children has no entry limit.
 
 ```json
 {"path":"/notes","entries":[{"name":"hello.txt","size":5,"type":"file","modified_at":"2026-11-30T00:22:16.4005Z","mode":"0644"}]}

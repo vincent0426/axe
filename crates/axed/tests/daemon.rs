@@ -1032,3 +1032,21 @@ async fn negative_substrate_timeouts_are_refused() {
         .unwrap_err();
     assert_eq!(err.code(), tonic::Code::InvalidArgument, "{err:?}");
 }
+
+/// sandboxd caps only recursive listings; a flat one lists everything.
+#[tokio::test]
+async fn flat_listings_are_not_capped() {
+    let d = start(&[]).await;
+    let dir = d.root.path().join("ws/big");
+    std::fs::create_dir_all(&dir).unwrap();
+    for i in 0..10_001 {
+        std::fs::write(dir.join(i.to_string()), b"").unwrap();
+    }
+    let reply = http(d.rest_port, "GET /v1/files/big HTTP/1.1\r\n\r\n").await;
+    assert!(reply.starts_with("HTTP/1.1 200"), "{}", &reply[..reply.len().min(300)]);
+    let body = &reply[reply.find("\r\n\r\n").unwrap() + 4..];
+    let listing: serde_json::Value = serde_json::from_str(body).unwrap();
+    assert_eq!(listing["entries"].as_array().unwrap().len(), 10_001);
+    let recursive = http(d.rest_port, "GET /v1/files/big?recursive=true HTTP/1.1\r\n\r\n").await;
+    assert!(recursive.starts_with("HTTP/1.1 400"), "{}", &recursive[..recursive.len().min(300)]);
+}

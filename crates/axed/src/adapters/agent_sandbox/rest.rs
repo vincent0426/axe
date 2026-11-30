@@ -2,6 +2,7 @@
 //! `/v1/health`, `/v1/metadata`), wire-compatible with sandboxd.
 
 use std::io::{Seek, SeekFrom};
+use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime};
@@ -26,7 +27,8 @@ use crate::fileio::{self, Sink, blocking};
 use crate::listen::ConnectionLimit;
 use crate::timefmt::rfc3339;
 
-const MAX_LISTING_ENTRIES: usize = 10_000;
+/// sandboxd's cap on a recursive listing. A flat listing has none.
+const MAX_RECURSIVE_ENTRIES: usize = 10_000;
 const DOWNLOAD_CHUNK: usize = 1 << 20;
 const EXTRACT_LIMITS: ExtractLimits = ExtractLimits { max_entries: 100_000, max_bytes: 1 << 30 };
 
@@ -215,19 +217,17 @@ struct DirectoryListing {
 struct Query(Vec<(String, String)>);
 
 impl Query {
+    /// Parses the query as Go's `url.ParseQuery` does: pairs with a `;` or
+    /// a malformed escape are dropped.
     fn parse(uri: &Uri) -> Self {
+        let pairs = uri.query().unwrap_or_default().split('&').filter(|p| !p.is_empty() && !p.contains(';'));
         Query(
-            uri.query()
-                .map(|q| {
-                    q.split('&')
-                        .filter(|p| !p.is_empty())
-                        .map(|p| {
-                            let (k, v) = p.split_once('=').unwrap_or((p, ""));
-                            (decode_query(k), decode_query(v))
-                        })
-                        .collect()
+            pairs
+                .filter_map(|p| {
+                    let (k, v) = p.split_once('=').unwrap_or((p, ""));
+                    Some((decode_query(k)?, decode_query(v)?))
                 })
-                .unwrap_or_default(),
+                .collect(),
         )
     }
 
@@ -254,34 +254,36 @@ impl Query {
     }
 }
 
-fn decode_query(s: &str) -> String {
+/// A query key or value as Go's `url.QueryUnescape` decodes it.
+fn decode_query(s: &str) -> Option<String> {
     let plus = s.replace('+', " ");
-    String::from_utf8_lossy(&percent_decode(&plus)).into_owned()
+    Some(String::from_utf8_lossy(&percent_decode(&plus)?).into_owned())
 }
 
-fn percent_decode(s: &str) -> Vec<u8> {
+/// Decodes `%XX` escapes. `None` for a `%` not followed by two hex digits,
+/// which Go refuses.
+fn percent_decode(s: &str) -> Option<Vec<u8>> {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
-        if b[i] == b'%'
-            && i + 2 < b.len()
-            && let (Some(h), Some(l)) = ((b[i + 1] as char).to_digit(16), (b[i + 2] as char).to_digit(16))
-        {
-            out.push((h * 16 + l) as u8);
-            i += 3;
+        if b[i] != b'%' {
+            out.push(b[i]);
+            i += 1;
             continue;
         }
-        out.push(b[i]);
-        i += 1;
+        let hex = |at: usize| b.get(at).and_then(|c| (*c as char).to_digit(16));
+        out.push((hex(i + 1)? * 16 + hex(i + 2)?) as u8);
+        i += 3;
     }
-    out
+    Some(out)
 }
 
 /// The decoded `{path}` after `/v1/files/`.
 fn file_path(uri: &Uri) -> Result<String, ApiError> {
     let raw = uri.path().strip_prefix("/v1/files").unwrap_or_default().trim_start_matches('/');
-    String::from_utf8(percent_decode(raw)).map_err(|_| ApiError::bad("path is not valid UTF-8"))
+    let decoded = percent_decode(raw).ok_or_else(|| ApiError::bad("invalid URL escape in path"))?;
+    String::from_utf8(decoded).map_err(|_| ApiError::bad("path is not valid UTF-8"))
 }
 
 async fn files(State(d): State<Arc<Daemon>>, req: Request) -> Response {
@@ -332,9 +334,9 @@ async fn get_file(d: Arc<Daemon>, req: Request) -> ApiResult {
     match opened {
         Opened::Directory(_) => {
             let depth = if recursive { max_depth } else { Some(1) };
+            let limit = if depth == Some(1) { usize::MAX } else { MAX_RECURSIVE_ENTRIES };
             let p = path.clone();
-            let entries =
-                blocking(&d.agent_sandbox.root, move |root| root.list(&p, depth, MAX_LISTING_ENTRIES)).await?;
+            let entries = blocking(&d.agent_sandbox.root, move |root| root.list(&p, depth, limit)).await?;
             let listing = DirectoryListing {
                 path: if path.starts_with('/') { path } else { format!("/{path}") },
                 entries: entries.into_iter().map(FileEntry::from).collect(),
@@ -352,8 +354,10 @@ async fn get_file(d: Arc<Daemon>, req: Request) -> ApiResult {
     }
 }
 
-/// Streams a file with the conditional and single-range semantics of Go's
-/// `http.ServeContent`.
+/// Streams a file with the conditional and range semantics of Go's
+/// `http.ServeContent`, which sandboxd uses: the file has no ETag, its
+/// modification time is unknown when it is exactly the epoch, and several
+/// ranges make a `multipart/byteranges` body.
 async fn serve_file(
     headers: &HeaderMap,
     regions: Option<sendfile::Regions>,
@@ -361,50 +365,39 @@ async fn serve_file(
     entry: &Entry,
 ) -> ApiResult {
     let size = entry.size;
-    let last_modified = (entry.modified > SystemTime::UNIX_EPOCH)
+    let last_modified = (entry.modified != SystemTime::UNIX_EPOCH)
         .then(|| httpdate::fmt_http_date(crate::timefmt::clamp(entry.modified)));
-    let mtime_secs = entry.modified.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs();
-    let header_time =
-        |name| headers.get(name).and_then(|v| v.to_str().ok()).and_then(|v| httpdate::parse_http_date(v).ok());
-    let since_epoch = |t: SystemTime| t.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs();
-
-    let mut base = Response::builder()
-        .header(header::CONTENT_TYPE, "application/octet-stream")
-        .header(header::ACCEPT_RANGES, "bytes");
-    if let Some(lm) = &last_modified {
-        base = base.header(header::LAST_MODIFIED, lm);
-    }
-    if let Some(t) = header_time(header::IF_UNMODIFIED_SINCE)
-        && mtime_secs > since_epoch(t)
-    {
-        return Ok(base.status(StatusCode::PRECONDITION_FAILED).body(Body::empty()).expect("valid response"));
-    }
-    if let Some(t) = header_time(header::IF_MODIFIED_SINCE)
-        && mtime_secs <= since_epoch(t)
-    {
-        return Ok(base.status(StatusCode::NOT_MODIFIED).body(Body::empty()).expect("valid response"));
-    }
-
-    let range_applies = match headers.get(header::IF_RANGE).and_then(|v| v.to_str().ok()) {
-        None => true,
-        Some(v) => last_modified.as_deref() == Some(v),
-    };
-    let range = headers.get(header::RANGE).and_then(|v| v.to_str().ok()).filter(|_| range_applies);
-    let (status, start, len) = match range.map(|r| parse_range(r, size)) {
-        None | Some(RangeSpec::Ignore) => (StatusCode::OK, 0, size),
-        Some(RangeSpec::Unsatisfiable) => {
-            return Ok(Response::builder()
-                .status(StatusCode::RANGE_NOT_SATISFIABLE)
-                .header(header::CONTENT_RANGE, format!("bytes */{size}"))
-                .body(Body::from("invalid range: failed to overlap\n"))
-                .expect("valid response"));
-        }
-        Some(RangeSpec::Bytes(start, end)) => {
-            base = base.header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{size}"));
-            (StatusCode::PARTIAL_CONTENT, start, end - start + 1)
+    let builder = |status| {
+        let b = Response::builder().status(status);
+        match &last_modified {
+            Some(lm) => b.header(header::LAST_MODIFIED, lm),
+            None => b,
         }
     };
-    let base = base.status(status).header(header::CONTENT_LENGTH, len);
+    let octets = |b: axum::http::response::Builder| b.header(header::CONTENT_TYPE, "application/octet-stream");
+    let range = match preconditions(headers, entry.modified) {
+        Precondition::Failed => return Ok(empty(octets(builder(StatusCode::PRECONDITION_FAILED)))),
+        Precondition::NotModified => return Ok(empty(builder(StatusCode::NOT_MODIFIED))),
+        Precondition::Serve(range) => range,
+    };
+    let ranges = match range.map(|r| parse_range(r, size)).unwrap_or(Ok(Vec::new())) {
+        Ok(r) if r.iter().fold(0u64, |sum, r| sum.saturating_add(r.length)) > size => Vec::new(),
+        Ok(r) => r,
+        // Some clients send a range with every request; an empty file
+        // answers them in full rather than with 416.
+        Err(RangeError::NoOverlap) if size == 0 => Vec::new(),
+        Err(e) => return Ok(range_error(e, size)),
+    };
+    let base = octets(builder(StatusCode::OK)).header(header::ACCEPT_RANGES, "bytes");
+    let (base, start, len) = match ranges.as_slice() {
+        [] => (base.status(StatusCode::OK), 0, size),
+        [r] => {
+            let base = base.status(StatusCode::PARTIAL_CONTENT).header(header::CONTENT_RANGE, r.content_range(size));
+            (base, r.start, r.length)
+        }
+        _ => return Ok(multipart(base, file, &ranges, size)),
+    };
+    let base = base.header(header::CONTENT_LENGTH, len);
     if let Some(regions) = regions {
         return Ok(base.body(sendfile::body(regions, file, start, len)).expect("valid response"));
     }
@@ -412,33 +405,248 @@ async fn serve_file(
     Ok(base.body(Body::from_stream(fileio::chunks(file, len, DOWNLOAD_CHUNK))).expect("valid response"))
 }
 
-enum RangeSpec {
-    Ignore,
-    Unsatisfiable,
-    Bytes(u64, u64),
+fn empty(builder: axum::http::response::Builder) -> Response {
+    builder.body(Body::empty()).expect("valid response")
 }
 
-fn parse_range(spec: &str, size: u64) -> RangeSpec {
-    let Some(ranges) = spec.strip_prefix("bytes=") else { return RangeSpec::Ignore };
-    if ranges.contains(',') {
-        return RangeSpec::Ignore;
-    }
-    let Some((a, b)) = ranges.trim().split_once('-') else { return RangeSpec::Ignore };
-    let (start, end) = match (a.trim(), b.trim()) {
-        ("", n) => match n.parse::<u64>() {
-            Ok(0) | Err(_) => return RangeSpec::Unsatisfiable,
-            Ok(n) => (size.saturating_sub(n), size.saturating_sub(1)),
-        },
-        (s, "") => match s.parse::<u64>() {
-            Ok(s) => (s, size.saturating_sub(1)),
-            Err(_) => return RangeSpec::Ignore,
-        },
-        (s, e) => match (s.parse::<u64>(), e.parse::<u64>()) {
-            (Ok(s), Ok(e)) if s <= e => (s, e.min(size.saturating_sub(1))),
-            _ => return RangeSpec::Ignore,
-        },
+/// A 416 as Go's `http.Error` writes it.
+fn range_error(e: RangeError, size: u64) -> Response {
+    let mut b = Response::builder()
+        .status(StatusCode::RANGE_NOT_SATISFIABLE)
+        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
+    let message = match e {
+        RangeError::Invalid => "invalid range\n",
+        RangeError::NoOverlap => {
+            b = b.header(header::CONTENT_RANGE, format!("bytes */{size}"));
+            "invalid range: failed to overlap\n"
+        }
     };
-    if size == 0 || start >= size { RangeSpec::Unsatisfiable } else { RangeSpec::Bytes(start, end) }
+    b.body(Body::from(message)).expect("valid response")
+}
+
+/// A `multipart/byteranges` body laid out as Go's `mime/multipart` writes it.
+fn multipart(base: axum::http::response::Builder, file: std::fs::File, ranges: &[ByteRange], size: u64) -> Response {
+    let mut boundary = [0u8; 30];
+    // A boundary that happens to repeat only makes the body ambiguous to
+    // parse, so a failed getrandom is not worth refusing the download for.
+    let _ = rustix::rand::getrandom(&mut boundary, rustix::rand::GetRandomFlags::empty());
+    let boundary = hex::encode(boundary);
+    let heads: Vec<bytes::Bytes> = ranges
+        .iter()
+        .enumerate()
+        .map(|(i, r)| {
+            let sep = if i == 0 { "" } else { "\r\n" };
+            let range = r.content_range(size);
+            format!("{sep}--{boundary}\r\nContent-Range: {range}\r\nContent-Type: application/octet-stream\r\n\r\n")
+                .into()
+        })
+        .collect();
+    let tail = bytes::Bytes::from(format!("\r\n--{boundary}--\r\n"));
+    let len = heads.iter().map(|h| h.len() as u64).sum::<u64>()
+        + ranges.iter().map(|r| r.length).sum::<u64>()
+        + tail.len() as u64;
+    let file = Arc::new(file);
+    let parts = heads.into_iter().zip(ranges.to_vec()).map(move |(head, r)| {
+        futures::stream::once(std::future::ready(Ok(head))).chain(read_at(Arc::clone(&file), r.start, r.length))
+    });
+    let body = futures::stream::iter(parts).flatten().chain(futures::stream::once(std::future::ready(Ok(tail))));
+    base.status(StatusCode::PARTIAL_CONTENT)
+        .header(header::CONTENT_TYPE, format!("multipart/byteranges; boundary={boundary}"))
+        .header(header::CONTENT_LENGTH, len)
+        .body(Body::from_stream(body))
+        .expect("valid response")
+}
+
+/// `len` bytes of `file` from `start`, read without moving a shared offset.
+fn read_at(file: Arc<std::fs::File>, start: u64, len: u64) -> impl Stream<Item = std::io::Result<bytes::Bytes>> {
+    futures::stream::try_unfold((start, len), move |(at, left)| {
+        let file = Arc::clone(&file);
+        async move {
+            if left == 0 {
+                return Ok(None);
+            }
+            let n = left.min(DOWNLOAD_CHUNK as u64) as usize;
+            let read = tokio::task::spawn_blocking(move || {
+                let mut buf = vec![0; n];
+                file.read_exact_at(&mut buf, at).map(|()| buf)
+            });
+            let buf = read.await.map_err(std::io::Error::other)??;
+            Ok(Some((bytes::Bytes::from(buf), (at + n as u64, left - n as u64))))
+        }
+    })
+}
+
+/// What Go's `checkPreconditions` decides for a file with no ETag.
+#[derive(Debug, PartialEq)]
+enum Precondition<'a> {
+    Failed,
+    NotModified,
+    /// Serve the file, honouring this `Range` header if there is one.
+    Serve(Option<&'a [u8]>),
+}
+
+fn header_value(headers: &HeaderMap, name: header::HeaderName) -> Option<&[u8]> {
+    headers.get(name).map(|v| v.as_bytes()).filter(|v| !v.is_empty())
+}
+
+fn http_date(v: &[u8]) -> Option<i64> {
+    let t = httpdate::parse_http_date(std::str::from_utf8(v).ok()?).ok()?;
+    Some(unix_seconds(t))
+}
+
+/// Whole seconds since the epoch, rounded down, as Go's `Time.Unix`.
+fn unix_seconds(t: SystemTime) -> i64 {
+    match t.duration_since(SystemTime::UNIX_EPOCH) {
+        Ok(d) => d.as_secs() as i64,
+        Err(e) => -(e.duration().as_secs() as i64) - i64::from(e.duration().subsec_nanos() > 0),
+    }
+}
+
+fn preconditions(headers: &HeaderMap, modified: SystemTime) -> Precondition<'_> {
+    // Go treats a modification time of exactly the epoch as unknown.
+    let known = modified != SystemTime::UNIX_EPOCH;
+    let mtime = unix_seconds(modified);
+    let unmodified = match header_value(headers, header::IF_MATCH) {
+        Some(v) => Some(lists_any(v)),
+        None => header_value(headers, header::IF_UNMODIFIED_SINCE)
+            .filter(|_| known)
+            .and_then(http_date)
+            .map(|since| mtime <= since),
+    };
+    if unmodified == Some(false) {
+        return Precondition::Failed;
+    }
+    match header_value(headers, header::IF_NONE_MATCH) {
+        Some(v) if lists_any(v) => return Precondition::NotModified,
+        Some(_) => {}
+        None => {
+            let since = header_value(headers, header::IF_MODIFIED_SINCE).filter(|_| known).and_then(http_date);
+            if since.is_some_and(|since| mtime <= since) {
+                return Precondition::NotModified;
+            }
+        }
+    }
+    let range = header_value(headers, header::RANGE).filter(|_| match header_value(headers, header::IF_RANGE) {
+        None => true,
+        // An ETag never matches, since the file has none.
+        Some(v) => scan_etag(v).is_none() && http_date(v) == Some(mtime),
+    });
+    Precondition::Serve(range)
+}
+
+/// Go's `textproto.TrimString`.
+fn trim(mut v: &[u8]) -> &[u8] {
+    let space = |c: &u8| matches!(c, b' ' | b'\t' | b'\n' | b'\r');
+    while v.first().is_some_and(space) {
+        v = &v[1..];
+    }
+    while v.last().is_some_and(space) {
+        v = &v[..v.len() - 1];
+    }
+    v
+}
+
+/// Go's `scanETag`: the rest of `v` after a leading entity tag, or `None`
+/// if it does not start with one.
+fn scan_etag(v: &[u8]) -> Option<&[u8]> {
+    let v = trim(v);
+    let start = if v.starts_with(b"W/") { 2 } else { 0 };
+    if v.len() < start + 2 || v[start] != b'"' {
+        return None;
+    }
+    for (i, &c) in v.iter().enumerate().skip(start + 1) {
+        match c {
+            b'"' => return Some(&v[i + 1..]),
+            0x21 | 0x23..=0x7e | 0x80.. => {}
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Whether an `If-Match` or `If-None-Match` list matches a resource with
+/// no ETag, which only `*` does. Go stops at the first malformed entry.
+fn lists_any(mut v: &[u8]) -> bool {
+    loop {
+        v = trim(v);
+        match v.first() {
+            None => return false,
+            Some(b',') => v = &v[1..],
+            Some(b'*') => return true,
+            Some(_) => match scan_etag(v) {
+                Some(rest) => v = rest,
+                None => return false,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ByteRange {
+    start: u64,
+    length: u64,
+}
+
+impl ByteRange {
+    /// `bytes first-last/size`, where a zero-length range prints a last byte
+    /// before its first, as Go does.
+    fn content_range(&self, size: u64) -> String {
+        format!("bytes {}-{}/{size}", self.start, i128::from(self.start) + i128::from(self.length) - 1)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RangeError {
+    Invalid,
+    NoOverlap,
+}
+
+/// Go's `parseRange` for a non-empty `Range` header.
+fn parse_range(spec: &[u8], size: u64) -> Result<Vec<ByteRange>, RangeError> {
+    let spec = std::str::from_utf8(spec).map_err(|_| RangeError::Invalid)?;
+    let ranges = spec.strip_prefix("bytes=").ok_or(RangeError::Invalid)?;
+    // strconv.ParseInt: an optional sign, then decimal digits, within i64.
+    let int = |s: &str| s.parse::<i64>().ok().and_then(|n| u64::try_from(n).ok()).ok_or(RangeError::Invalid);
+    let trim = |s: &str| s.trim_matches([' ', '\t', '\n', '\r']).to_string();
+    let mut out = Vec::new();
+    let mut no_overlap = false;
+    for ra in ranges.split(',') {
+        let ra = trim(ra);
+        if ra.is_empty() {
+            continue;
+        }
+        let (start, end) = ra.split_once('-').ok_or(RangeError::Invalid)?;
+        let (start, end) = (trim(start), trim(end));
+        if start.is_empty() {
+            if end.is_empty() || end.starts_with('-') {
+                return Err(RangeError::Invalid);
+            }
+            let suffix = int(&end)?.min(size);
+            out.push(ByteRange { start: size - suffix, length: suffix });
+            continue;
+        }
+        let first = int(&start)?;
+        if first >= size {
+            no_overlap = true;
+            continue;
+        }
+        let last = match end.as_str() {
+            "" => size - 1,
+            end => {
+                let last = int(end)?;
+                if first > last {
+                    return Err(RangeError::Invalid);
+                }
+                last.min(size - 1)
+            }
+        };
+        out.push(ByteRange { start: first, length: last - first + 1 });
+    }
+    if no_overlap && out.is_empty() {
+        return Err(RangeError::NoOverlap);
+    }
+    Ok(out)
 }
 
 fn parse_mode(v: Option<&str>, default: u32) -> Result<u32, ApiError> {
@@ -632,3 +840,174 @@ async fn post_file(d: Arc<Daemon>, req: Request) -> ApiResult {
     blocking(&d.agent_sandbox.root, move |root| root.transfer(&src, &dst, how, overwrite)).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    fn r(start: u64, length: u64) -> ByteRange {
+        ByteRange { start, length }
+    }
+
+    /// Go's `ParseRangeTests` (net/http/range_test.go), where Go's nil
+    /// stands for either an error or no ranges; here each says which.
+    #[test]
+    fn ranges_parse_like_go() {
+        use RangeError::*;
+        type Case = (&'static str, u64, Result<Vec<ByteRange>, RangeError>);
+        let cases: &[Case] = &[
+            ("foo", 0, Err(Invalid)),
+            ("bytes=", 0, Ok(vec![])),
+            ("bytes=7", 10, Err(Invalid)),
+            ("bytes= 7 ", 10, Err(Invalid)),
+            ("bytes=1-", 0, Err(NoOverlap)),
+            ("bytes=5-4", 10, Err(Invalid)),
+            ("bytes=0-2,5-4", 10, Err(Invalid)),
+            ("bytes=2-5,4-3", 10, Err(Invalid)),
+            ("bytes=--5,4--3", 10, Err(Invalid)),
+            ("bytes=A-", 10, Err(Invalid)),
+            ("bytes=A- ", 10, Err(Invalid)),
+            ("bytes=A-Z", 10, Err(Invalid)),
+            ("bytes= -Z", 10, Err(Invalid)),
+            ("bytes=5-Z", 10, Err(Invalid)),
+            ("bytes=Ran-dom, garbage", 10, Err(Invalid)),
+            ("bytes=0x01-0x02", 10, Err(Invalid)),
+            ("bytes=         ", 10, Ok(vec![])),
+            ("bytes= , , ,   ", 10, Ok(vec![])),
+            ("bytes=0-9", 10, Ok(vec![r(0, 10)])),
+            ("bytes=0-", 10, Ok(vec![r(0, 10)])),
+            ("bytes=5-", 10, Ok(vec![r(5, 5)])),
+            ("bytes=0-20", 10, Ok(vec![r(0, 10)])),
+            ("bytes=15-,0-5", 10, Ok(vec![r(0, 6)])),
+            ("bytes=1-2,5-", 10, Ok(vec![r(1, 2), r(5, 5)])),
+            ("bytes=-2 , 7-", 11, Ok(vec![r(9, 2), r(7, 4)])),
+            ("bytes=0-0 ,2-2, 7-", 11, Ok(vec![r(0, 1), r(2, 1), r(7, 4)])),
+            ("bytes=-5", 10, Ok(vec![r(5, 5)])),
+            ("bytes=-15", 10, Ok(vec![r(0, 10)])),
+            ("bytes=0-499", 10000, Ok(vec![r(0, 500)])),
+            ("bytes=500-999", 10000, Ok(vec![r(500, 500)])),
+            ("bytes=-500", 10000, Ok(vec![r(9500, 500)])),
+            ("bytes=9500-", 10000, Ok(vec![r(9500, 500)])),
+            ("bytes=0-0,-1", 10000, Ok(vec![r(0, 1), r(9999, 1)])),
+            ("bytes=500-600,601-999", 10000, Ok(vec![r(500, 101), r(601, 399)])),
+            ("bytes=500-700,601-999", 10000, Ok(vec![r(500, 201), r(601, 399)])),
+            ("bytes=   1 -2   ,  4- 5, 7 - 8 , ,,", 11, Ok(vec![r(1, 2), r(4, 2), r(7, 2)])),
+            // Beyond Go's table: units, signs and overflow as strconv sees them.
+            ("items=0-1", 10, Err(Invalid)),
+            ("Bytes=0-1", 10, Err(Invalid)),
+            ("bytes=+1-2", 10, Ok(vec![r(1, 2)])),
+            ("bytes=9223372036854775808-", 10, Err(Invalid)),
+            ("bytes=-0", 10, Ok(vec![r(10, 0)])),
+            ("bytes=0-", 0, Err(NoOverlap)),
+            ("bytes=-5", 0, Ok(vec![r(0, 0)])),
+        ];
+        for (spec, size, want) in cases {
+            assert_eq!(&parse_range(spec.as_bytes(), *size), want, "{spec:?} of {size} bytes");
+        }
+        assert_eq!(r(10, 0).content_range(10), "bytes 10-9/10");
+        assert_eq!(r(0, 0).content_range(0), "bytes 0--1/0");
+    }
+
+    /// Go's `unescapeTests` (net/url/url_test.go).
+    #[test]
+    fn query_escapes_decode_like_go() {
+        let cases = [
+            ("", Some("")),
+            ("abc", Some("abc")),
+            ("1%41", Some("1A")),
+            ("1%41%42%43", Some("1ABC")),
+            ("%4a", Some("J")),
+            ("%6F", Some("o")),
+            ("%", None),
+            ("%a", None),
+            ("%1", None),
+            ("123%45%6", None),
+            ("%zzzzz", None),
+            ("a+b", Some("a b")),
+            ("a%20b", Some("a b")),
+            ("a%2Bb", Some("a+b")),
+        ];
+        for (input, want) in cases {
+            assert_eq!(decode_query(input).as_deref(), want, "{input:?}");
+        }
+        assert_eq!(percent_decode("a+b%2f"), Some(b"a+b/".to_vec()), "paths keep +");
+    }
+
+    fn query(q: &str) -> Query {
+        Query::parse(&format!("/v1/files/x?{q}").parse().unwrap())
+    }
+
+    /// strconv.ParseBool, on the first value of the key, after url.ParseQuery
+    /// drops pairs it cannot parse.
+    #[test]
+    fn booleans_parse_like_go() {
+        for v in ["1", "t", "T", "TRUE", "true", "True"] {
+            assert_eq!(query(&format!("stat={v}")).bool("stat").ok(), Some(true), "{v}");
+        }
+        for v in ["", "0", "f", "F", "FALSE", "false", "False"] {
+            assert_eq!(query(&format!("stat={v}")).bool("stat").ok(), Some(false), "{v}");
+        }
+        for v in ["yes", "tRUE", "2", "%20true"] {
+            assert!(query(&format!("stat={v}")).bool("stat").is_err(), "{v}");
+        }
+        assert_eq!(query("").bool("stat").ok(), Some(false));
+        assert_eq!(query("stat=1&stat=x").bool("stat").ok(), Some(true), "the first value counts");
+        assert_eq!(query("stat=%zz").bool("stat").ok(), Some(false), "a malformed pair is dropped");
+        assert_eq!(query("stat=1;x=2").bool("stat").ok(), Some(false), "a pair with ; is dropped");
+        assert_eq!(query("st%61t=1").bool("stat").ok(), Some(true), "keys are decoded");
+    }
+
+    fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
+        pairs.iter().map(|(k, v)| (k.parse().unwrap(), v.parse().unwrap())).collect()
+    }
+
+    /// Go's `TestServeContent` cases that apply to a file with no ETag,
+    /// plus the zero-time and one-second rules.
+    #[test]
+    fn conditional_requests_follow_go() {
+        use Precondition::*;
+        // Wed, 25 Jun 2014 17:12:18 GMT, plus nanoseconds Last-Modified drops.
+        let mtime = SystemTime::UNIX_EPOCH + Duration::new(1_403_716_338, 123);
+        let at = "Wed, 25 Jun 2014 17:12:18 GMT";
+        let later = "Wed, 25 Jun 2014 17:12:19 GMT";
+        let earlier = "Wed, 25 Jun 2014 17:12:16 GMT";
+        let cases: &[(&[(&str, &str)], Precondition)] = &[
+            (&[], Serve(None)),
+            (&[("range", "bytes=0-4")], Serve(Some(b"bytes=0-4"))),
+            (&[("if-modified-since", at)], NotModified),
+            (&[("if-modified-since", later)], NotModified),
+            (&[("if-modified-since", earlier)], Serve(None)),
+            (&[("if-modified-since", "not a date")], Serve(None)),
+            (&[("if-none-match", "*")], NotModified),
+            (&[("if-none-match", r#""foo""#)], Serve(None)),
+            (&[("if-none-match", ",")], Serve(None)),
+            // A present If-None-Match makes If-Modified-Since irrelevant.
+            (&[("if-none-match", r#""foo""#), ("if-modified-since", at)], Serve(None)),
+            (&[("if-match", "*")], Serve(None)),
+            (&[("if-match", r#""Z", "A""#)], Failed),
+            (&[("if-match", r#"W/"A""#)], Failed),
+            (&[("if-unmodified-since", at)], Serve(None)),
+            (&[("if-unmodified-since", earlier)], Failed),
+            (&[("if-unmodified-since", "not a date")], Serve(None)),
+            // If-Match decides alone when present.
+            (&[("if-match", "*"), ("if-unmodified-since", earlier)], Serve(None)),
+            (&[("range", "bytes=0-4"), ("if-range", at)], Serve(Some(b"bytes=0-4"))),
+            (&[("range", "bytes=0-4"), ("if-range", later)], Serve(None)),
+            (&[("range", "bytes=0-4"), ("if-range", r#""A""#)], Serve(None)),
+            (&[("range", "bytes=0-4"), ("if-range", "garbage")], Serve(None)),
+        ];
+        for (h, want) in cases {
+            assert_eq!(&preconditions(&headers(h), mtime), want, "{h:?}");
+        }
+
+        // An epoch modification time is unknown: no date check applies.
+        let epoch = SystemTime::UNIX_EPOCH;
+        let old = "Thu, 01 Jan 1970 00:00:00 GMT";
+        assert_eq!(preconditions(&headers(&[("if-modified-since", at)]), epoch), Serve(None));
+        assert_eq!(preconditions(&headers(&[("if-unmodified-since", old)]), epoch), Serve(None));
+        // If-Range still compares it, as Go only treats year 1 as unset there.
+        let range = [("range", "bytes=0-1"), ("if-range", old)];
+        assert_eq!(preconditions(&headers(&range), epoch), Serve(Some(b"bytes=0-1")));
+    }
