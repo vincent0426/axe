@@ -703,3 +703,36 @@ async fn end_input_closes_a_stdin_pipe_and_is_idempotent() {
     assert_eq!(p.wait().await.status, ExitStatus::Exited(0));
     p.end_input().await.expect("after the exit too");
 }
+
+#[tokio::test]
+async fn a_program_is_found_on_the_commands_own_path_and_keeps_its_name() {
+    let sup = supervisor();
+    let mut cmd = sh("tr '\\0' ' ' < /proc/$$/cmdline; [ -t 0 ] || cat");
+    cmd.env.push(("PATH".into(), "/nonexistent:/usr/bin:/bin".into()));
+    let (p, reader) = sup.spawn(cmd, attached()).unwrap();
+    let (out, _) = collect(reader.unwrap()).await;
+    assert!(String::from_utf8_lossy(&out).starts_with("sh -c "), "{out:?}");
+    assert_eq!(p.wait().await.status, ExitStatus::Exited(0), "stdin is /dev/null, so cat ends at once");
+
+    let mut missing = Command::new(["no-such-program"], slash());
+    missing.env.push(("PATH".into(), "/usr/bin:/bin".into()));
+    let err = sup.spawn(missing, attached()).unwrap_err();
+    assert!(matches!(err, Error::NotFound(_)), "{err:?}");
+}
+
+#[tokio::test]
+async fn children_get_blocking_stdio() {
+    let sup = supervisor();
+    let mut cmd = sh("for fd in 0 1 2; do grep '^flags' /proc/self/fdinfo/$fd; done");
+    cmd.stdio = Stdio::Pipes { stdin: true };
+    let (p, reader) = sup.spawn(cmd, attached()).unwrap();
+    let (out, _) = collect(reader.unwrap()).await;
+    let text = String::from_utf8_lossy(&out);
+    assert_eq!(text.lines().count(), 3, "{text}");
+    for line in text.lines() {
+        let flags = u32::from_str_radix(line.split_whitespace().nth(1).unwrap(), 8).unwrap();
+        assert_eq!(flags & libc::O_NONBLOCK as u32, 0, "{line}");
+    }
+    p.end_input().await.unwrap();
+    p.wait().await;
+}
