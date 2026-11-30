@@ -11,9 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axe::output::{Delivery, Item, Stream as OutStream};
-use axe::{
-    CaptureLimits, Command, Limits, Owned, Process, ProcessId, Replay, SignalTarget, SpawnOptions, Supervisor, WinSize,
-};
+use axe::{CaptureLimits, Command, Limits, Owned, Process, ProcessId, Replay, SignalTarget, SpawnOptions, WinSize};
 use axe_proto::process::v1 as pb;
 use futures::Stream;
 use tonic::{Request, Response, Status};
@@ -32,14 +30,24 @@ pub struct Numbers(Mutex<NumberTable>);
 struct NumberTable {
     last: i32,
     ids: HashMap<i32, ProcessId>,
+    /// Table size that triggers the next sweep for forgotten processes.
+    sweep_at: usize,
 }
 
+/// The table is swept no more often than every this many numbers.
+const MIN_SWEEP: usize = 64;
+
 impl Numbers {
-    /// Numbers `id`. Numbers of processes the engine has forgotten are
-    /// dropped first, so the table never outgrows the engine's.
-    pub fn assign(&self, supervisor: &Supervisor, id: ProcessId) -> i32 {
+    /// Numbers `id`. Numbers of processes the engine no longer tracks
+    /// (`is_live` false) are swept out once the table doubles since the last
+    /// sweep, so it stays within twice the engine's table and each number
+    /// costs O(1) amortized.
+    pub fn assign(&self, id: ProcessId, is_live: impl Fn(ProcessId) -> bool) -> i32 {
         let mut t = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        t.ids.retain(|_, id| supervisor.get(*id).is_some());
+        if t.ids.len() >= t.sweep_at {
+            t.ids.retain(|_, id| is_live(*id));
+            t.sweep_at = (2 * t.ids.len()).max(MIN_SWEEP);
+        }
         loop {
             t.last = t.last.checked_add(1).unwrap_or(1);
             let n = t.last;
@@ -184,7 +192,8 @@ impl pb::process_service_server::ProcessService for ProcessService {
             .supervisor
             .spawn(cmd, SpawnOptions { attach: Some(Delivery::Lossless), ..SpawnOptions::default() })
             .map_err(status)?;
-        let process_id = self.daemon.agent_sandbox.processes.assign(&self.daemon.supervisor, process.id());
+        let supervisor = &self.daemon.supervisor;
+        let process_id = self.daemon.agent_sandbox.processes.assign(process.id(), |id| supervisor.get(id).is_some());
         let events = process.events(reader.expect("attached spawn returns a reader"), Replay::Follow);
         let owner = Owned::new(process);
         let stream = async_stream(move |tx| async move {
@@ -296,5 +305,41 @@ impl ProcessService {
             stdout: r.stdout.data,
             stderr: r.stderr.data,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    fn id(n: u32) -> ProcessId {
+        format!("{n:032x}").parse().unwrap()
+    }
+
+    /// Numbering one more process must not look at every live one.
+    #[test]
+    fn numbering_costs_constant_amortized_time() {
+        let numbers = Numbers::default();
+        let checks = AtomicUsize::new(0);
+        const N: u32 = 10_000;
+        for n in 0..N {
+            numbers.assign(id(n), |_| checks.fetch_add(1, Ordering::Relaxed) < usize::MAX);
+        }
+        let checks = checks.into_inner();
+        assert!(checks <= 2 * N as usize, "{checks} liveness checks for {N} numbers");
+        assert_eq!(numbers.get(1), Some(id(0)));
+    }
+
+    #[test]
+    fn forgotten_processes_lose_their_numbers() {
+        let numbers = Numbers::default();
+        for n in 0..1000 {
+            numbers.assign(id(n), |_| false);
+        }
+        let len = numbers.0.lock().unwrap().ids.len();
+        assert!(len <= MIN_SWEEP, "{len} numbers kept for forgotten processes");
+        assert_eq!(numbers.get(1), None);
     }
 }
