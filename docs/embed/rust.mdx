@@ -40,7 +40,7 @@ The engine reaps every child of your program from one thread with `wait4(-1)`. I
 | --- | --- | --- |
 | `Supervisor` | `axe` | The registry of processes. Spawns, looks up, removes, freezes, and shuts down. Created with `Supervisor::new(Config, Option<Cgroups>)`, which returns `Result<Arc<Supervisor>>`. |
 | `Config` | `axe` | Retention, budgets and table sizes. `Config::default()` matches `axed`'s defaults. |
-| `Command` | `axe` | What to run: `argv`, `env`, `cwd`, `stdio`, `limits`, `user`. Build it with `Command::new(argv, cwd)` and set fields directly. |
+| `Command` | `axe` | What to run: `argv`, `env`, `cwd`, `stdio`, `limits`, `user`, `leftovers`. Build it with `Command::new(argv, cwd)` and set fields directly. |
 | `WorkDir` | `axe` | A working directory inside a `Root`, from `root.dir(path)`. Only a `Root` can make one, so a `Command` always starts inside the workspace. |
 | `SpawnOptions` | `axe` | How the supervisor tracks a spawn: `retain_bytes`, `keep`, `attach`, `name`, `request_id`, `labels`. |
 | `Process`, `ProcessId` | `axe` | One supervised process, shared as `Arc<Process>`, and its identity: 128 random bits, printed as 32 hex digits. Read its state, open readers, write stdin, signal, resize, wait. |
@@ -71,7 +71,7 @@ The engine reaps every child of your program from one thread with `wait4(-1)`. I
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `retain_bytes` | `usize` | Output kept for replay. `0` selects `Config::default_retain_bytes`. Values above `Config::max_retain_bytes` fail with `Error::InvalidArgument`. Values below `Config::chunk_size` are raised to it. |
-| `keep` | `bool` | Keep the record after exit, so you can look it up, reattach and read the exit. Records that are not kept vanish when the process finishes, and anything left in its process group is killed. |
+| `keep` | `bool` | Keep the record after exit, so you can look it up, reattach and read the exit. Records that are not kept vanish when the process finishes, and anything left in its process group is killed, unless the command's `leftovers` is `Leftovers::Leave`. |
 | `attach` | `Option<Delivery>` | `Some(Delivery::Lossless)` returns a lossless reader at offset 0: the process blocks when you stop reading and its retention is full, like a terminal. `Some(Delivery::Lossy)` returns a lossy reader that never slows the process and gets `Item::Gap` for evicted bytes. `None` returns no reader. |
 | `name` | `Option<String>` | Unique among running processes. Spawning a second running process with the same name fails with `Error::NameInUse`. The name frees when the process exits, and still finds the most recent kept process with it. |
 | `request_id` | `Option<String>` | Idempotency key. Spawning again with the same key and the same command and options returns the process the first spawn created. A different command or options under the key fails with `Error::RequestIdConflict`. Once the supervisor evicts that process, the key fails with `Error::RequestExpired` (for the last 4096 evicted keys). `remove` frees the key. |
@@ -103,6 +103,7 @@ The engine reaps every child of your program from one thread with `wait4(-1)`. I
 | `stdio` | `Stdio` | `Stdio::Pipes { stdin }` (the default, with `stdin: false`, which gives `/dev/null`) or `Stdio::Pty(Option<WinSize>)`. A PTY reports all output as stdout, and gets `TERM=xterm-256color` when neither your environment nor `env` sets `TERM`. |
 | `limits` | `Limits` | `memory_bytes`, `cpu_millis`, `max_tasks`, `open_files`, `open_files_soft`, `timeout`. See below. |
 | `user` | `Option<User>` | Run as `User { uid, gid }` instead of your program's user. `User::resolve(spec)` builds one from a name, a uid or `uid:gid` as axed does, reading `/etc/passwd`; it refuses anything but a regular file of at most 1 MiB, and blocks, so call it off the async runtime. |
+| `leftovers` | `Leftovers` | What happens to the rest of the tree when the leader exits on its own. `Leftovers::Kill` (the default) kills it unless the process is kept. `Leftovers::Leave` leaves it running, as a shell leaves a background job; with a cgroup, the cgroup stays until it empties, and `shutdown` kills what is left in it. Kills, timeouts and a dropped `Owned` end the whole tree either way. |
 
 `Limits` fields:
 

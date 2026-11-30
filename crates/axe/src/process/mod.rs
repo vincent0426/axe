@@ -126,6 +126,19 @@ pub struct Command {
     pub limits: Limits,
     /// Run as this user instead of the embedding process's.
     pub user: Option<User>,
+    pub leftovers: Leftovers,
+}
+
+/// What happens to the rest of the tree when the leader exits on its own.
+/// Kills, timeouts and a dropped [`Owned`] end the whole tree either way.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum Leftovers {
+    /// Kill whatever the leader left running, unless the process is kept.
+    #[default]
+    Kill,
+    /// Leave it running, as a shell leaves a background job. A cgroup
+    /// outlives the leader until it empties.
+    Leave,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -143,6 +156,7 @@ impl Command {
             stdio: Stdio::Pipes { stdin: false },
             limits: Limits::default(),
             user: None,
+            leftovers: Leftovers::Kill,
         }
     }
 }

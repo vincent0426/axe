@@ -155,7 +155,7 @@ pub(crate) fn launch(
         status: status_rx,
         reaped: child.reaped,
         cause: std::sync::OnceLock::new(),
-        cgroup,
+        cgroup: cgroup.map(Arc::new),
     });
 
     tokio::spawn(monitor(Arc::clone(&process), io, child.exit, status_tx, keep, config.clone(), on_exit));

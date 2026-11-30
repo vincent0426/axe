@@ -6,15 +6,17 @@ use std::time::Duration;
 
 use tokio::sync::Semaphore;
 
-use crate::cgroup::Cgroups;
+use crate::cgroup::{Cgroup, Cgroups};
 use crate::error::{Error, Result};
 use crate::output::{Delivery, Reader};
-use crate::process::{self, Command, ExitReason, LaunchConfig, Process, ProcessId, SignalTarget, Status};
+use crate::process::{self, Command, ExitReason, LaunchConfig, Leftovers, Process, ProcessId, SignalTarget, Status};
 use crate::reaper::Reaper;
 
 /// Expired request ids remembered, beyond which the oldest is forgotten and
 /// a retry with it starts the command again.
 const MAX_EXPIRED: usize = 4096;
+/// How often the cgroups of trees left running are checked for emptiness.
+const LINGER_POLL: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -137,6 +139,9 @@ pub struct Supervisor {
     /// request id can wait for its outcome.
     launched: Condvar,
     pub(crate) capture_budget: Arc<Semaphore>,
+    /// Cgroups of forgotten processes whose trees were left running
+    /// ([`Leftovers::Leave`]), oldest first, removed once they empty.
+    lingering: Mutex<VecDeque<Arc<Cgroup>>>,
     this: Weak<Supervisor>,
 }
 
@@ -232,21 +237,37 @@ impl Registry {
     }
 }
 
-/// Kills whatever forgotten processes left in their cgroups and removes the
-/// cgroups. Emptying a cgroup waits for killed tasks to exit, which must not
-/// stall an async worker or the registry, so it runs on a blocking thread.
-/// Without cgroups there is nothing left to do: an unkept process's group
-/// is killed as soon as its leader is reaped.
-fn bury(processes: Vec<Arc<Process>>) -> Option<tokio::task::JoinHandle<()>> {
-    let cgroups: Vec<_> = processes.into_iter().filter(|p| p.cgroup.is_some()).collect();
+/// Kills whatever is left in `cgroups` and removes them. Emptying a cgroup
+/// waits for killed tasks to exit, which must not stall an async worker or
+/// the registry, so it runs on a blocking thread.
+fn destroy(cgroups: Vec<Arc<Cgroup>>) -> Option<tokio::task::JoinHandle<()>> {
     if cgroups.is_empty() {
         return None;
     }
     Some(tokio::task::spawn_blocking(move || {
-        for cg in cgroups.iter().filter_map(|p| p.cgroup.as_ref()) {
+        for cg in cgroups {
             cg.destroy();
         }
     }))
+}
+
+/// Removes the cgroups that trees left running linger in, once they empty.
+/// Runs while any linger.
+async fn sweep(sup: Weak<Supervisor>) {
+    loop {
+        tokio::time::sleep(LINGER_POLL).await;
+        let Some(sup) = sup.upgrade() else { return };
+        let done = tokio::task::spawn_blocking(move || {
+            let mut lingering = sup.lingering();
+            lingering.retain(|cg| matches!(cg.remove(), Err(rustix::io::Errno::BUSY)));
+            lingering.is_empty()
+        })
+        .await
+        .unwrap_or(false);
+        if done {
+            return;
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -282,6 +303,7 @@ impl Supervisor {
             cgroups,
             registry: Mutex::default(),
             launched: Condvar::new(),
+            lingering: Mutex::default(),
             this: this.clone(),
         }))
     }
@@ -296,6 +318,42 @@ impl Supervisor {
 
     pub fn cgroups(&self) -> Option<&Cgroups> {
         self.cgroups.as_ref()
+    }
+
+    /// Disposes of the cgroups of forgotten processes: a tree left running
+    /// lingers in its cgroup until it empties, and any other cgroup is
+    /// destroyed with what is left in it. Without cgroups there is nothing
+    /// left to do: an unkept process's group is killed, if at all, as soon
+    /// as its leader is reaped.
+    fn bury(&self, processes: Vec<Arc<Process>>) -> Option<tokio::task::JoinHandle<()>> {
+        let mut doomed = Vec::new();
+        for p in processes {
+            let Some(cg) = p.cgroup.clone() else { continue };
+            if p.command().leftovers == Leftovers::Leave {
+                self.linger(cg);
+            } else {
+                doomed.push(cg);
+            }
+        }
+        destroy(doomed)
+    }
+
+    /// Keeps `cgroup` until it empties. Past `max_processes` lingering
+    /// cgroups, the oldest is destroyed.
+    fn linger(&self, cgroup: Arc<Cgroup>) {
+        let mut lingering = self.lingering();
+        let sweeping = !lingering.is_empty();
+        lingering.push_back(cgroup);
+        if lingering.len() > self.config.max_processes {
+            destroy(lingering.pop_front().into_iter().collect());
+        }
+        if !sweeping {
+            tokio::spawn(sweep(self.this.clone()));
+        }
+    }
+
+    fn lingering(&self) -> MutexGuard<'_, VecDeque<Arc<Cgroup>>> {
+        self.lingering.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn lock(&self) -> MutexGuard<'_, Registry> {
@@ -382,7 +440,7 @@ impl Supervisor {
                             reg.reserved_slots, reg.reserved_bytes
                         ));
                         drop(reg);
-                        bury(evicted);
+                        self.bury(evicted);
                         return Err(err);
                     }
                 }
@@ -399,7 +457,7 @@ impl Supervisor {
             reg.index(id, name.as_deref(), request_id.as_deref(), fingerprint);
             id
         };
-        bury(evicted);
+        self.bury(evicted);
         let keep = opts.keep;
         let opts = SpawnOptions { retain_bytes: retain, ..opts };
         let launched = self.cgroups.as_ref().map(|c| c.create(id, &command.limits)).transpose().and_then(|cgroup| {
@@ -427,19 +485,19 @@ impl Supervisor {
             reg.unindex(id, name.as_deref(), request_id.as_deref());
             reg.release(retain);
             drop(reg);
-            bury(vec![Arc::clone(&process)]);
+            self.bury(vec![Arc::clone(&process)]);
             return Ok((process, reader));
         }
         reg.insert(Entry { process: Arc::clone(&process), seq: 0, keep, retired: false, retain });
         let forgotten = if finished_early { self.retire(&mut reg, id) } else { Vec::new() };
         drop(reg);
-        bury(forgotten);
+        self.bury(forgotten);
         Ok((process, reader))
     }
 
     fn finished(&self, id: ProcessId) {
         let forgotten = self.retire(&mut self.lock(), id);
-        bury(forgotten);
+        self.bury(forgotten);
     }
 
     /// Runs once per finished process, whichever of spawn and the exit
@@ -503,7 +561,7 @@ impl Supervisor {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
         let running: Vec<_> = self.list().into_iter().filter(|p| matches!(p.status(), Status::Running)).collect();
-        let cgroups: Vec<_> = running.iter().filter_map(|p| p.cgroup.as_ref()).collect();
+        let cgroups: Vec<_> = running.iter().filter_map(|p| p.cgroup.as_deref()).collect();
         let requested = crate::cgroup::request_frozen_all(&cgroups, frozen).inspect_err(|_| {
             if frozen {
                 self.lock().frozen = false;
@@ -549,14 +607,15 @@ impl Supervisor {
             reg.forget(id);
             reg.finished.retain(|&p| p != id);
         }
-        if let Some(done) = bury(vec![process]) {
+        if let Some(done) = self.bury(vec![process]) {
             let _ = done.await;
         }
         Ok(())
     }
 
     /// Stops accepting work, asks every process group to terminate, and
-    /// kills whatever is left after `grace`.
+    /// kills whatever is left after `grace`, then kills the trees that
+    /// finished processes left running in their cgroups.
     pub async fn shutdown(&self, grace: Duration) {
         // Spawns already launching finish first, so none escapes the signal.
         let running: Vec<_> = loop {
@@ -586,7 +645,11 @@ impl Supervisor {
             wait_all(running.iter().map(|p| p.wait())).await;
         }
         let all = self.lock().processes.values().map(|e| Arc::clone(&e.process)).collect();
-        if let Some(done) = bury(all) {
+        if let Some(done) = self.bury(all) {
+            let _ = done.await;
+        }
+        let lingering = self.lingering().drain(..).collect();
+        if let Some(done) = destroy(lingering) {
             let _ = done.await;
         }
     }
@@ -601,7 +664,7 @@ fn fingerprint(command: &Command, opts: &SpawnOptions) -> u64 {
     let mut env: Vec<_> = command.env.iter().collect();
     env.sort_by(|a, b| a.0.cmp(&b.0));
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    (&command.argv, env, &command.cwd, &command.stdio, &command.limits, &command.user).hash(&mut h);
+    (&command.argv, env, &command.cwd, &command.stdio, &command.limits, &command.user, command.leftovers).hash(&mut h);
     (&opts.name, &opts.labels, opts.retain_bytes, opts.keep).hash(&mut h);
     h.finish()
 }

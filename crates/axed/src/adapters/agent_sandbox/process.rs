@@ -12,7 +12,8 @@ use std::time::Duration;
 
 use axe::output::{Delivery, Item, Stream as OutStream};
 use axe::{
-    CaptureLimits, Command, ExitReason, Limits, Owned, Process, ProcessId, Replay, SignalTarget, SpawnOptions, WinSize,
+    CaptureLimits, Command, ExitReason, Leftovers, Limits, Owned, Process, ProcessId, Replay, SignalTarget,
+    SpawnOptions, WinSize,
 };
 use axe_proto::process::v1 as pb;
 use futures::Stream;
@@ -165,6 +166,8 @@ fn command(daemon: &Daemon, config: Option<&pb::ProcessConfig>, timeout: Option<
     cmd.env = config.env_vars.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
     cmd.limits = daemon.child_limits(Limits { timeout, ..Limits::default() }).map_err(status)?;
     cmd.user = daemon.default_user;
+    // sandboxd leaves background jobs running once the command exits.
+    cmd.leftovers = Leftovers::Leave;
     Ok(cmd)
 }
 

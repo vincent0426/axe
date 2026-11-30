@@ -60,7 +60,7 @@ pub struct Process {
     pub(super) reaped: Arc<AtomicBool>,
     /// Why the engine killed the tree, when it did: the first cause wins.
     pub(super) cause: std::sync::OnceLock<ExitReason>,
-    pub(crate) cgroup: Option<crate::cgroup::Cgroup>,
+    pub(crate) cgroup: Option<Arc<crate::cgroup::Cgroup>>,
 }
 
 #[derive(Debug)]

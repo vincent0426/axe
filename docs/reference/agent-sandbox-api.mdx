@@ -249,6 +249,8 @@ curl -X DELETE 'localhost:8080/v1/files/src?recursive=true'
 
 ## process.v1.ProcessService
 
+As in sandboxd, processes that a command leaves running when it exits on its own, such as `server &`, keep running after `Start` or `Execute` returns. They die with the command when the client disconnects from `Start` first, when a time limit kills it, and when axed shuts down with cgroups. Once the command exits, axed waits up to 5 seconds for output that they keep open, then reports the exit.
+
 Process ids in this API are integers (`int32`), not `axe.v1`'s 32-hex-digit string ids. The adapter gives each process started through `Start` the next unused number, from 1, and reports it in the stream's `init` event. `WriteStdin`, `SendSignal` and `ResizeTTY` find a process by that number while axed tracks it, and answer `NOT_FOUND` otherwise. Processes started through `axe.v1` or `ateenv`, and `Execute` runs, take no number.
 
 ### Start

@@ -492,6 +492,72 @@ async fn exec_kills_children_that_outlive_the_leader_in_a_cgroup() {
     exec_with_escaped_child_leaves_nothing(Some(&cg)).await;
 }
 
+fn sandboxd_config(script: &str) -> Option<ppb::ProcessConfig> {
+    Some(ppb::ProcessConfig { command: vec!["sh".into(), "-c".into(), script.into()], ..Default::default() })
+}
+
+fn pid_in(stdout: &[u8]) -> i32 {
+    String::from_utf8_lossy(stdout).trim().parse().unwrap()
+}
+
+/// As in sandboxd, background jobs outlive an Agent Sandbox command that
+/// exits on its own, but die with it on a timeout. A cgroup stays only
+/// until its jobs exit, and the daemon's shutdown kills them.
+async fn sandboxd_background_jobs_outlive_the_command(cgroup: Option<&TestCgroup>) {
+    let mut d = start_in(cgroup, &[]).await;
+    let mut process = ProcessServiceClient::new(d.channel.clone());
+    let late = "(sleep 0.3; echo late) & echo early";
+    let r = process.execute(ppb::ExecuteRequest { config: sandboxd_config(late) }).await.unwrap().into_inner();
+    assert_eq!(&r.stdout[..], b"early\nlate\n", "output a job writes after the exit is still collected");
+    let job = "sleep 1000 >/dev/null 2>&1 & echo $!";
+    let r = process.execute(ppb::ExecuteRequest { config: sandboxd_config(job) }).await.unwrap().into_inner();
+    let from_execute = pid_in(&r.stdout);
+    let (_, mut stream) = sandboxd_start(&mut process, job).await;
+    let mut out = Vec::new();
+    while let Some(ev) = stream.next().await {
+        if let Some(ppb::start_response::Event::Stdout(b)) = ev.unwrap().event {
+            out.extend_from_slice(&b);
+        }
+    }
+    let from_start = pid_in(&out);
+    let mut timed =
+        ppb::ExecuteWithLimitsRequest { config: sandboxd_config(&format!("{job}; wait")), ..Default::default() };
+    timed.time_limit = Some(prost_types::Duration { seconds: 0, nanos: 300_000_000 });
+    let r = process.execute_with_limits(timed).await.unwrap().into_inner();
+    assert_eq!(r.termination_reason, ppb::ExecuteTerminationReason::TimeLimitExceeded as i32);
+    assert_process_gone(pid_in(&r.stdout)).await;
+
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    for pid in [from_execute, from_start] {
+        let alive = std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| !s.contains(") Z "));
+        assert!(alive, "job {pid} died with its command");
+    }
+    // SAFETY: kill(2) on a pid the daemon has not reaped yet.
+    unsafe { libc::kill(from_execute, libc::SIGKILL) };
+    assert_process_gone(from_execute).await;
+    let Some(cg) = cgroup else {
+        // SAFETY: as above.
+        unsafe { libc::kill(from_start, libc::SIGKILL) };
+        return;
+    };
+    settle("emptied cgroups were not removed", || cg.process_cgroups().len() == 1).await;
+    // SAFETY: kill(2) on the daemon this test started.
+    unsafe { libc::kill(d.child.id() as i32, libc::SIGTERM) };
+    d.child.wait().unwrap();
+    assert_process_gone(from_start).await;
+}
+
+#[tokio::test]
+async fn sandboxd_background_jobs_outlive_the_command_without_a_cgroup() {
+    sandboxd_background_jobs_outlive_the_command(None).await;
+}
+
+#[tokio::test]
+async fn sandboxd_background_jobs_outlive_the_command_in_a_cgroup() {
+    let Some(cg) = TestCgroup::new() else { return };
+    sandboxd_background_jobs_outlive_the_command(Some(&cg)).await;
+}
+
 #[tokio::test]
 async fn execute_output_is_capped_by_the_daemon_whatever_the_client_asks() {
     let d = start(&["--capture-budget", "4MiB"]).await;

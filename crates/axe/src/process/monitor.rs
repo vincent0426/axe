@@ -13,7 +13,7 @@ use tokio::sync::watch;
 use super::handle::Process;
 use super::pool;
 use super::spawn::{AsyncIo, LaunchConfig};
-use super::{Exit, ExitReason, ProcessId, Status};
+use super::{Exit, ExitReason, Leftovers, ProcessId, Status};
 use crate::output::{OutputLog, Stream};
 use crate::reaper::Reaped;
 
@@ -65,7 +65,7 @@ pub(super) async fn monitor(
         None => exited.await,
     }
     .unwrap_or_else(|_| Reaped::lost());
-    if !keep {
+    if !keep && process.command.leftovers == Leftovers::Kill {
         // Now, while the leader's pid cannot yet name another group.
         process.kill_leftover_group();
     }
@@ -96,7 +96,7 @@ pub(super) async fn monitor(
     // Removing a cgroup costs as much as starting a process; keep it off
     // this worker. An unkept process's cgroup goes when its record does.
     if keep && process.cgroup.is_some() {
-        tokio::task::spawn_blocking(move || process.cgroup.as_ref().map(crate::cgroup::Cgroup::remove_if_empty));
+        tokio::task::spawn_blocking(move || process.cgroup.as_deref().map(crate::cgroup::Cgroup::remove_if_empty));
     }
 }
 
