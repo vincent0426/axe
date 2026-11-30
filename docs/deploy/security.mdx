@@ -17,6 +17,7 @@ Inside the sandbox, AXE assumes the code it runs is hostile and protects itself 
 - **Everything is bounded.** Retained output, buffered `Execute` output, the number of processes, client connections and file watches are all capped.
 - **No descriptors leak.** At startup axed marks every inherited descriptor close-on-exec. Processes it starts inherit only standard input, output and error.
 - **Untrusted input cannot crash the daemon.** axed is often PID 1, so a crash ends the sandbox. Deep directory trees, odd file times and files swapped for FIFOs are handled as input, not panics.
+- **axed outlives its children.** Under memory pressure the kernel kills supervised processes before axed. See [Memory pressure](#memory-pressure).
 - **Slow clients are cut off.** A gRPC connection must complete its HTTP/2 handshake within 10 seconds, and is closed after `--grpc-idle-timeout` (default `5m`) with no call open. REST connections idle, stuck writing or stalled mid-upload for `--http-idle-timeout` (default `60s`) are closed.
 
 [Design](/design) has the details.
@@ -28,7 +29,7 @@ Without a token, anyone who can reach a TCP port can run commands. axed logs a w
 Configure one of these two flags. They are mutually exclusive.
 
 <ParamField path="--auth-token-file" type="path">
-  File holding the bearer token, for example a mounted Kubernetes Secret. Surrounding whitespace is trimmed. An empty file is an error.
+  File holding the bearer token, for example a mounted Kubernetes Secret. Surrounding whitespace is trimmed. An empty file is an error at startup. axed reloads the file when it changes; see [Rotate the token](#rotate-the-token).
 </ParamField>
 
 <ParamField path="--auth-token-sha256" type="hex">
@@ -50,16 +51,47 @@ X-Sandboxd-Token: <token>
 
 With `axectl`, set `AXE_TOKEN` or pass `--token`.
 
+### Rotate the token
+
+With `--auth-token-file`, write the new token to the file. axed watches the file's directory and reloads the token when an entry there changes, which covers writing the file in place, renaming a new file over it, and Kubernetes updating a mounted Secret (it swaps a `..data` symlink). `SIGHUP` also reloads it, for changes the watch cannot see, such as a symlink into another directory.
+
+After a reload, the previous token keeps working for 60 seconds, so clients holding it can switch without failed calls. Only one previous token is kept: a second rotation within the minute ends the first one's grace.
+
+If the file is empty or cannot be read when axed reloads it, axed logs a warning and keeps the current token, so a half-finished update never locks clients out. axed logs that it reloaded, never the token or its digest.
+
+A token given with `--auth-token-sha256` cannot be rotated without a restart.
+
 ### Which endpoints require it
 
 | Endpoint | Token required when configured |
 | --- | --- |
 | TCP listeners, including the default gRPC port 9090 | Always. `?auth=none` is rejected on TCP. |
 | Unix socket, vsock and `fd://` listeners | Yes, unless the listener has `?auth=none` |
-| REST API on `--rest-port` | Every request except `GET /v1/health` |
+| REST API on `--rest-port` | Every request except `GET /v1/health` and `GET /readyz` |
 | gRPC server reflection | Yes, on the same terms as the listener's other services. It lists only the services axed serves. |
+| `grpc.health.v1` | Never |
 
-`GET /v1/health` stays open so readiness and wakeup probes work without the token. The native `System.Health` RPC does require it.
+`GET /v1/health`, `GET /readyz` and `grpc.health.v1` stay open so readiness and wakeup probes work without the token. They reveal only whether axed is ready. The native `System.Health` RPC does require it.
+
+## Run processes as another user
+
+A process runs as axed's user unless its request names another (`Spec.user`). Where axed runs as root, as a microVM's PID 1 usually does, start it with `--default-user` so commands run unprivileged by default:
+
+```sh
+axed --listen 'vsock://any:1024?auth=none' --default-user 1000:1000
+```
+
+axed resolves the user at startup, against `/etc/passwd` for a name, and refuses to start if it cannot. It applies on every protocol, including the Agent Sandbox and Agent Substrate APIs, which have no user field. A request that names a user still gets that user: the default narrows what clients get by accident, not what they may ask for. Anyone who can reach the API can still ask for root.
+
+## Memory pressure
+
+As PID 1, axed's exit ends the sandbox, so it should be the last process the kernel's OOM killer picks. axed arranges that three ways:
+
+- **Children are preferred victims.** Each process sets its own `oom_score_adj` to `--child-oom-score-adj` (default `500`) before it execs, so its whole tree inherits it. Raising the value needs no privilege.
+- **axed lowers its own score** to `-900` when it has `CAP_SYS_RESOURCE`, unless the platform already set it lower. Without the capability it keeps the score it started with.
+- **axed reserves memory in its cgroup.** With cgroups and the memory controller, axed sets `memory.min` to 16 MiB on its own leaf, so reclaim takes the supervised trees' memory first. The kernel honours it only as far as the cgroups above axed's also protect memory.
+
+Per-process memory limits (`Limits.memory_bytes`, or `--default-memory` and `--max-memory` for every process) keep one tree from using up the sandbox in the first place. With cgroups, a tree that exceeds its limit is killed whole and its exit reports `OOM_KILLED`.
 
 ## Transports
 

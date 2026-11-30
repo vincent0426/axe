@@ -37,8 +37,8 @@ With `--cgroups auto` (the default), `axed` uses cgroups only when it owns a wri
 | Task limit | `pids.max` for the tree | `RLIMIT_NPROC`, which counts every process of the user |
 | CPU limit | `cpu.max` | Refused with `FAILED_PRECONDITION` |
 | Open-file limit | `RLIMIT_NOFILE` | `RLIMIT_NOFILE` |
-| OOM detection | `Exit.oom_killed` from `memory.events` | Never reported |
-| Usage | `memory.peak` and cgroup CPU time, including reparented grandchildren | `wait4` rusage of the leader and its waited-for children |
+| OOM detection | `EXIT_REASON_OOM_KILLED` from `memory.events` | Never reported |
+| Usage | The whole tree, including reparented grandchildren: cgroup CPU time, `memory.current`, `memory.peak` and `pids.current`, while running and at exit | The leader alone: `/proc/<pid>/stat` while running, `wait4` rusage of the leader and its waited-for children at exit |
 | Freeze before a snapshot | `cgroup.freeze` | Refused with `FAILED_PRECONDITION` |
 
 ### Owning a cgroup

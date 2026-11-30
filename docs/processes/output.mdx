@@ -105,7 +105,7 @@ To fit more concurrent processes, lower their retention or raise `--output-budge
 
 ## Finished process records
 
-When a process started with `Start` or `Run` exits, axed keeps its record, so you can still read its output and exit status and reattach by id or name. Records leave in three ways:
+When a process started with `Start`, `Run` or `Exec` with a `request_id` exits, axed keeps its record, so you can still read its output and exit status and reattach by id or name. Records leave in three ways:
 
 - When more than `--max-finished` (default `256`) records are finished, axed forgets the oldest.
 - When a new start needs budget or a slot, axed forgets the oldest finished records first.
@@ -116,7 +116,7 @@ axectl rm build
 axectl rm -f build     # kill it first if it is still running
 ```
 
-Once a record is forgotten, its id returns `NOT_FOUND`, and its name resolves to an older kept process with that name, if there is one. axed does not keep processes started with `Exec` or through the Agent Sandbox API. Their records vanish as soon as they exit.
+Once a record is forgotten, its id returns `NOT_FOUND`, and its name resolves to an older kept process with that name, if there is one. A record axed evicted leaves its `request_id` behind, so a retry fails with `REQUEST_EXPIRED` instead of starting the command again. axed does not keep processes started with `Exec` without a `request_id`, or through the Agent Sandbox API. Their records vanish as soon as they exit.
 
 ## Agent Sandbox API
 

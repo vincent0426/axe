@@ -18,6 +18,8 @@ The protos in [`proto/process`](https://github.com/vincent0426/axe/tree/main/pro
 | `Execute` output with no configured limit | Buffered without bound | Capped at 256 MiB per stream; exceeding it returns `RESOURCE_EXHAUSTED`, the same code sandboxd uses for policy truncation | One command must not exhaust daemon memory |
 | `--stream-chunk-size` | Default 4096 bytes | Default `0`, which selects 64 KiB. The value is a ceiling on one read from the process; chunks are whatever one read returns, up to it | Fewer messages for bulk output. Clients never depend on chunk boundaries |
 | `TERM` for PTY processes | Inherited only | Set to `xterm-256color` when neither the request nor the daemon environment sets it | Interactive programs misbehave without `TERM` |
+| `oom_score_adj` of processes | Inherited from the daemon | Each process raises its own to `--child-oom-score-adj` (default `500`) before it execs, and axed lowers its own to `-900` when it has `CAP_SYS_RESOURCE` | The kernel's OOM killer must pick a runaway command, not the daemon that is often PID 1 |
+| Errors on the adapter's gRPC services | A code and message | The same code and message; the errors listed in [Reasons](/reference/errors#reasons) also carry a `google.rpc.ErrorInfo` detail | One mapping for every API. Clients that ignore details see no difference |
 
 ## Filesystem REST API
 
@@ -47,6 +49,8 @@ axed takes sandboxd's command line as Go parses it. That covers every sandboxd f
 
 - axed also serves AXE's native API, [`axe.v1`](/reference/native-api), on every listener. It is a separate API with its own string process ids. The adapter numbers only the processes started through its own `Start`, counting up from 1, and `WriteStdin`, `SendSignal` and `ResizeTTY` find only those. Processes started through `axe.v1` or Agent Substrate's API have no integer id.
 - With `--agent-substrate`, axed also serves Agent Substrate's guest API. See [Agent Substrate API](/reference/agent-substrate-api).
-- New flags: `--listen`, `--agent-sandbox`, `--agent-substrate`, `--on-sigterm`, `--cgroups`, `--retain`, `--max-retain`, `--max-finished`, `--output-budget`, `--capture-budget`, `--max-processes`, `--grpc-idle-timeout` and `--log-format`. `--rest-port 0` lets the kernel pick a port.
+- New flags: `--listen`, `--agent-sandbox`, `--agent-substrate`, `--on-sigterm`, `--cgroups`, `--retain`, `--max-retain`, `--max-finished`, `--output-budget`, `--capture-budget`, `--max-processes`, `--grpc-idle-timeout`, `--log-format`, `--child-oom-score-adj`, `--default-user`, and the policies `--default-timeout`, `--default-memory`, `--default-max-tasks`, `--max-timeout` and `--max-memory`. The policies and `--default-user` are off by default, so the adapter behaves as sandboxd does unless you set them. `--rest-port 0` lets the kernel pick a port.
+- `--auth-token-file` is reloaded when the file changes and on `SIGHUP`, with the previous token accepted for 60 seconds. sandboxd reads it once at startup.
+- `GET /readyz` answers like `GET /v1/health`, and `grpc.health.v1` is served on every listener. Neither needs the token.
 
 [Deploy on Agent Sandbox](/deploy/agent-sandbox) shows how to swap the image.

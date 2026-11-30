@@ -46,7 +46,7 @@ What does not survive is every client connection. Streams such as `Attach`, `Run
     You get exactly the bytes after the ones you saw, or a `gap` event if some were evicted in the meantime. See [The output log](/processes/output).
   </Step>
   <Step title="Retry writes safely">
-    Retry a start with the same `request_id` and a stdin write with the same `offset`, and axed acknowledges work that already happened instead of repeating it. See [Start processes](/processes/run#retry-a-start-safely) and [Terminals and input](/processes/terminals#make-retries-safe-with-offsets).
+    Retry a start or an `Exec` with the same `request_id` and a stdin write with the same `offset`, and axed acknowledges work that already happened instead of repeating it. A process id you kept from before the snapshot can carry the `instance_id` you saw: if the sandbox cold-booted instead of restoring, the call fails with `NOT_FOUND` and reason `INSTANCE_CHANGED`. See [Start processes](/processes/run#retry-a-start-safely) and [Terminals and input](/processes/terminals#make-retries-safe-with-offsets).
   </Step>
 </Steps>
 
@@ -97,8 +97,8 @@ Time spent stopped by `System.Freeze` is not suspended time. The sandbox keeps r
 
 - Freeze needs cgroups. Without them it fails with `FAILED_PRECONDITION`.
 - A `changed` lower than `total` means some trees did not finish changing state within the timeout.
-- Processes started after a freeze are not frozen.
-- The frozen state is part of the snapshot. Thaw after you restore, or the processes stay stopped.
+- Until the thaw, axed refuses to start processes, on every API, with `FAILED_PRECONDITION` (`FROZEN`), so nothing runs while the rest are stopped. Starts already under way finish first and are frozen with the rest. `System.Health` reports `frozen`.
+- The frozen state is part of the snapshot. Thaw after you restore, with `Freeze` or with `thaw` in `Configure`, or the processes stay stopped and starts stay refused.
 
 Freezing is optional. A memory snapshot is consistent without it; Freeze gives you a quiet point, for example to snapshot the disk at the same moment.
 
@@ -111,18 +111,20 @@ Freezing is optional. A memory snapshot is consistent without it; Freeze gives y
 | `resumed` | Records a resume and increments `generation`, for platforms whose clocks show nothing. |
 | `wall_time` | Steps `CLOCK_REALTIME` to this time if it is off by more than 50 ms. Needs `CAP_SYS_TIME` when a step is needed. The step itself does not count as a resume. |
 | `entropy` | Credits these bytes to the kernel entropy pool, so clones of one snapshot stop sharing random state. Needs `CAP_SYS_ADMIN`; without it the bytes are dropped and the call still succeeds. |
+| `thaw` | Thaws processes frozen before the snapshot, after the clock is set and the resume recorded, so they wake to the right time. Does nothing without cgroups. |
 
-The response carries `clock_correction` (positive when the clock moved forward), the new `generation`, and `entropy_added`, which says whether the kernel took the entropy.
+The response carries `clock_correction` (positive when the clock moved forward), the new `generation`, `entropy_added`, which says whether the kernel took the entropy, and `thawed`, the trees `thaw` thawed.
 
 `axectl resumed` sends the local wall time, 64 bytes of fresh entropy, and `resumed: true`:
 
 ```sh
 axectl resumed                  # generation 1, clock stepped 0.000s, entropy added
 axectl resumed --no-entropy     # generation 2, clock stepped 0.000s
+axectl resumed --thaw           # generation 3, clock stepped 0.000s, entropy added, 1 process trees thawed
 ```
 
 <Warning>
-  axed checks the whole request first, then steps the wall clock, then adds entropy, and records the resume last. A request that fails changes nothing that comes after the failure, and in particular does not count as a resume, so retrying it never inflates the generation. A clock step without `CAP_SYS_TIME` fails with `PERMISSION_DENIED: setting the clock needs CAP_SYS_TIME`. Entropy is best effort: without `CAP_SYS_ADMIN` it is skipped, `entropy_added` is false and `axectl resumed` prints `entropy not added`. The default image runs axed without either capability, so make sure the clock is within 50 ms or grant `CAP_SYS_TIME`.
+  axed checks the whole request first, then steps the wall clock, then adds entropy, then records the resume, and thaws last. A request that fails changes nothing that comes after the failure, and in particular does not count as a resume, so retrying it never inflates the generation. A clock step without `CAP_SYS_TIME` fails with `PERMISSION_DENIED: setting the clock needs CAP_SYS_TIME`. Entropy is best effort: without `CAP_SYS_ADMIN` it is skipped, `entropy_added` is false and `axectl resumed` prints `entropy not added`. The default image runs axed without either capability, so make sure the clock is within 50 ms or grant `CAP_SYS_TIME`.
 </Warning>
 
 `axectl resumed` uses the clock of the machine where `axectl` runs, so run it on the host or wherever the time is right.

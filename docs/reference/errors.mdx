@@ -13,12 +13,19 @@ Every fallible engine call returns `axe::Result<T>`, whose error is `axe::Error`
 
 | Variant | Meaning | Examples |
 | --- | --- | --- |
-| `InvalidArgument(String)` | The request is malformed or names the wrong kind of thing. | Empty command; `retain_bytes` above the maximum; invalid signal number; not a directory; FIFO, socket or device; path nested more than 256 levels; more than 40 symlinks; listing past its entry limit; move into itself; stdin offset plus write length overflows. |
+| `InvalidArgument(String)` | The request is malformed or names the wrong kind of thing. | Empty command; invalid signal number; not a directory; FIFO, socket or device; path nested more than 256 levels; more than 40 symlinks; listing past its entry limit; move into itself; stdin offset plus write length overflows. |
 | `NotFound(String)` | The process, path or program does not exist. | Unknown process; missing path or parent; command not found. |
 | `PermissionDenied(String)` | Confinement or the kernel refused. | Path leaves the root; archive entry escapes; the kernel refused a signal; program not executable. |
-| `FailedPrecondition(String)` | The request is valid but the state does not allow it. | CPU limit or freeze without cgroups; supervisor shutting down; process still running; no stdin; PTY has no EOF to close; resize without a PTY; create-only path exists; stdin offset past what was accepted; process exited before reading all of a pending stdin write. |
-| `Conflict(String)` | Something already exists or is in the way. | Name owned by a running process; destination exists; directory not empty; path exists and is not a directory. |
-| `ResourceExhausted(String)` | A bound was reached. | Running processes hold the whole output budget or process table; archive past its limits; a 65th lossless reader of one process's output; a directory of more than 1,048,576 entries to copy. |
+| `FailedPrecondition(String)` | The request is valid but the state does not allow it. | CPU limit or freeze without cgroups; supervisor shutting down; process still running; no stdin; PTY has no EOF to close; resize without a PTY; create-only path exists; stdin offset past what was accepted. |
+| `Conflict(String)` | Something already exists or is in the way. | Destination exists; directory not empty; path exists and is not a directory. |
+| `ResourceExhausted(String)` | A bound was reached. | Archive past its limits; a 65th lossless reader of one process's output; a directory of more than 1,048,576 entries to copy. |
+| `NameInUse(String)` | A kind of conflict: the name belongs to a running process. | Spawning with a name in use. |
+| `RequestIdConflict(String)` | A kind of conflict: the request id was used for a spawn with a different command or options. | Repeating a `request_id` with another command. |
+| `RequestExpired(String)` | A kind of failed precondition: the process a request id started was evicted, so its outcome is gone. | Repeating a `request_id` after eviction; repeating a keyed capture whose output was evicted. |
+| `BudgetExhausted(String)` | A kind of resource exhaustion: running processes hold the whole output budget or every process slot. | Spawning past `max_processes` running processes. |
+| `ProcessExited(String)` | A kind of failed precondition: the process has exited. | Writing stdin or resizing after exit; exiting before reading all of a pending stdin write. |
+| `LimitExceeded(String)` | A kind of invalid argument: a requested limit is above what is allowed. | `retain_bytes` above the maximum; a limit above an axed ceiling such as `--max-memory`. |
+| `Frozen(String)` | A kind of failed precondition: processes are frozen. | Spawning between `set_frozen(true)` and the thaw. |
 | `Io { context, source }` | An operating-system error with no specific category. Displays as `<context>: <source>`. | `write: No space left on device`. |
 
 ## gRPC status codes
@@ -33,6 +40,10 @@ Every gRPC API (`axe.v1`, `process.v1`, `watcher.v1`, `ateenv.v1alpha`) maps eng
 | `FailedPrecondition` | `FAILED_PRECONDITION` |
 | `Conflict` | `ALREADY_EXISTS` |
 | `ResourceExhausted` | `RESOURCE_EXHAUSTED` |
+| `NameInUse`, `RequestIdConflict` | `ALREADY_EXISTS` |
+| `RequestExpired`, `ProcessExited`, `Frozen` | `FAILED_PRECONDITION` |
+| `BudgetExhausted` | `RESOURCE_EXHAUSTED` |
+| `LimitExceeded` | `INVALID_ARGUMENT` |
 
 `Io` errors map by errno:
 
@@ -50,6 +61,23 @@ Every gRPC API (`axe.v1`, `process.v1`, `watcher.v1`, `ateenv.v1alpha`) maps eng
   `Conflict` becomes `ALREADY_EXISTS` in gRPC even when nothing "exists" in the usual sense, for example removing a non-empty directory without `recursive`.
 </Note>
 
+## Reasons
+
+The errors a client branches on carry a [`google.rpc.ErrorInfo`](https://github.com/googleapis/googleapis/blob/master/google/rpc/error_details.proto) in the status details (the `grpc-status-details-bin` trailer), with domain `axe.v1` and a reason. Read it with your gRPC library's rich error support: `status.Details()` in Go, `tonic_types::StatusExt::get_details_error_info` in Rust, `grpc_status.rpc_status.from_call` in Python. The code alone stays enough for clients that ignore details.
+
+| Reason | Code | When |
+| --- | --- | --- |
+| `NAME_IN_USE` | `ALREADY_EXISTS` | A start names a process that is still running. |
+| `REQUEST_ID_CONFLICT` | `ALREADY_EXISTS` | A `request_id` repeated with a different request. |
+| `REQUEST_EXPIRED` | `FAILED_PRECONDITION` | A `request_id` repeated after its process, or for `Exec` its output, was evicted. |
+| `BUDGET_EXHAUSTED` | `RESOURCE_EXHAUSTED` | Running processes hold the whole output budget or the process table. Retry once a process exits or is removed. |
+| `PROCESS_EXITED` | `FAILED_PRECONDITION` | Stdin or a resize for a process that has exited. |
+| `LIMIT_EXCEEDED` | `INVALID_ARGUMENT` | `retain_bytes` above `--max-retain`, or a limit above `--max-timeout` or `--max-memory`. The message names the flag. |
+| `FROZEN` | `FAILED_PRECONDITION` | A start while processes are frozen. Thaw with `Freeze` or `Configure`. |
+| `INSTANCE_CHANGED` | `NOT_FOUND` | A `ProcessRef` whose `instance_id` is not the daemon's: it cold-booted and the process is gone. |
+
+The adapters' gRPC APIs carry the same details on the same errors; their clients may ignore them.
+
 ## REST responses
 
 The Agent Sandbox REST API returns errors as JSON with `Content-Type: application/json`:
@@ -66,6 +94,8 @@ The Agent Sandbox REST API returns errors as JSON with `Content-Type: applicatio
 | `FailedPrecondition` | 412 | `FAILED_PRECONDITION` | The error's text |
 | `Conflict` | 409 | `CONFLICT` | The error's text |
 | `ResourceExhausted` | 413 | `RESOURCE_EXHAUSTED` | The error's text |
+
+The finer variants take their category's row: `NameInUse` and `RequestIdConflict` as `Conflict`, `RequestExpired`, `ProcessExited` and `Frozen` as `FailedPrecondition`, `BudgetExhausted` as `ResourceExhausted`, and `LimitExceeded` as `InvalidArgument`.
 
 `Io` errors map by errno. Several replace the message with a fixed one, so host paths and kernel wording do not leak to clients:
 
@@ -95,7 +125,7 @@ The Agent Sandbox REST API returns errors as JSON with `Content-Type: applicatio
 | 405 | Plain text `method not allowed`, with `Allow` | An unsupported method. |
 | 304, 412 | Empty body | Conditional `GET` with `If-Modified-Since` or `If-Unmodified-Since`. |
 | 416 | Plain text `invalid range: failed to overlap` | A `Range` that cannot be satisfied. |
-| 503 | `UNAVAILABLE`, `sandboxd is shutting down` | `GET /v1/health` during shutdown. |
+| 503 | `UNAVAILABLE`, `sandboxd is shutting down` | `GET /v1/health` or `GET /readyz` during shutdown. |
 
 ## Errors the gRPC layer adds
 
@@ -116,7 +146,7 @@ These do not come from the engine.
 
 ## axectl
 
-`axectl` prints a daemon error as `axectl: <kind>: <message>`, where `<kind>` names the gRPC code (`not found`, `invalid argument`, `permission denied`, `failed precondition`, `already exists`, `unauthenticated`, `unavailable`, `resource exhausted`, or `error`), and exits with 125. See [axectl exit codes](/reference/axectl#exit-codes).
+`axectl` prints a daemon error as `axectl: <kind>: <message>`, where `<kind>` names the gRPC code (`not found`, `invalid argument`, `permission denied`, `failed precondition`, `already exists`, `unauthenticated`, `unavailable`, `resource exhausted`, or `error`), followed by the reason in parentheses when there is one, as in `axectl: already exists (NAME_IN_USE): ...`. It exits with 125. See [axectl exit codes](/reference/axectl#exit-codes).
 
 ## In Rust
 

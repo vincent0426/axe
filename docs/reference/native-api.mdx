@@ -13,7 +13,8 @@ This page documents `axe.v1`, the gRPC API axed serves on every `--listen` endpo
 - **Auth.** With a token configured, send it as `authorization: Bearer <token>` or `x-sandboxd-token: <token>` metadata on every call. A missing or wrong token fails with `UNAUTHENTICATED` (`missing or invalid bearer token`). Listeners with `?auth=none` skip the check.
 - **Reflection.** axed serves `grpc.reflection.v1`. It lists only the services enabled on the daemon: `axe.v1` and whichever adapters are on. `grpcurl` and similar tools need no proto files. Reflection needs the token like every other service, except on `?auth=none` listeners.
 - **Keepalive.** The server pings every 20 seconds and drops a connection that does not answer within 10 seconds. A new connection must send the HTTP/2 preface and first frame within 10 seconds.
-- **Errors.** Engine errors map to gRPC codes as listed in [Errors](/reference/errors).
+- **Errors.** Engine errors map to gRPC codes as listed in [Errors](/reference/errors). The errors a client branches on also carry a `google.rpc.ErrorInfo` with a machine-readable reason, such as `NAME_IN_USE`. See [Reasons](/reference/errors#reasons).
+- **Health.** axed serves `grpc.health.v1` on every listener, without the token. The overall status (service `""`) is `SERVING` until shutdown starts, then `NOT_SERVING`. Kubernetes gRPC probes can use it.
 
 ```sh
 grpcurl -plaintext -H "authorization: Bearer $TOKEN" localhost:9090 list
@@ -29,7 +30,9 @@ grpcurl -plaintext -H "authorization: Bearer $TOKEN" \
 
 **Readers** are lossless by default. When a reader has not read output and keeping it would exceed retention, axed holds the process back until the reader reads. A lossy reader never slows the process and gets `Gap` events for evicted bytes.
 
-**Lifetime.** axed keeps processes from `Start`, `Run` and the Agent Substrate API after exit for reattach, until they are removed, until `--max-finished` newer ones have finished, or until the output budget needs the space. axed forgets processes from `Exec` when they exit.
+**Lifetime.** axed keeps processes from `Start`, `Run`, `Exec` with a `request_id`, and the Agent Substrate API after exit for reattach, until they are removed, until `--max-finished` newer ones have finished, or until the output budget needs the space. axed forgets processes from `Exec` without a `request_id` when they exit.
+
+**Retries.** `Start`, `Run` and `Exec` take a `request_id`. Repeating a request with the same id and the same request returns the first one's process (or, for `Exec`, its result) instead of running the command again. The same id with a different request fails with `ALREADY_EXISTS` (`REQUEST_ID_CONFLICT`). Once axed has evicted the process, a repeat fails with `FAILED_PRECONDITION` (`REQUEST_EXPIRED`), for as long as axed remembers the id: it remembers the last 4096 evicted ids. A process removed with `Remove` frees its id for a new request.
 
 **Paths** in `Files` are relative to the daemon's root. Absolute paths under the root are accepted; absolute paths outside it fail with `PERMISSION_DENIED`, as does any path that climbs above the root with `..`. Resolution never leaves the root, even through symlinks. See [File confinement](/files/confinement).
 
@@ -46,6 +49,12 @@ Names a process. Exactly one of:
 | `id` | string | The process id. |
 | `name` | string | The running process with this name, or if none is running, the most recently finished process with this name that the daemon still keeps. |
 
+And optionally:
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `instance_id` | string | The `instance_id` the client learned the process under. When set and the daemon's differs, because it cold-booted, the call fails with `NOT_FOUND` and reason `INSTANCE_CHANGED`, so the client knows the process is gone for good rather than mistyped. |
+
 An unknown id or name fails with `NOT_FOUND`. A `ProcessRef` with neither field fails with `INVALID_ARGUMENT`.
 
 #### Spec
@@ -60,13 +69,13 @@ What to run.
 | `terminal` | Terminal | Run on a pseudo-terminal of `cols` by `rows` instead of pipes. A zero `cols` or `rows` keeps the kernel's default size. axed reports output as stdout and sets `TERM` to `xterm-256color` unless `env` or the daemon's environment sets it. |
 | `stdin` | bool | Keep stdin open for `WriteInput`. Without it stdin is `/dev/null`. Terminals always have input. |
 | `limits` | Limits | Resource limits. |
-| `user` | string | A name from `/etc/passwd`, a uid, or `uid:gid`. A uid not in `/etc/passwd` runs with gid equal to the uid. An unknown name fails with `NOT_FOUND`. A `uid:gid` form that is not two numbers, such as `a:b`, fails with `INVALID_ARGUMENT`. Empty runs as the daemon's user. |
+| `user` | string | A name from `/etc/passwd`, a uid, or `uid:gid`. A uid not in `/etc/passwd` runs with gid equal to the uid. An unknown name fails with `NOT_FOUND`. A `uid:gid` form that is not two numbers, such as `a:b`, fails with `INVALID_ARGUMENT`. Empty runs as `--default-user`, or as the daemon's user without it. |
 
 A program that does not exist fails with `NOT_FOUND`; one that cannot be executed fails with `PERMISSION_DENIED`.
 
 #### Limits
 
-Every set value must be positive; `0` fails with `INVALID_ARGUMENT`.
+Every set value must be positive; `0` fails with `INVALID_ARGUMENT`. A limit the request leaves unset takes the daemon's default (`--default-timeout`, `--default-memory`, `--default-max-tasks`) or else its ceiling (`--max-timeout`, `--max-memory`). A `timeout` or `memory_bytes` above its ceiling fails with `INVALID_ARGUMENT` (`LIMIT_EXCEEDED`), naming the flag. All of them are off by default. `Info` reports them.
 
 | Field | Type | Meaning |
 | --- | --- | --- |
@@ -74,7 +83,7 @@ Every set value must be positive; `0` fails with `INVALID_ARGUMENT`.
 | `cpu_millis` | optional uint32 | CPU bandwidth in millicores, 1000 for one CPU. Requires cgroups; without them the start fails with `FAILED_PRECONDITION`. |
 | `max_tasks` | optional uint32 | Most tasks in the tree: cgroup `pids.max`, otherwise `RLIMIT_NPROC`. |
 | `open_files` | optional uint64 | `RLIMIT_NOFILE` per process. |
-| `timeout` | Duration | Kill the tree with `SIGKILL` after this much running time. Time the sandbox spends suspended does not count. Sets `Exit.timed_out`. |
+| `timeout` | Duration | Kill the tree with `SIGKILL` after this much running time. Time the sandbox spends suspended does not count. The exit reports `EXIT_REASON_TIMED_OUT`. |
 
 #### Process
 
@@ -90,7 +99,7 @@ Every set value must be positive; `0` fails with `INVALID_ARGUMENT`.
 | `started_at` | Timestamp | When it started. |
 | `exited_at` | Timestamp | When it exited. Unset while running. |
 | `exit` | Exit | How it ended. Unset while running. |
-| `usage` | Usage | `user_cpu`, `system_cpu` and `peak_memory_bytes`, from the cgroup when there is one, otherwise from the kernel's rusage. Unset while running. |
+| `usage` | Usage | Resource use, read when the process is described: what it uses now while it runs, its totals once it has exited. Unset if nothing could be read. |
 | `output_start` | uint64 | Offset of the oldest retained output byte. |
 | `output_end` | uint64 | Offset one past the newest output byte. |
 | `stdin_offset` | uint64 | Stdin bytes accepted so far. |
@@ -102,8 +111,31 @@ Every set value must be positive; `0` fails with `INVALID_ARGUMENT`.
 | --- | --- | --- |
 | `exit_code` | int32 | The exit status, or 128 plus the signal number. |
 | `signal` | optional int32 | The signal that killed the leader, if any. |
-| `timed_out` | bool | `Limits.timeout` killed the tree. |
-| `oom_killed` | bool | The cgroup recorded an OOM kill. Always `false` without cgroups. |
+| `reason` | ExitReason | Why it ended. |
+
+`ExitReason` is one of these. When axed killed the tree, the first cause it acted on wins, whatever status that left. A process that axed asked to stop but that exited first keeps `EXITED` or `SIGNALED`.
+
+| Value | Meaning |
+| --- | --- |
+| `EXIT_REASON_EXITED` | The leader exited on its own. |
+| `EXIT_REASON_SIGNALED` | A signal ended the leader. Signals sent with `Signal` count here: axed only delivers them. |
+| `EXIT_REASON_TIMED_OUT` | `Limits.timeout` ran out. |
+| `EXIT_REASON_OOM_KILLED` | The kernel killed the tree for exceeding `memory_bytes`. Seen only with cgroups. |
+| `EXIT_REASON_KILLED` | A client killed it with `Remove` and `kill`. |
+| `EXIT_REASON_OWNER_GONE` | The call that owned it ended: `Run` without `detach`, or `Exec` without a `request_id`. |
+| `EXIT_REASON_SHUTDOWN` | axed stopped it while shutting down. |
+
+#### Usage
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `user_cpu`, `system_cpu` | Duration | CPU time so far, or in total after exit. |
+| `peak_memory_bytes` | uint64 | The cgroup's `memory.peak`, or after exit without a cgroup, the leader's peak resident set. `0` when unknown, as for a running process without a cgroup. |
+| `memory_bytes` | uint64 | Running only: memory in use now, the cgroup's `memory.current` or the leader's resident set. |
+| `tasks` | uint32 | Running only: tasks now, the cgroup's `pids.current` (or the threads it lists) or the leader's threads. |
+| `scope` | UsageScope | `USAGE_SCOPE_TREE`: the figures cover the whole tree, from its cgroup. `USAGE_SCOPE_LEADER`: only the leader, from `/proc` while it runs and from `wait4` at exit, for a process without a cgroup. |
+
+axed reads usage only when a process is described, by `Get`, `List`, `Wait` and the events that carry a `Process`. It never samples in the background. Without the memory controller, the memory figures of a tree read `0`.
 
 #### ProcessEvent
 
@@ -127,12 +159,12 @@ Launches a detached process and returns once it is running. The process keeps ru
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `spec` | Spec | What to run. |
-| `name` | string | Unique among running processes. A name in use fails with `ALREADY_EXISTS`. The name frees when the process exits. |
-| `request_id` | string | Idempotency key. Repeating a start with the same `request_id` returns the process the first one created, for as long as the daemon keeps that process. |
+| `name` | string | Unique among running processes. A name in use fails with `ALREADY_EXISTS` (`NAME_IN_USE`). The name frees when the process exits. |
+| `request_id` | string | Idempotency key. Repeating the same start returns the process the first one created. A start that differs in `spec`, `name`, `labels` or `retain_bytes` fails with `ALREADY_EXISTS` (`REQUEST_ID_CONFLICT`). See [Retries](#concepts). |
 | `labels` | map | Free-form labels, for `List`. |
-| `retain_bytes` | uint64 | Output retained for replay. `0` selects `--retain`. More than `--max-retain` fails with `INVALID_ARGUMENT`. |
+| `retain_bytes` | uint64 | Output retained for replay. `0` selects `--retain`. More than `--max-retain` fails with `INVALID_ARGUMENT` (`LIMIT_EXCEEDED`). |
 
-Fails with `RESOURCE_EXHAUSTED` when running processes hold the whole output budget or the process table is full, and with `FAILED_PRECONDITION` while the daemon shuts down.
+Fails with `RESOURCE_EXHAUSTED` (`BUDGET_EXHAUSTED`) when running processes hold the whole output budget or the process table is full, with `FAILED_PRECONDITION` (`FROZEN`) while processes are frozen, and with `FAILED_PRECONDITION` while the daemon shuts down.
 
 ### Run
 
@@ -157,20 +189,24 @@ Repeating a `request_id` returns the existing process and replays its output fro
 rpc Exec(ExecRequest) returns (ExecResponse);
 ```
 
-Runs a command to completion and returns its output. axed kills the process tree if the call is cancelled, and forgets the process when it exits.
+Runs a command to completion and returns its output. Without a `request_id`, axed kills the process tree if the call is cancelled, and forgets the process when it exits.
 
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `spec` | Spec | What to run. |
 | `stdout_limit_bytes` | uint64 | Bytes kept from stdout; the rest is read and discarded. `0` or more than 256 MiB selects 256 MiB. |
 | `stderr_limit_bytes` | uint64 | The same for stderr. |
+| `request_id` | string | Idempotency key, shared with `Start`. With one, the process is kept like a started one, `List` shows it, and it runs to the end even if the call is cancelled. Repeating the same `Exec` returns the first run's result, read from its retained output, without running the command again. Once that output or the process record has been evicted, the repeat fails with `FAILED_PRECONDITION` (`REQUEST_EXPIRED`). |
+| `retain_bytes` | uint64 | With a `request_id`: output retained for a repeat, as in `Start`. `0` selects `--retain`. Output beyond it cannot be returned to a repeat. |
+
+A retry after a snapshot, when the first call's connection dropped, is the case `request_id` is for: the first run keeps going and the repeat collects its result.
 
 | Response field | Type | Meaning |
 | --- | --- | --- |
 | `exit` | Exit | How it ended. |
 | `stdout`, `stderr` | bytes | A prefix of each stream. |
 | `stdout_truncated`, `stderr_truncated` | bool | Output past the limit was dropped. |
-| `elapsed` | Duration | Wall time from start to exit. |
+| `elapsed` | Duration | Wall time from start to exit. For a repeated `request_id`, from the first run's start to its exit. |
 
 All concurrent unary executions share a buffer budget, `--capture-budget`. When it is exhausted, further output is dropped and marked truncated instead of waiting.
 
@@ -198,18 +234,18 @@ Attaching to a finished process replays what is retained and ends with `exited`.
 ### Wait
 
 ```proto
-rpc Wait(ProcessRef) returns (Process);
+rpc Wait(WaitRequest) returns (Process);
 ```
 
-Returns the process once it has exited and its output is complete. Returns immediately for a finished process.
+Returns the process (`WaitRequest.process`, a `ProcessRef`) once it has exited and its output is complete. Returns immediately for a finished process.
 
 ### Get
 
 ```proto
-rpc Get(ProcessRef) returns (Process);
+rpc Get(GetRequest) returns (Process);
 ```
 
-Returns the process's current state.
+Returns the current state of the process `GetRequest.process` names, with its usage now if it is running.
 
 ### List
 
@@ -240,7 +276,7 @@ Writes to stdin. The response's `offset` is the total stdin bytes accepted so fa
 | `offset` | optional uint64 | The stdin offset `data` starts at. Makes retries safe. axed acknowledges bytes already accepted without writing them again, and writes only the new tail. An offset past what was accepted fails with `FAILED_PRECONDITION`. Unset appends. |
 | `eof` | bool | End input after writing: close stdin, or on a terminal send its end-of-file character (normally Ctrl-D) once, which does not count toward the offset. Ending input again does nothing. |
 
-Fails with `FAILED_PRECONDITION` when the process has no stdin (started without `stdin`), or its stdin was already closed. Writing to a process that has exited fails the same way. So does a write that is still blocked when the process exits, because the process stopped reading its input. An `offset` that overflows when the length of `data` is added fails with `INVALID_ARGUMENT`. Bytes the process accepted count toward the offset even when the write then fails or is cancelled.
+Fails with `FAILED_PRECONDITION` when the process has no stdin (started without `stdin`), or its stdin was already closed. Writing to a process that has exited fails with `FAILED_PRECONDITION` (`PROCESS_EXITED`). So does a write that is still blocked when the process exits, because the process stopped reading its input. An `offset` that overflows when the length of `data` is added fails with `INVALID_ARGUMENT`. Bytes the process accepted count toward the offset even when the write then fails or is cancelled.
 
 ### StreamInput
 
@@ -280,7 +316,7 @@ Signalling a process whose leader has exited succeeds and does nothing, even whi
 rpc Resize(ResizeRequest) returns (ResizeResponse);
 ```
 
-Sets the terminal size to `cols` by `rows`. axed clamps values above 65535. Fails with `FAILED_PRECONDITION` when the process has exited or has no terminal.
+Sets the terminal size to `cols` by `rows`. axed clamps values above 65535. Fails with `FAILED_PRECONDITION` when the process has no terminal, and with `FAILED_PRECONDITION` (`PROCESS_EXITED`) when it has exited.
 
 ### Remove
 
@@ -293,7 +329,9 @@ Forgets a finished process and frees its retained output.
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `process` | ProcessRef | The process. |
-| `kill` | bool | Kill a running process tree with `SIGKILL`, wait for it to exit, then forget it. Without `kill`, a running process fails with `FAILED_PRECONDITION`. |
+| `kill` | bool | Kill a running process tree with `SIGKILL`, wait for it to exit, then forget it. The exit reports `EXIT_REASON_KILLED`. Without `kill`, a running process fails with `FAILED_PRECONDITION`. |
+
+A process that is already gone fails with `NOT_FOUND`, as `Get` does. A retried `Remove` that gets `NOT_FOUND` has therefore succeeded.
 
 ## Files
 
@@ -464,6 +502,7 @@ rpc Health(HealthRequest) returns (HealthResponse);
 | --- | --- | --- |
 | `ready` | bool | `false` while shutting down. |
 | `eviction_pending` | bool | The daemon received `SIGTERM` while running with `--on-sigterm stay`, so the platform can suspend the sandbox instead. |
+| `frozen` | bool | Processes are frozen by `Freeze`, so starts are refused until a thaw. |
 
 ### Info
 
@@ -484,6 +523,12 @@ rpc Info(InfoRequest) returns (InfoResponse);
 | `default_retain_bytes`, `max_retain_bytes` | uint64 | `--retain` and `--max-retain`, after adjustment. |
 | `output_budget_bytes` | uint64 | `--output-budget`, after adjustment. |
 | `max_processes` | uint32 | `--max-processes`. |
+| `capture_budget_bytes` | uint64 | `--capture-budget`. |
+| `freeze` | bool | Whether `Freeze` works. It needs cgroups. |
+| `adapters` | repeated string | Provider protocols served next to `axe.v1`: `agent-sandbox`, `agent-substrate`. |
+| `features` | repeated string | Optional behaviors this daemon has, so a client checks for a name instead of comparing versions: `exit-reason`, `live-usage`, `exec-request-id`, `error-reasons`, `configure-thaw`, `grpc-health`. Later versions add names; none is removed before 1.0 without notice. |
+| `default_limits` | Limits | Limits a request that sets none gets: `--default-timeout`, `--default-memory`, `--default-max-tasks`. |
+| `max_limits` | Limits | Ceilings a request may not exceed: `--max-timeout`, `--max-memory`. |
 
 ### Configure
 
@@ -497,7 +542,8 @@ Applies host-provided state when a sandbox is bound or after a resume. Call it a
 | --- | --- | --- |
 | `wall_time` | Timestamp | The host's current time. The guest's wall clock is stepped when it is off by more than 50 ms. Needs `CAP_SYS_TIME`. A time before 1970 or out of range fails with `INVALID_ARGUMENT`. |
 | `entropy` | bytes | Credited to the kernel entropy pool, so clones of one snapshot stop sharing random state. Needs `CAP_SYS_ADMIN`. Best effort: without the capability the bytes are dropped and the call still succeeds. |
-| `resumed` | bool | Record a resume the clocks did not reveal. Increments the generation. It is recorded last, after the clock is stepped, so a call that fails does not count as a resume. |
+| `resumed` | bool | Record a resume the clocks did not reveal. Increments the generation. It is recorded after the clock is stepped, so a call that fails does not count as a resume. |
+| `thaw` | bool | Thaw processes frozen with `Freeze`, after the clock is set and the resume recorded, so a client that resumes a sandbox can do both in one call. Without cgroups nothing can be frozen, and this does nothing. |
 
 The whole request is checked before anything changes.
 
@@ -506,6 +552,7 @@ The whole request is checked before anything changes.
 | `clock_correction` | Duration | How far axed stepped the wall clock, positive for forward. Unset when axed did not step it. |
 | `generation` | uint64 | The generation after this call. |
 | `entropy_added` | bool | Whether the entropy reached the kernel pool. False when none was sent or axed lacks `CAP_SYS_ADMIN`. |
+| `thawed` | uint32 | Process trees that `thaw` thawed within 5 seconds. |
 
 ### Freeze
 
@@ -514,6 +561,8 @@ rpc Freeze(FreezeRequest) returns (FreezeResponse);
 ```
 
 Freezes or thaws every running process tree through its cgroup, as a quiesce point before a snapshot. Without cgroups it fails with `FAILED_PRECONDITION`.
+
+From a freeze until the thaw, axed refuses to start processes: `Start`, `Run`, `Exec` and the adapters' starts fail with `FAILED_PRECONDITION` (`FROZEN`). A process that started then would run while the rest are stopped, and a snapshot would catch it mid-start. Repeating a `request_id` whose process already exists still succeeds. Starts already under way when the freeze arrives finish first and are frozen with the rest.
 
 | Field | Type | Meaning |
 | --- | --- | --- |

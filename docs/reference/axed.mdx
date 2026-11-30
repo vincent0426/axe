@@ -53,13 +53,15 @@ Flags marked **sandboxd** have the same name, default and meaning as in sandboxd
 
 <ParamField path="--auth-token-file" type="path">
   **sandboxd.** File holding the bearer token, for example a mounted Kubernetes Secret. `axed` trims surrounding whitespace. An empty file fails startup. `axed` keeps only the token's SHA-256 digest in memory. Conflicts with `--auth-token-sha256`.
+
+  `axed` reloads the file when anything in its directory changes, which covers an editor replacing it and Kubernetes swapping a Secret's symlinks, and on `SIGHUP`. After a reload the previous token keeps working for 60 seconds, so clients can switch without failed calls. If the file is then empty or unreadable, `axed` logs a warning and keeps the current token. It never logs tokens. See [Rotate the token](/deploy/security#rotate-the-token).
 </ParamField>
 
 <ParamField path="--auth-token-sha256" type="hex string">
   **sandboxd.** Hex SHA-256 digest of the bearer token, 64 hex digits. Conflicts with `--auth-token-file`.
 </ParamField>
 
-With a token configured, every call needs it except `GET /v1/health` on the REST port. gRPC reflection needs it too, except on `?auth=none` listeners. Clients send it as `Authorization: Bearer <token>` or `X-Sandboxd-Token: <token>`, as HTTP headers or gRPC metadata. Without a token, `axed` logs a warning at startup when any TCP port is open.
+With a token configured, every call needs it except `GET /v1/health` and `GET /readyz` on the REST port and `grpc.health.v1` on every listener. gRPC reflection needs it too, except on `?auth=none` listeners. Clients send it as `Authorization: Bearer <token>` or `X-Sandboxd-Token: <token>`, as HTTP headers or gRPC metadata. Without a token, `axed` logs a warning at startup when any TCP port is open.
 
 At startup `axed` raises its soft `RLIMIT_NOFILE` to the hard limit, as Go programs such as sandboxd do. Processes it starts get the original soft limit back, as Go's `os/exec` gives them, unless the request sets `open_files`. Open client connections are capped at half that limit, clamped between 16 and 65536. The cap is split evenly among the listeners, with the REST port counting as one, and each gets at least one connection. Connections beyond a listener's share wait in that listener's accept backlog, so clients of one listener cannot use up the connections of another. A gRPC client must complete the HTTP/2 preface and first frame within 10 seconds of connecting.
 
@@ -80,7 +82,7 @@ At startup `axed` raises its soft `RLIMIT_NOFILE` to the hard limit, as Go progr
 </ParamField>
 
 <ParamField path="--max-retain" type="SIZE" default="64MiB">
-  Most output a client may ask to keep per process. A larger request fails with `INVALID_ARGUMENT`. Raised to at least `--retain` and the chunk size.
+  Most output a client may ask to keep per process. A larger request fails with `INVALID_ARGUMENT` (`LIMIT_EXCEEDED`). Raised to at least `--retain` and the chunk size.
 </ParamField>
 
 <ParamField path="--output-budget" type="SIZE" default="256MiB">
@@ -92,7 +94,7 @@ At startup `axed` raises its soft `RLIMIT_NOFILE` to the hard limit, as Go progr
 </ParamField>
 
 <ParamField path="--max-processes" type="integer" default="1024">
-  Most processes tracked at once, running or finished.
+  Most processes tracked at once, running or finished. A start evicts the oldest finished processes to make room, so only running processes can fill it; then a start fails with `RESOURCE_EXHAUSTED` (`BUDGET_EXHAUSTED`). It doubles as a cap on concurrent processes.
 </ParamField>
 
 <ParamField path="--max-finished" type="integer" default="256">
@@ -115,6 +117,46 @@ At startup `axed` raises its soft `RLIMIT_NOFILE` to the hard limit, as Go progr
   **sandboxd** name, different default and meaning. Largest stdout or stderr read from a process at once. It is a ceiling, not a fixed chunk size. `0` selects 64 KiB. Chunks are whatever one read returns, up to this size. In sandboxd the default is 4096 bytes. See [sandboxd compatibility](/reference/sandboxd-compatibility#processes).
 </ParamField>
 
+## Default policies
+
+These apply to every protocol, to each process whose request leaves the limit unset. All are off by default, so axed behaves as sandboxd does. `0` also turns one off. `System.Info` reports them.
+
+<ParamField path="--default-timeout" type="DURATION">
+  Timeout for a process whose request sets none. Counts running time, like a request's own `timeout`. The exit reports `TIMED_OUT`.
+</ParamField>
+
+<ParamField path="--default-memory" type="SIZE">
+  Memory limit for a process whose request sets none: cgroup `memory.max`, or `RLIMIT_AS` without cgroups.
+</ParamField>
+
+<ParamField path="--default-max-tasks" type="integer">
+  Task limit for a process whose request sets none: cgroup `pids.max`, or `RLIMIT_NPROC` without cgroups.
+</ParamField>
+
+<ParamField path="--max-timeout" type="DURATION">
+  Longest timeout a request may set. A request asking for more fails with `INVALID_ARGUMENT` and reason `LIMIT_EXCEEDED`, and the message names this flag. A request that sets no timeout gets `--default-timeout`, or this ceiling without one, so no process outlives it. Startup fails if `--default-timeout` exceeds it.
+</ParamField>
+
+<ParamField path="--max-memory" type="SIZE">
+  Largest memory limit a request may set, refused the same way. A request that sets none gets `--default-memory`, or this ceiling without one. Startup fails if `--default-memory` exceeds it.
+</ParamField>
+
+A request over a ceiling is refused, not clamped: a client that asked for more learns it will not get it. The Agent Sandbox `ExecuteWithLimits` time limit counts as a request's timeout, so it must also fit under `--max-timeout`.
+
+## Protecting axed
+
+As PID 1, axed must outlive the processes it supervises. These settings make memory pressure land on them first. See [Security](/deploy/security#memory-pressure).
+
+<ParamField path="--child-oom-score-adj" type="integer, -1000 to 1000" default="500">
+  The `oom_score_adj` each process sets for itself before it execs, so the kernel's OOM killer picks it before axed. Raising it needs no privilege; a value below axed's own needs `CAP_SYS_RESOURCE`. Best effort: a kernel that refuses leaves the inherited value.
+</ParamField>
+
+<ParamField path="--default-user" type="name, uid or uid:gid">
+  User to run a process as when its request names none, on every protocol. `axed` resolves it at startup and refuses to start if it cannot. For deployments where axed runs as root, such as a microVM's PID 1, so commands run unprivileged unless a request asks otherwise.
+</ParamField>
+
+Two more need no flag. When `axed` has `CAP_SYS_RESOURCE`, it lowers its own `oom_score_adj` to `-900`, unless something already set it lower. With cgroups and the memory controller, it sets `memory.min` to 16 MiB on its own leaf (`axed`), so reclaim takes the supervised trees' memory first; the kernel honours that only as far as the cgroups above protect memory too.
+
 ## Lifecycle
 
 <ParamField path="--on-sigterm" type="shutdown | stay" default="shutdown">
@@ -132,8 +174,8 @@ At startup `axed` raises its soft `RLIMIT_NOFILE` to the hard limit, as Go progr
 
 On shutdown, `axed`:
 
-1. Reports not ready. `GET /v1/health` returns 503 and `System.Health` returns `ready: false`.
-2. Sends `SIGTERM` to every running process group, and kills the remaining trees after 2 seconds or `--shutdown-timeout`, whichever is shorter.
+1. Reports not ready. `GET /v1/health` and `GET /readyz` return 503, `System.Health` returns `ready: false`, and `grpc.health.v1` reports `NOT_SERVING`.
+2. Sends `SIGTERM` to every running process group, and kills the remaining trees after 2 seconds or `--shutdown-timeout`, whichever is shorter. Their exits report `SHUTDOWN`.
 3. Stops accepting connections and lets open calls finish until `--shutdown-timeout` has passed since step 1, then closes the rest.
 4. Exits no later than `--shutdown-timeout` after step 1, even if filesystem work such as a large copy is still running; that work is cut short.
 
@@ -149,7 +191,7 @@ On shutdown, `axed`:
   Serve Agent Substrate's guest API (`ateenv.v1alpha`) on every gRPC listener. Takes no value. See [Agent Substrate API](/reference/agent-substrate-api).
 </ParamField>
 
-`axed` always serves AXE's native API (`axe.v1`) and gRPC reflection on every listener. Reflection lists only the services enabled by these flags, and needs the token like every other service. See [Native API](/reference/native-api).
+`axed` always serves AXE's native API (`axe.v1`), gRPC reflection and `grpc.health.v1` on every listener. Health needs no token and reports `SERVING` until shutdown starts. Reflection lists only the services enabled by these flags, and needs the token like every other service. See [Native API](/reference/native-api).
 
 ## Logging
 
@@ -200,6 +242,12 @@ These flags affect only the Agent Sandbox adapter.
 </ParamField>
 
 Whatever these flags say, unary execution keeps at most 256 MiB per stream. With no limit configured, `axed` drops output past that and `Execute` fails with `RESOURCE_EXHAUSTED`.
+
+## Signals
+
+- `SIGTERM`: shut down, or with `--on-sigterm stay`, report eviction pending.
+- `SIGINT`: shut down.
+- `SIGHUP`: with `--auth-token-file`, reload the token. Without it, `SIGHUP` keeps its default action.
 
 ## zap flags
 

@@ -31,9 +31,9 @@ axed --agent-substrate --on-sigterm=stay
 
 By default axed also serves the Kubernetes Agent Sandbox API, including a REST listener on port 8080. Leave it on if you use its health endpoint for the wakeup probe, as below.
 
-## Point the wakeup probe at /v1/health
+## Point the wakeup probe at /readyz
 
-axed does not serve `ate-env-guest`'s `GET /readyz`. Point the template's wakeup probe at `GET /v1/health` on `--rest-port` (8080 by default). It answers without a token.
+axed serves `GET /readyz` on `--rest-port` (8080 by default), as `ate-env-guest` does, so the template's wakeup probe needs only the port changed. It answers without a token, the same as `GET /v1/health`, and returns 503 while axed shuts down. A gRPC probe can use `grpc.health.v1` on any listener instead.
 
 ## Check eviction state
 
@@ -46,7 +46,9 @@ eviction       pending
 
 ## What was tested
 
-Agent Substrate's own guest API tests, from `agent-substrate/env`, pass against axed with their test bodies unchanged. Three are skipped because they configure server-side policies axed does not have: a process concurrency cap, a log size cap and a default timeout.
+Agent Substrate's own guest API tests, from `agent-substrate/env`, pass against axed with their test bodies unchanged. Tests that configure a server-side policy run against an axed started with the matching flag: a default timeout with `--default-timeout`, and a process concurrency cap with `--max-processes`. One is skipped because axed has no equivalent policy: a log size cap that writes a truncation notice into the output.
+
+To match `ate-env-guest`'s defaults, start axed with `--default-timeout 1h --max-processes 10`. Both are off (or larger) by default.
 
 Snapshot behavior was tested under [gVisor](/deploy/gvisor) and [Firecracker](/deploy/firecracker), not inside Agent Substrate itself.
 

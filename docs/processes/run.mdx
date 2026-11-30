@@ -90,14 +90,25 @@ Labels are key-value pairs you attach at start. `List` returns only processes th
 
 ## Retry a start safely
 
-A connection can drop after axed started a process but before you got the reply, for example across a snapshot. Set `request_id` on `StartRequest` (or on the `start` inside `RunRequest`) so that a retry does not start a second copy. Repeating a start with the same `request_id` returns the process the first start created, with no new process and no name conflict.
+A connection can drop after axed started a process but before you got the reply, for example across a snapshot. Set `request_id` on `StartRequest` (or on the `start` inside `RunRequest`, or on `ExecRequest`) so that a retry does not start a second copy. Repeating a start with the same `request_id` returns the process the first start created, with no new process and no name conflict.
 
 ```sh
 grpcurl -plaintext -d '{"spec": {"command": ["make"]}, "name": "build", "request_id": "deploy-42"}' \
   localhost:9090 axe.v1.Processes/Start
 ```
 
-axed remembers a request id for as long as it keeps the process record. Once axed forgets the record (see [finished records](/processes/output#finished-process-records)), the same request id starts a new process. `axectl` does not set request ids.
+The retry must be the same request: a different `spec`, `name`, `labels` or `retain_bytes` under the same id fails with `ALREADY_EXISTS` (`REQUEST_ID_CONFLICT`), so a reused key never silently returns an unrelated process.
+
+Once axed evicts the record (see [finished records](/processes/output#finished-process-records)), a retry fails with `FAILED_PRECONDITION` (`REQUEST_EXPIRED`) instead of starting the command again. axed remembers the last 4096 evicted ids. After you remove a process with `Remove`, its id is free for a new start. `axectl run --request-id KEY` sets one.
+
+### Retry an Exec
+
+`Exec` with a `request_id` keeps its process like `Start` does: it shows in `List`, and it runs to the end even if the call is cancelled, as it is when a snapshot drops the connection. Repeating the same `Exec` returns the first run's exit and output, read back from its retained output (`retain_bytes`, default `--retain`), without running the command again. If the first run wrote more than it retained, or its record was evicted, the repeat fails with `FAILED_PRECONDITION` (`REQUEST_EXPIRED`). Size `retain_bytes` to the output you expect.
+
+```sh
+grpcurl -plaintext -d '{"spec": {"command": ["make", "test"]}, "request_id": "test-42", "retain_bytes": 4194304}' \
+  localhost:9090 axe.v1.Processes/Exec
+```
 
 ## Set the environment, directory and user
 
@@ -107,7 +118,7 @@ These fields live in `Spec`, which every start RPC takes.
 | --- | --- | --- |
 | `env` | `-e KEY=VALUE`, repeatable | Added to axed's own environment. |
 | `cwd` | `-w DIR` | A relative path, or an absolute path under the root directory (`--root-dir`, default `/workspace`). Empty means the root. |
-| `user` | `-u USER` | A name from `/etc/passwd`, a numeric uid, or `uid:gid`. Empty means axed's own user. |
+| `user` | `-u USER` | A name from `/etc/passwd`, a numeric uid, or `uid:gid`. Empty means `--default-user`, or axed's own user without it. |
 | `terminal` | `-t` | Run on a pseudo-terminal. See [Terminals and input](/processes/terminals). |
 | `stdin` | `-i` (on `run`) | Keep stdin open for later writes. Without it stdin is `/dev/null`. |
 | `limits` | `--memory`, `--cpus`, `--timeout` | See [Signals, exits and limits](/processes/signals). |

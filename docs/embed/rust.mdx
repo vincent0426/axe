@@ -44,10 +44,11 @@ The engine reaps every child of your program from one thread with `wait4(-1)`. I
 | `WorkDir` | `axe` | A working directory inside a `Root`, from `root.dir(path)`. Only a `Root` can make one, so a `Command` always starts inside the workspace. |
 | `SpawnOptions` | `axe` | How the supervisor tracks a spawn: `retain_bytes`, `keep`, `attach`, `name`, `request_id`, `labels`. |
 | `Process`, `ProcessId` | `axe` | One supervised process, shared as `Arc<Process>`, and its identity: 128 random bits, printed as 32 hex digits. Read its state, open readers, write stdin, signal, resize, wait. |
-| `Owned` | `axe` | A process tied to its caller: dropping it kills the tree if the process is still running. |
+| `Owned` | `axe` | A process tied to its caller: dropping it kills the tree if the process is still running, and the exit reports `ExitReason::OwnerGone`. |
 | `Events`, `Event`, `Replay` | `axe` | A process's output followed by its exit, from `process.events(reader, replay)`. |
-| `Captured`, `CaptureLimits` | `axe` | A run to completion with its output kept, from `supervisor.capture(command, limits)`. |
-| `Exit`, `ExitStatus`, `Usage` | `axe` | How a process ended: status, CPU and memory usage, time, `timed_out`, `oom_killed`. |
+| `Captured`, `CaptureLimits` | `axe` | A run to completion with its output kept, from `supervisor.capture(command, limits)`, or `supervisor.capture_once(..)` to make it safe to retry. |
+| `Exit`, `ExitStatus`, `ExitReason`, `Usage` | `axe` | How a process ended: status, why (`ExitReason`), CPU and memory totals, time. |
+| `LiveUsage`, `UsageScope` | `axe` | What a running process uses now, from `process.usage()`, and whether that covers the tree or the leader. |
 | `Reader`, `Item`, `Chunk`, `Delivery` | `axe::output` | A cursor into a process's output log. `Item::Chunk` carries bytes with their offset and stream; `Item::Gap` reports bytes evicted before you read them. `Delivery::Lossless` or `Delivery::Lossy` picks whether a reader may hold the process back. |
 | `Root` | `axe::fs` | A directory every path is confined to. Opens, lists, creates, moves and removes files without letting a path or symlink leave it. |
 | `PendingWrite` | `axe::fs` | A file being written that appears at its path only when you call `commit()`. |
@@ -72,8 +73,8 @@ The engine reaps every child of your program from one thread with `wait4(-1)`. I
 | `retain_bytes` | `usize` | Output kept for replay. `0` selects `Config::default_retain_bytes`. Values above `Config::max_retain_bytes` fail with `Error::InvalidArgument`. Values below `Config::chunk_size` are raised to it. |
 | `keep` | `bool` | Keep the record after exit, so you can look it up, reattach and read the exit. Records that are not kept vanish when the process finishes, and anything left in its process group is killed. |
 | `attach` | `Option<Delivery>` | `Some(Delivery::Lossless)` returns a lossless reader at offset 0: the process blocks when you stop reading and its retention is full, like a terminal. `Some(Delivery::Lossy)` returns a lossy reader that never slows the process and gets `Item::Gap` for evicted bytes. `None` returns no reader. |
-| `name` | `Option<String>` | Unique among running processes. Spawning a second running process with the same name fails with `Error::Conflict`. The name frees when the process exits, and still finds the most recent kept process with it. |
-| `request_id` | `Option<String>` | Idempotency key. Spawning again with the same key returns the process the first spawn created, while its record exists. |
+| `name` | `Option<String>` | Unique among running processes. Spawning a second running process with the same name fails with `Error::NameInUse`. The name frees when the process exits, and still finds the most recent kept process with it. |
+| `request_id` | `Option<String>` | Idempotency key. Spawning again with the same key and the same command and options returns the process the first spawn created. A different command or options under the key fails with `Error::RequestIdConflict`. Once the supervisor evicts that process, the key fails with `Error::RequestExpired` (for the last 4096 evicted keys). `remove` frees the key. |
 | `labels` | `BTreeMap<String, String>` | Free-form labels, read back with `process.labels()`. |
 
 ### `Config`
@@ -83,13 +84,14 @@ The engine reaps every child of your program from one thread with `wait4(-1)`. I
 | `default_retain_bytes` | 1 MiB | Output retained per process when the spawn passes `0`. |
 | `max_retain_bytes` | 64 MiB | Most a spawn may ask to retain. |
 | `max_finished` | 256 | Finished, kept processes remembered before the oldest is forgotten. |
-| `output_budget_bytes` | 256 MiB | Ceiling on retention reserved by all tracked processes. A spawn evicts the oldest finished records to fit, and fails with `Error::ResourceExhausted` when running processes fill it. |
-| `max_processes` | 1024 | Most processes tracked at once, running or finished. |
+| `output_budget_bytes` | 256 MiB | Ceiling on retention reserved by all tracked processes. A spawn evicts the oldest finished records to fit, and fails with `Error::BudgetExhausted` when running processes fill it. |
+| `max_processes` | 1024 | Most processes tracked at once, running or finished. A spawn evicts finished records to make room, and fails with `Error::BudgetExhausted` when running processes fill every slot. |
 | `chunk_size` | 64 KiB | Largest single read from a process's output. |
 | `drain_grace` | 5 s | How long to wait for output pipes that descendants keep open after the leader exits. Only time spent waiting for output counts: while a lossless reader holds the output back, the exit waits for it instead of dropping output. |
 | `capture_budget_bytes` | 256 MiB | Ceiling on output all concurrent `capture` calls keep at once. Separate from `output_budget_bytes`. |
+| `child_oom_score_adj` | `None` | `oom_score_adj` each child sets for itself before it execs, from -1000 to 1000, so the kernel's OOM killer picks children before your program. Raising it needs no privilege. `None` leaves children with your program's value. axed sets 500. |
 
-`Supervisor::new` fails with `Error::InvalidArgument` when `chunk_size` or `max_processes` is 0, or when `default_retain_bytes` exceeds `max_retain_bytes`. Otherwise it raises `default_retain_bytes` to at least `chunk_size`, `max_retain_bytes` to at least that, and `output_budget_bytes` to at least the raised `max_retain_bytes`.
+`Supervisor::new` fails with `Error::InvalidArgument` when `chunk_size` or `max_processes` is 0, when `default_retain_bytes` exceeds `max_retain_bytes`, or when `child_oom_score_adj` is outside -1000 to 1000. Otherwise it raises `default_retain_bytes` to at least `chunk_size`, `max_retain_bytes` to at least that, and `output_budget_bytes` to at least the raised `max_retain_bytes`.
 
 ### `Command`
 
@@ -111,7 +113,7 @@ The engine reaps every child of your program from one thread with `wait4(-1)`. I
 | `max_tasks` | `pids.max` | `RLIMIT_NPROC` |
 | `open_files` | `RLIMIT_NOFILE`, soft and hard | Same |
 | `open_files_soft` | Soft `RLIMIT_NOFILE` only, keeping the inherited hard limit. For a program that raised its own soft limit and wants children to start with the original, as Go's `os/exec` does. Ignored when `open_files` is set. | Same |
-| `timeout` | Kills the tree after this much running time. Time the sandbox spends suspended does not count. `Exit::timed_out` is set. | Same |
+| `timeout` | Kills the tree after this much running time. Time the sandbox spends suspended does not count. The exit reports `ExitReason::TimedOut`. | Same |
 
 A `WorkDir` holds the directory's host path as `Root` resolved it, and the kernel resolves that path again when the process starts. Resolution cannot leave the root, but a path component swapped for a symlink between the two lookups can still redirect the starting directory. The race grants the process nothing it could not do itself with `chdir`.
 
@@ -150,7 +152,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 std::io::stdout().flush()?;
             }
             Event::Output(Item::Gap { from, to }) => eprintln!("bytes {from}..{to} were evicted"),
-            Event::Exited(exit) => println!("exit code {}, timed out {}", exit.status.code(), exit.timed_out),
+            Event::Exited(exit) => println!("exit code {}, reason {:?}", exit.status.code(), exit.reason),
         }
     }
 
@@ -201,6 +203,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 - Kept bytes count against `Config::capture_budget_bytes`, shared by every capture, until you drop `data` (and every clone of it). A capture never waits for memory: output past its limit or past what the budget has left is dropped and reported as `truncated`, and the kept bytes are always a prefix of the stream.
 - The process belongs to the future. Dropping it before the process exits kills the tree. The record is not kept after exit.
 
+### Retry a capture safely
+
+`supervisor.capture_once(command, limits, request_id, retain_bytes).await` is a capture you can repeat, for a caller that may lose the first answer, as a client does across a snapshot. The process is kept like a spawn with `keep`, retaining `retain_bytes` of output (`0` for the default), and it runs to the end even if the future is dropped. Repeating the call with the same request id, command and limits collects the first run's process instead of starting another, reading its output back from the retained log, so the command runs once. Once that output or the record is evicted, the repeat fails with `Error::RequestExpired`.
+
+```rust examples/capture_once.rs
+use axe::fs::Root;
+use axe::{CaptureLimits, Command, Config, Supervisor};
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let root = Root::new("/tmp/agent-workspace")?;
+    let supervisor = Supervisor::new(Config::default(), None)?;
+
+    let command = Command::new(["sh", "-c", "echo ran >> runs.log; cat runs.log"], root.dir(".")?);
+    let first = supervisor.capture_once(command.clone(), CaptureLimits::default(), "job-7".into(), 0).await?;
+    let again = supervisor.capture_once(command, CaptureLimits::default(), "job-7".into(), 0).await?;
+    assert_eq!(first.stdout.data, again.stdout.data, "the second call returned the first run's output");
+    Ok(())
+}
+```
+
 ## Tie a process to its caller
 
 `Owned::new(process)` wraps an `Arc<Process>`. When the `Owned` is dropped while the process is still running, it kills the tree with `kill_tree`. Use it to give a process the lifetime of a request or a connection: hold the `Owned` in the task serving the client, and the process dies when the client goes away. `Owned` dereferences to `Process`, and `owned.process()` gives the `Arc` back.
@@ -210,7 +233,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axe::fs::Root;
-use axe::{Command, Config, ExitStatus, Owned, SpawnOptions, Supervisor};
+use axe::{Command, Config, ExitReason, ExitStatus, Owned, SpawnOptions, Supervisor};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -229,7 +252,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let _ = tokio::time::timeout(Duration::from_millis(100), serve).await;
 
-    assert_eq!(process.wait().await.status, ExitStatus::Signaled(libc::SIGKILL));
+    let exit = process.wait().await;
+    assert_eq!((exit.status, exit.reason), (ExitStatus::Signaled(libc::SIGKILL), ExitReason::OwnerGone));
     supervisor.shutdown(Duration::from_secs(5)).await;
     Ok(())
 }
@@ -294,8 +318,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     println!("code      {}", exit.status.code());
     println!("signal    {:?}", exit.status.signal());
-    println!("timed out {}", exit.timed_out);
-    println!("oom       {}", exit.oom_killed);
+    println!("reason    {:?}", exit.reason);
     println!("user cpu  {:?}", exit.usage.user_cpu);
     println!("exited at {:?}", exit.at);
 
@@ -328,10 +351,27 @@ The output log behind `process.output()` is read-only to you. Only the engine wr
 | `status` | `ExitStatus` | `Exited(code)` or `Signaled(signal)`. `status.code()` gives the shell convention: the exit code, or 128 plus the signal number. `status.signal()` gives `Some(signal)` for a signal. |
 | `usage` | `Usage` | `user_cpu`, `system_cpu` and `peak_memory_bytes`. From the cgroup when there is one, otherwise from `wait4`'s rusage. |
 | `at` | `SystemTime` | When the exit was recorded. |
-| `timed_out` | `bool` | `Limits::timeout` killed the tree. |
-| `oom_killed` | `bool` | The cgroup recorded an OOM kill. Always `false` without cgroups. |
+| `reason` | `ExitReason` | Why it ended, below. |
 
-If the program in the example exits through its trap, `status` is `Exited(0)` and `signal()` is `None`. A process killed by `SIGTERM` reports code 143 and `Some(15)`.
+`ExitReason` is `#[non_exhaustive]`:
+
+| Variant | Meaning |
+| --- | --- |
+| `Exited` | The leader exited on its own. |
+| `Signaled` | A signal ended the leader, sent by anything but the engine, `process.signal` included. |
+| `TimedOut` | `Limits::timeout` ran out. |
+| `OomKilled` | The kernel killed the tree for exceeding its cgroup memory limit. Only with cgroups. |
+| `Killed` | `process.kill_tree()`, or `supervisor.remove(id, IfRunning::Kill)` of a running process. |
+| `OwnerGone` | An `Owned` handle was dropped while the process ran, including a dropped `capture` future. |
+| `Shutdown` | `supervisor.shutdown` stopped it. |
+
+When the engine kills a tree, the first cause it acted on wins, whatever status that left. A process that had already exited on its own when the engine acted keeps `Exited` or `Signaled`.
+
+If the program in the example exits through its trap, `status` is `Exited(0)`, `signal()` is `None` and `reason` is `Exited`. A process killed by `SIGTERM` reports code 143, `Some(15)` and `Signaled`.
+
+### Usage while running
+
+`process.usage()` returns a `LiveUsage` for a running process: `user_cpu`, `system_cpu`, `memory_bytes`, `peak_memory_bytes` (`Option`) and `tasks`, and a `scope`. With a cgroup the figures cover the whole tree (`UsageScope::Tree`), read from `cpu.stat`, `memory.current`, `memory.peak` and `pids.current`. Without one they cover only the leader (`UsageScope::Leader`), from `/proc/<pid>/stat`, and `peak_memory_bytes` is `None`. Each call reads a few small files; nothing samples in the background. It returns `None` once the process has exited, when `Exit::usage` has the totals. `process.has_cgroup()` tells which applies.
 
 ## Stop a process
 
@@ -341,11 +381,11 @@ Pick the call by what you want to happen.
 | --- | --- | --- | --- | --- |
 | `process.signal(sig, SignalTarget::Group)` | Any signal | The process group, or the leader alone if the group is gone | No | No |
 | `process.signal(sig, SignalTarget::Leader)` | Any signal | The leader only, through its pidfd when available | No | No |
-| `process.kill_tree()` | `SIGKILL` | The whole cgroup with `cgroup.kill`, or without cgroups the process group plus every descendant reachable through `/proc`. Once the leader has exited, only what is left in its process group. | No | No |
+| `process.kill_tree()` | `SIGKILL` | The whole cgroup with `cgroup.kill`, or without cgroups the process group plus every descendant reachable through `/proc`. Once the leader has exited, only what is left in its process group. The exit reports `Killed`. | No | No |
 | `supervisor.remove(id, IfRunning::Fail).await` | Nothing | Nothing | No | Yes, if finished. A running process fails with `Error::FailedPrecondition`. |
 | `supervisor.remove(id, IfRunning::Kill).await` | `SIGKILL` through `kill_tree` | The whole tree | Yes, until exit | Yes, and removes its cgroup |
-| Dropping an `Owned` | `SIGKILL` through `kill_tree`, if still running | The whole tree | No | No |
-| `supervisor.shutdown(grace).await` | `SIGTERM` to every running process group, then `kill_tree` after `grace` | Every process | Yes | No. It also stops new spawns. |
+| Dropping an `Owned` | `SIGKILL` through `kill_tree`, if still running. The exit reports `OwnerGone`. | The whole tree | No | No |
+| `supervisor.shutdown(grace).await` | `SIGTERM` to every running process group, then `kill_tree` after `grace`. Exits report `Shutdown`. | Every process | Yes | No. It also stops new spawns. |
 
 Use `signal` with `SIGTERM` or `SIGINT` to ask a process to stop and let it clean up, then `wait`. Use `kill_tree` when you need the process and everything it started gone now; follow it with `wait` if you need the exit. Use `remove` to free a finished record's retention and table slot, with `IfRunning::Kill` to stop and forget in one step.
 
@@ -434,7 +474,7 @@ use std::time::Duration;
 
 use axe::cgroup::Cgroups;
 use axe::fs::Root;
-use axe::{Command, Config, Limits, SpawnOptions, Supervisor};
+use axe::{Command, Config, ExitReason, Limits, SpawnOptions, Supervisor};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -458,14 +498,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     command.limits = Limits { memory_bytes: Some(256 << 20), max_tasks: Some(64), ..Limits::default() };
     let (process, _) = supervisor.spawn(command, SpawnOptions { keep: true, ..SpawnOptions::default() })?;
     let exit = process.wait().await;
-    println!("exit {} oom {}", exit.status.code(), exit.oom_killed);
+    println!("exit {} oom-killed {}", exit.status.code(), exit.reason == ExitReason::OomKilled);
 
     supervisor.shutdown(Duration::from_secs(5)).await;
     Ok(())
 }
 ```
 
-Without cgroups, processes run in their own process groups under rlimits, `cpu_millis` is refused, and `supervisor.set_frozen(frozen, timeout).await` fails with `Error::FailedPrecondition`. With cgroups, `set_frozen` freezes or thaws every running tree and returns how many changed state before the timeout.
+Without cgroups, processes run in their own process groups under rlimits, `cpu_millis` is refused, and `supervisor.set_frozen(frozen, timeout).await` fails with `Error::FailedPrecondition`. With cgroups, `set_frozen` freezes or thaws every running tree and returns how many changed state before the timeout. From a freeze until the thaw, `spawn` and `capture` fail with `Error::Frozen`, so nothing starts while the rest are stopped; `supervisor.is_frozen()` tells whether that is the case.
+
+`cgroups.reserve_memory(bytes)` sets `memory.min` on the leaf your program moved into, so reclaim takes the supervised trees' memory first. It fails without the memory controller. axed reserves 16 MiB.
 
 `supervisor.lifecycle()` returns the `Lifecycle`:
 

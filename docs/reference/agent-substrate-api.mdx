@@ -23,24 +23,25 @@ The services use the same auth as every other gRPC service. With a token configu
 
 | RPC | Supported | Notes |
 | --- | --- | --- |
-| `ProcessService.StartProcess` | Yes | `timeout` counts running time. No guest default timeout. |
+| `ProcessService.StartProcess` | Yes | `timeout` counts running time. Without one, `--default-timeout` applies when set. |
 | `ProcessService.GetProcess` | Yes | |
 | `ProcessService.StreamProcessOutput` | Yes | Per-stream offsets, exact while the bytes are retained. |
 | `ProcessService.WriteProcessInput` | Yes | |
 | `ProcessService.SignalProcess` | Yes | Any signal number. |
 | `FileSystemService.ReadFile` | Yes | Including create-on-read with `mode`. |
 | `FileSystemService.WriteFile` | Yes | Offset `0` replaces atomically. |
-| `GET /readyz` | No | Use `GET /v1/health` on `--rest-port` (needs `--agent-sandbox=true`, the default). |
+| `GET /readyz` | Yes | On `--rest-port` (needs `--agent-sandbox=true`, the default), without a token. |
 
-### Policies axed does not implement
+### Server-side policies
 
-`ate-env-guest` applies these server-side policies. axed does not:
+`ate-env-guest` applies these server-side policies. In axed:
 
 | Policy in `ate-env-guest` | In axed |
 | --- | --- |
-| A cap on concurrently running processes | No separate cap. `--max-processes` bounds processes tracked, running or finished, and a start fails with `RESOURCE_EXHAUSTED` beyond it. |
-| A cap on spooled log size | axed keeps output in a ring of `--retain` bytes per process (default 1 MiB). Older bytes are evicted, not capped. |
-| A default timeout for processes started without one | No default. A process without `timeout` runs until it exits or is signalled. |
+| A cap on concurrently running processes (default 10) | `--max-processes` (default 1024) bounds processes tracked. A start evicts finished records to make room, so only running processes can fill it, and a start beyond it fails with `RESOURCE_EXHAUSTED`. |
+| A cap on spooled log size | No equivalent. axed keeps output in a ring of `--retain` bytes per process (default 1 MiB). Older bytes are evicted, not capped, and no truncation notice is written into the output. |
+| A default timeout for processes started without one (default 1 hour) | `--default-timeout`, off by default. `--max-timeout` also bounds what a request may ask for. |
+| Running processes as an unprivileged user | `--default-user`, off by default. |
 
 ## Process ids
 
@@ -139,6 +140,6 @@ The response's `bytes_written` is the total across all chunks. A stream with no 
 
 ## Health and eviction
 
-axed does not serve `ate-env-guest`'s `GET /readyz`. Point the template's wakeup probe at `GET /v1/health` on `--rest-port`, which never needs a token and returns `503` while shutting down.
+axed serves `GET /readyz` on `--rest-port`, which never needs a token and returns `503` while shutting down, as `GET /v1/health` does.
 
 With `--on-sigterm stay`, axed keeps running on `SIGTERM` and reports `eviction_pending: true` through [`System.Health`](/reference/native-api#health), so the platform can suspend the actor instead of stopping it.
