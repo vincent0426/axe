@@ -22,6 +22,8 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, SystemTime};
 
+use rustix::time::ClockId;
+
 use crate::{Error, Result};
 
 /// How often the background sampler looks at the clocks.
@@ -52,17 +54,15 @@ struct Sample {
 impl Sample {
     fn now() -> Self {
         Sample {
-            monotonic: clock(libc::CLOCK_MONOTONIC),
-            boottime: clock(libc::CLOCK_BOOTTIME),
-            realtime: clock(libc::CLOCK_REALTIME),
+            monotonic: clock(ClockId::Monotonic),
+            boottime: clock(ClockId::Boottime),
+            realtime: clock(ClockId::Realtime),
         }
     }
 }
 
-fn clock(id: libc::clockid_t) -> Duration {
-    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    // SAFETY: clock_gettime writes into the provided timespec.
-    unsafe { libc::clock_gettime(id, &mut ts) };
+fn clock(id: ClockId) -> Duration {
+    let ts = rustix::time::clock_gettime(id);
     Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
 }
 
@@ -226,7 +226,7 @@ impl Lifecycle {
             .duration_since(SystemTime::UNIX_EPOCH)
             .map_err(|_| Error::InvalidArgument("wall time precedes 1970".into()))?;
         let ts = rustix::time::Timespec { tv_sec: since.as_secs() as i64, tv_nsec: since.subsec_nanos().into() };
-        rustix::time::clock_settime(rustix::time::ClockId::Realtime, ts).map_err(|e| match e {
+        rustix::time::clock_settime(ClockId::Realtime, ts).map_err(|e| match e {
             rustix::io::Errno::PERM => Error::PermissionDenied("setting the clock needs CAP_SYS_TIME".into()),
             e => Error::io("clock_settime", e.into()),
         })?;
@@ -236,7 +236,7 @@ impl Lifecycle {
     }
 
     pub(crate) fn run_now(&self) -> RunInstant {
-        RunInstant { monotonic: clock(libc::CLOCK_MONOTONIC), frozen: self.lock().frozen }
+        RunInstant { monotonic: clock(ClockId::Monotonic), frozen: self.lock().frozen }
     }
 
     /// Time the sandbox ran since `since`, excluding detected freezes.
@@ -263,8 +263,7 @@ impl State {
 /// 128 random bits as lowercase hex.
 pub(crate) fn random_id() -> String {
     let mut buf = [0u8; 16];
-    // SAFETY: getrandom fills the provided buffer.
-    let n = unsafe { libc::getrandom(buf.as_mut_ptr().cast(), buf.len(), 0) };
-    assert_eq!(n, buf.len() as isize, "getrandom failed");
+    let n = rustix::rand::getrandom(&mut buf, rustix::rand::GetRandomFlags::empty());
+    assert_eq!(n.ok(), Some(buf.len()), "getrandom failed");
     buf.iter().map(|b| format!("{b:02x}")).collect()
 }

@@ -1,0 +1,339 @@
+//! The handle to a running or finished process: stdin, signals, kills.
+
+use std::io;
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::SystemTime;
+
+use rustix::process::{Pid, Signal};
+use tokio::io::AsyncWriteExt;
+use tokio::io::unix::AsyncFd;
+use tokio::net::unix::pipe;
+use tokio::sync::{Mutex as AsyncMutex, watch};
+
+use super::{Command, Exit, ProcessId, Status, WinSize};
+use crate::error::{Error, IoContext, Result};
+use crate::output::{OutputLog, Reader};
+use crate::reaper::{ExitStatus, Usage};
+
+#[derive(Debug)]
+pub(super) enum Stdin {
+    Pipe(pipe::Sender),
+    Pty(Arc<AsyncFd<OwnedFd>>),
+}
+
+#[derive(Debug)]
+pub struct Process {
+    pub(super) id: ProcessId,
+    pub(super) handle: String,
+    pub(super) pid: i32,
+    /// Released at exit, with the terminal: a finished record kept for
+    /// reattach holds no descriptors.
+    pub(super) pidfd: std::sync::Mutex<Option<OwnedFd>>,
+    pub(super) command: Command,
+    pub(super) started_at: SystemTime,
+    pub(super) output: Arc<OutputLog>,
+    pub(super) stdin: AsyncMutex<StdinState>,
+    pub(super) pty: std::sync::Mutex<Option<Arc<AsyncFd<OwnedFd>>>>,
+    pub(super) terminal: bool,
+    pub(super) status: watch::Receiver<Status>,
+    /// Set as soon as the reaper collects the leader, while its output may
+    /// still be draining. From then on its pid may name another process.
+    pub(super) reaped: AtomicBool,
+    pub(crate) cgroup: Option<crate::cgroup::Cgroup>,
+}
+
+#[derive(Debug)]
+pub(super) struct StdinState {
+    pub(super) sink: Option<Stdin>,
+    /// Bytes accepted so far.
+    pub(super) offset: u64,
+}
+
+impl Process {
+    pub fn id(&self) -> ProcessId {
+        self.id
+    }
+
+    /// Opaque, never-reused identifier for clients.
+    pub fn handle(&self) -> &str {
+        &self.handle
+    }
+
+    /// Bytes of stdin accepted so far.
+    pub async fn stdin_offset(&self) -> u64 {
+        self.stdin.lock().await.offset
+    }
+
+    pub fn pid(&self) -> i32 {
+        self.pid
+    }
+
+    pub fn command(&self) -> &Command {
+        &self.command
+    }
+
+    pub fn started_at(&self) -> SystemTime {
+        self.started_at
+    }
+
+    pub fn has_pty(&self) -> bool {
+        self.terminal
+    }
+
+    pub fn status(&self) -> Status {
+        *self.status.borrow()
+    }
+
+    pub fn output(&self) -> &Arc<OutputLog> {
+        &self.output
+    }
+
+    /// A reader of this process's output from byte offset `from`, or from
+    /// the oldest retained byte with `None`. A `lossless` reader holds back
+    /// the process instead of missing output; a lossy one gets gap items.
+    /// Fails once the process has [`MAX_LOSSLESS_READERS`](crate::output::MAX_LOSSLESS_READERS)
+    /// lossless readers.
+    pub fn reader(&self, from: Option<u64>, lossless: bool) -> Result<Reader> {
+        self.output.reader(from, lossless)
+    }
+
+    /// Resolves once the process has exited and its output is complete.
+    pub async fn wait(&self) -> Exit {
+        let mut rx = self.status.clone();
+        loop {
+            if let Status::Exited(exit) = *rx.borrow_and_update() {
+                return exit;
+            }
+            if rx.changed().await.is_err() {
+                return match *rx.borrow() {
+                    Status::Exited(exit) => exit,
+                    // The monitor only vanishes without publishing when its
+                    // runtime shuts down; answer instead of waiting forever.
+                    Status::Running => Exit {
+                        status: ExitStatus::Signaled(libc::SIGKILL),
+                        usage: Usage::default(),
+                        at: SystemTime::now(),
+                        timed_out: false,
+                        oom_killed: false,
+                    },
+                };
+            }
+        }
+    }
+
+    /// Writes `data` to stdin and returns the new stdin offset. With
+    /// `expected`, the bytes are taken to start at that offset: a retry of a
+    /// write that already landed is acknowledged without writing twice, and
+    /// a write that would leave a hole is refused. Bytes the child accepted
+    /// count toward the offset even when the write then fails, is cancelled,
+    /// or is cut short by the process exiting.
+    pub async fn write_stdin(&self, data: &[u8], expected: Option<u64>) -> Result<u64> {
+        let mut stdin = self.stdin.lock().await;
+        let mut data = data;
+        if let Some(at) = expected {
+            let end = at
+                .checked_add(data.len() as u64)
+                .ok_or_else(|| Error::InvalidArgument(format!("stdin offset {at} plus the write overflows")))?;
+            if at > stdin.offset {
+                return Err(Error::FailedPrecondition(format!(
+                    "stdin offset {at} is past the {} bytes accepted so far",
+                    stdin.offset
+                )));
+            }
+            if end <= stdin.offset {
+                return Ok(stdin.offset);
+            }
+            data = &data[(stdin.offset - at) as usize..];
+        }
+        let mut status = self.status.clone();
+        while !data.is_empty() {
+            let sink =
+                stdin.sink.as_mut().ok_or_else(|| Error::FailedPrecondition("the process has no stdin".into()))?;
+            // A child that stops reading must not keep this write, and the
+            // stdin lock, from noticing that the process has exited.
+            let written = tokio::select! {
+                biased;
+                () = exited(&mut status) => {
+                    return Err(Error::FailedPrecondition("the process exited before reading all of stdin".into()));
+                }
+                n = write_some(sink, data) => n,
+            };
+            let n = written.context(|| "write stdin".into())?;
+            stdin.offset += n as u64;
+            data = &data[n..];
+        }
+        Ok(stdin.offset)
+    }
+
+    /// Closes the stdin pipe. A terminal has no EOF to send: the caller
+    /// writes Ctrl-D instead, so PTY processes are rejected.
+    pub async fn close_stdin(&self) -> Result<()> {
+        let mut stdin = self.stdin.lock().await;
+        if matches!(stdin.sink.as_ref(), Some(Stdin::Pty(_))) {
+            return Err(Error::FailedPrecondition(
+                "the process has a PTY; write 0x04 (Ctrl-D) at the start of a line to end input, or send a signal"
+                    .into(),
+            ));
+        }
+        stdin.sink.take();
+        Ok(())
+    }
+
+    pub fn resize(&self, size: WinSize) -> Result<()> {
+        let pty = self.pty.lock().unwrap_or_else(|e| e.into_inner());
+        let master = match (pty.as_ref(), self.status()) {
+            (Some(master), Status::Running) => master,
+            _ => {
+                return Err(Error::FailedPrecondition("the process has exited or has no PTY".into()));
+            }
+        };
+        let ws = rustix::termios::Winsize { ws_col: size.cols, ws_row: size.rows, ws_xpixel: 0, ws_ypixel: 0 };
+        rustix::termios::tcsetwinsize(master.get_ref(), ws).context(|| "resize terminal".into())
+    }
+
+    /// Delivers `signal` to the process group, or to the leader alone.
+    /// Signalling a process whose leader has exited is a no-op.
+    pub fn signal(&self, signal: i32, leader_only: bool) -> Result<()> {
+        if self.reaped.load(Ordering::Acquire) || !matches!(self.status(), Status::Running) {
+            return Ok(());
+        }
+        let pidfd = self.pidfd.lock().unwrap_or_else(|e| e.into_inner());
+        // The pidfd names the leader even once its pid is free again; the
+        // raw pid is the fallback for kernels without pidfds.
+        let to_leader = |signal: i32| match pidfd.as_ref() {
+            Some(fd) => pidfd_send_signal(fd, signal),
+            // SAFETY: plain kill syscall on our own child.
+            None => unsafe { libc::kill(self.pid, signal) },
+        };
+        let rc = if leader_only {
+            to_leader(signal)
+        } else {
+            // The group id is the leader's pid: probe the leader first so a
+            // reaped leader's group id is never used.
+            match to_leader(0) {
+                // SAFETY: plain kill syscall on our own child's process group.
+                0 => match unsafe { libc::kill(-self.pid, signal) } {
+                    0 => 0,
+                    _ => to_leader(signal),
+                },
+                rc => rc,
+            }
+        };
+        match rc {
+            0 => Ok(()),
+            _ => match io::Error::last_os_error() {
+                e if e.raw_os_error() == Some(libc::ESRCH) => Ok(()),
+                e if e.raw_os_error() == Some(libc::EINVAL) => {
+                    Err(Error::InvalidArgument(format!("invalid signal {signal}")))
+                }
+                e if e.raw_os_error() == Some(libc::EPERM) => Err(Error::PermissionDenied(e.to_string())),
+                e => Err(Error::io("send signal", e)),
+            },
+        }
+    }
+
+    /// Kills the whole process tree: the cgroup when there is one, otherwise
+    /// the process group plus every descendant still reachable through /proc.
+    /// Once the leader has been reaped only its process group is left to
+    /// kill.
+    pub fn kill_tree(&self) {
+        if let Some(cg) = &self.cgroup
+            && cg.kill().is_ok()
+        {
+            return;
+        }
+        if self.reaped.load(Ordering::Acquire) || !matches!(self.status(), Status::Running) {
+            self.kill_leftover_group();
+            return;
+        }
+        let mut tree = Vec::new();
+        collect_descendants(self.pid, &mut tree);
+        kill_group(self.pid);
+        for pid in tree {
+            kill_process(pid);
+        }
+        let _ = self.signal(libc::SIGKILL, true);
+    }
+
+    /// Kills what an exited leader left in its process group. Call it right
+    /// after the exit, before the leader's pid could name another group.
+    /// With a cgroup, [`Process::bury`] reaches those processes instead.
+    pub(crate) fn kill_leftover_group(&self) {
+        if self.cgroup.is_none() {
+            kill_group(self.pid);
+        }
+    }
+
+    /// Kills everything left in the cgroup and removes it. Blocks while the
+    /// killed tasks exit.
+    pub(crate) fn bury(&self) {
+        if let Some(cg) = &self.cgroup {
+            cg.destroy();
+        }
+    }
+}
+
+/// SIGKILLs the process group led by `pid`; a group already gone is fine.
+pub(super) fn kill_group(pid: i32) {
+    if let Some(pid) = Pid::from_raw(pid) {
+        let _ = rustix::process::kill_process_group(pid, Signal::KILL);
+    }
+}
+
+/// SIGKILLs `pid`; a process already gone is fine.
+pub(super) fn kill_process(pid: i32) {
+    if let Some(pid) = Pid::from_raw(pid) {
+        let _ = rustix::process::kill_process(pid, Signal::KILL);
+    }
+}
+
+fn collect_descendants(root: i32, out: &mut Vec<i32>) {
+    let mut seen = std::collections::HashSet::new();
+    let mut pending = vec![root];
+    while let Some(pid) = pending.pop() {
+        let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else { continue };
+        for task in tasks.flatten() {
+            let Ok(children) = std::fs::read_to_string(task.path().join("children")) else { continue };
+            for child in children.split_whitespace().filter_map(|c| c.parse::<i32>().ok()) {
+                if seen.insert(child) {
+                    out.push(child);
+                    pending.push(child);
+                }
+            }
+        }
+    }
+}
+
+/// Resolves once the process has published its exit, or its monitor is gone.
+async fn exited(status: &mut watch::Receiver<Status>) {
+    let _ = status.wait_for(|s| matches!(s, Status::Exited(_))).await;
+}
+
+/// Writes some of `data`, returning how many bytes the child accepted.
+/// Cancel-safe: nothing is written unless it returns.
+async fn write_some(sink: &mut Stdin, data: &[u8]) -> io::Result<usize> {
+    let n = match sink {
+        Stdin::Pipe(tx) => tx.write(data).await?,
+        Stdin::Pty(master) => loop {
+            let mut guard = master.writable().await?;
+            match guard.try_io(|inner| rustix::io::write(inner.get_ref(), data).map_err(io::Error::from)) {
+                Ok(r) => break r?,
+                Err(_would_block) => continue,
+            }
+        },
+    };
+    if n == 0 {
+        return Err(io::ErrorKind::WriteZero.into());
+    }
+    Ok(n)
+}
+
+// `Process::signal` passes client-chosen numbers straight to the kernel,
+// which rejects invalid ones; rustix's `Signal` cannot carry 0 (the probe),
+// real-time signals, or invalid numbers, so these calls stay on libc.
+fn pidfd_send_signal(fd: &OwnedFd, signal: i32) -> i32 {
+    // SAFETY: pidfd_send_signal on a pidfd we own, with a null siginfo.
+    unsafe { libc::syscall(libc::SYS_pidfd_send_signal, fd.as_raw_fd(), signal, std::ptr::null::<u8>(), 0) as i32 }
+}

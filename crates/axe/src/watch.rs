@@ -6,7 +6,6 @@
 //! own `IN_DELETE_SELF`/`IN_MOVE_SELF`, not by watching its parent.
 
 use std::collections::HashMap;
-use std::ffi::OsString;
 use std::io;
 use std::mem::MaybeUninit;
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -131,33 +130,24 @@ impl Watcher {
     /// depth costs neither stack nor descriptors; the inotify watch limit
     /// bounds it.
     fn add_tree(&mut self, dir: &OwnedFd, rel: &str, failures: &mut Failures) {
-        struct Level {
-            id: (u64, u64),
-            names: std::vec::IntoIter<OsString>,
-            rel: String,
-        }
-        let level = |dir: &OwnedFd, rel: String| -> Result<Level> {
-            Ok(Level { id: fs::dir_identity(dir)?, names: fs::read_dir_names(dir)?.into_iter(), rel })
-        };
-        let start = dir.try_clone().map_err(|e| Error::io("dup", e)).and_then(|d| Ok((level(&d, rel.to_string())?, d)));
-        let (first, mut dir) = match start {
-            Ok(s) => s,
+        let start = dir.try_clone().map_err(|e| Error::io("dup", e)).and_then(|d| {
+            let names = fs::read_dir_names(&d)?;
+            fs::Walk::new(d, names, rel.to_string())
+        });
+        let mut walk = match start {
+            Ok(w) => w,
             Err(e) => return failures.push(format!("{rel}: {e}")),
         };
-        let mut stack = vec![first];
-        while let Some(top) = stack.last_mut() {
-            let Some(name) = top.names.next() else {
-                stack.pop();
-                if let Some(parent) = stack.last() {
-                    match fs::reopen_parent(&dir, parent.id) {
-                        Ok(d) => dir = d,
-                        Err(e) => return failures.push(format!("{}: {e}", parent.rel)),
-                    }
+        loop {
+            let Some(name) = walk.next_name() else {
+                match walk.ascend() {
+                    Ok(Some(_)) => continue,
+                    Ok(None) => return,
+                    Err(e) => return failures.push(format!("{}: {e}", walk.data())),
                 }
-                continue;
             };
-            let child_rel = join(&top.rel, &name.to_string_lossy());
-            let child = match fs::open_subdir(&dir, &name) {
+            let child_rel = join(walk.data(), &name.to_string_lossy());
+            let child = match fs::open_subdir(walk.dir(), &name) {
                 Ok(child) => child,
                 Err(Errno::NOTDIR | Errno::LOOP | Errno::NOENT) => continue,
                 Err(e) => {
@@ -169,12 +159,9 @@ impl Watcher {
                 failures.push(format!("{child_rel}: {e}"));
                 continue;
             }
-            match level(&child, child_rel.clone()) {
-                Ok(l) => {
-                    stack.push(l);
-                    dir = child;
-                }
-                Err(e) => failures.push(format!("{child_rel}: {e}")),
+            let entered = fs::read_dir_names(&child).and_then(|names| walk.descend(child, names, child_rel.clone()));
+            if let Err(e) = entered {
+                failures.push(format!("{child_rel}: {e}"));
             }
         }
     }

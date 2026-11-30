@@ -143,6 +143,7 @@ impl Reaper {
         let mut waiters = self.lock();
         loop {
             let mut status = 0;
+            // rustix has no wait that reports rusage.
             // SAFETY: rusage is plain data; all zeroes is a valid value.
             let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
             // SAFETY: wait4 writes only into the provided status and rusage.
@@ -177,11 +178,8 @@ impl Reaper {
 
 /// Blocks until some child has exited, without reaping it.
 fn wait_any_exited() -> io::Result<()> {
-    // SAFETY: siginfo_t is plain data; all zeroes is a valid value.
-    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-    // SAFETY: waitid writes only into the provided siginfo_t.
-    let rc = unsafe { libc::waitid(libc::P_ALL, 0, &mut info, libc::WEXITED | libc::WNOWAIT) };
-    if rc == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+    use rustix::process::{WaitId, WaitIdOptions, waitid};
+    waitid(WaitId::All, WaitIdOptions::EXITED | WaitIdOptions::NOWAIT).map(drop).map_err(io::Error::from)
 }
 
 fn timeval(tv: libc::timeval) -> Duration {
@@ -189,10 +187,6 @@ fn timeval(tv: libc::timeval) -> Duration {
 }
 
 fn set_child_subreaper() -> io::Result<()> {
-    // SAFETY: PR_SET_CHILD_SUBREAPER takes a plain integer argument.
-    if unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) } == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
+    // The argument is a flag; rustix spells 1 as `Pid::INIT`.
+    rustix::process::set_child_subreaper(Some(rustix::process::Pid::INIT)).map_err(io::Error::from)
 }
