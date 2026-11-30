@@ -80,6 +80,10 @@ struct Args {
     /// Port of the default gRPC listener.
     #[arg(long, default_value_t = 9090, value_parser = clap::value_parser!(u16).range(1..))]
     grpc_port: u16,
+    /// Close gRPC connections that have no call open and receive nothing
+    /// but keepalive pings for this long. 0 for no limit.
+    #[arg(long, default_value = "5m", value_parser = flags::duration)]
+    grpc_idle_timeout: Duration,
     /// Port for the filesystem and runtime REST API. 0 lets the kernel pick.
     #[arg(long, default_value_t = 8080)]
     rest_port: u16,
@@ -319,7 +323,8 @@ async fn run(args: Args) -> Result<Instant, Box<dyn std::error::Error>> {
     for ((l, acceptor), limit) in acceptors.into_iter().zip(limits) {
         let token = if l.auth { token.clone() } else { auth::Token::default() };
         let router = grpc_router(&daemon, token, args.agent_sandbox, args.agent_substrate)?;
-        servers.spawn(router.serve_with_incoming_shutdown(acceptor.incoming(limit), wait_for(shutdown_rx.clone())));
+        let incoming = acceptor.incoming(limit, nonzero(args.grpc_idle_timeout));
+        servers.spawn(router.serve_with_incoming_shutdown(incoming, wait_for(shutdown_rx.clone())));
         endpoints.push(l.endpoint.to_string());
     }
     let mut rest_task = if let (Some(rest_listener), Some(limit)) = (rest_listener, rest_limit) {
@@ -390,13 +395,17 @@ async fn run(args: Args) -> Result<Instant, Box<dyn std::error::Error>> {
     Ok(deadline)
 }
 
+type GrpcRouter = tonic::transport::server::Router<
+    tower::layer::util::Stack<listen::TrackStreamsLayer, tower::layer::util::Identity>,
+>;
+
 /// The gRPC services one listener serves.
 fn grpc_router(
     daemon: &Arc<Daemon>,
     token: auth::Token,
     agent_sandbox: bool,
     agent_substrate: bool,
-) -> Result<tonic::transport::server::Router, Box<dyn std::error::Error>> {
+) -> Result<GrpcRouter, Box<dyn std::error::Error>> {
     use adapters::agent_substrate::{FileSystemService, ProcessService as SubstrateProcess};
     use axe_proto::ateenv::v1alpha::file_system_service_server::FileSystemServiceServer;
     use axe_proto::ateenv::v1alpha::process_service_server::ProcessServiceServer as SubstrateProcessServer;
@@ -412,6 +421,7 @@ fn grpc_router(
     let mut router = tonic::transport::Server::builder()
         .http2_keepalive_interval(Some(Duration::from_secs(20)))
         .http2_keepalive_timeout(Some(Duration::from_secs(10)))
+        .layer(listen::TrackStreamsLayer)
         .add_service(ProcessesServer::with_interceptor(native::processes::Processes::new(d()), auth.clone()))
         .add_service(FilesServer::with_interceptor(native::files::Files::new(d()), auth.clone()))
         .add_service(SystemServer::with_interceptor(native::system::System::new(d()), auth.clone()));

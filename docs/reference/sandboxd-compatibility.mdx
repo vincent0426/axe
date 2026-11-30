@@ -28,7 +28,7 @@ The protos in [`proto/process`](https://github.com/vincent0426/axe/tree/main/pro
 | Temporary files during upload | `.sandboxd-tmp-*` visible in the target directory, and seen by watchers | Unnamed `O_TMPFILE`, invisible until commit. Falls back to `.axe-tmp-*` on filesystems without `O_TMPFILE`; watchers do not report either | Partial uploads stay invisible and crashes leave no debris |
 | `DELETE` with an invalid `recursive` value on a missing path | 404 | 400 | Parameters are validated before the filesystem is touched |
 | Path resolution | Resolves symlinks, checks the prefix, then opens the path by name | Resolves one component at a time through held directory descriptors | A symlink swapped in during a request cannot redirect it |
-| `--http-idle-timeout` | Closes idle keep-alive connections | Same, and also closes connections stalled mid-transfer | A stalled client would otherwise hold a connection slot and a file descriptor indefinitely |
+| `--http-idle-timeout` | Closes idle HTTP/1 keep-alive connections | Same, and also closes connections stalled mid-transfer and HTTP/2 connections with no request open that receive only keepalive pings | A stalled or idle client would otherwise hold a connection slot and a file descriptor indefinitely |
 
 ## Watcher
 

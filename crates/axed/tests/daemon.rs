@@ -1050,3 +1050,108 @@ async fn flat_listings_are_not_capped() {
     let recursive = http(d.rest_port, "GET /v1/files/big?recursive=true HTTP/1.1\r\n\r\n").await;
     assert!(recursive.starts_with("HTTP/1.1 400"), "{}", &recursive[..recursive.len().min(300)]);
 }
+
+/// Writes HTTP/2's preface and an empty SETTINGS frame, then sends nothing
+/// but PINGs until the server closes the connection. Returns how long that
+/// took, or `None` if it stayed open for 15 seconds.
+fn ping_until_closed(mut conn: impl std::io::Read + std::io::Write) -> Option<Duration> {
+    let settings = [0u8, 0, 0, 4, 0, 0, 0, 0, 0];
+    let ping = [0u8, 0, 8, 6, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8];
+    conn.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n").unwrap();
+    conn.write_all(&settings).unwrap();
+    let started = Instant::now();
+    let mut buf = [0; 1024];
+    while started.elapsed() < Duration::from_secs(15) {
+        if conn.write_all(&ping).is_err() {
+            return Some(started.elapsed());
+        }
+        match conn.read(&mut buf) {
+            Ok(0) => return Some(started.elapsed()),
+            Ok(_) => {}
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+            Err(_) => return Some(started.elapsed()),
+        }
+    }
+    None
+}
+
+/// An HTTP/2 connection with no call open is closed after the idle timeout,
+/// even though the client keeps answering and sending keepalive pings.
+#[tokio::test]
+async fn idle_grpc_connections_are_closed_despite_pings() {
+    let d = start(&["--grpc-idle-timeout", "1s"]).await;
+    let socket = d.socket.clone();
+    let closed = tokio::task::spawn_blocking(move || {
+        let s = std::os::unix::net::UnixStream::connect(socket).unwrap();
+        s.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+        ping_until_closed(s)
+    })
+    .await
+    .unwrap()
+    .expect("the idle connection stayed open");
+    assert!(closed >= Duration::from_millis(900), "closed after {closed:?}");
+}
+
+#[tokio::test]
+async fn idle_rest_http2_connections_are_closed() {
+    let d = start(&["--http-idle-timeout", "1s"]).await;
+    let port = d.rest_port;
+    let closed = tokio::task::spawn_blocking(move || {
+        let s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+        ping_until_closed(s)
+    })
+    .await
+    .unwrap();
+    assert!(closed.is_some(), "the idle connection stayed open");
+}
+
+/// A call that stays quiet longer than the idle timeout keeps its
+/// connection.
+#[tokio::test]
+async fn quiet_grpc_calls_outlast_the_idle_timeout() {
+    let d = start(&["--grpc-idle-timeout", "300ms"]).await;
+    let mut procs = ProcessesClient::new(d.channel.clone());
+    let run = pb::RunRequest {
+        start: Some(pb::StartRequest { spec: Some(spec("sleep 1.5; echo done")), ..Default::default() }),
+        detach: false,
+    };
+    let mut stream = procs.run(run).await.unwrap().into_inner();
+    let (mut out, mut exited) = (Vec::new(), false);
+    while let Some(ev) = stream.next().await {
+        let ev = ev.expect("the stream was cut");
+        if let Some((_, data)) = output(&ev) {
+            out.extend(data);
+        }
+        exited |= matches!(ev.event, Some(pb::process_event::Event::Exited(_)));
+    }
+    assert_eq!(out, b"done\n");
+    assert!(exited);
+}
+
+/// A multipart upload that stops mid-part gets its error, and the
+/// connection is closed rather than left waiting for the rest.
+#[tokio::test]
+async fn stalled_multipart_uploads_close_their_connection() {
+    use std::io::{Read, Write};
+    let d = start(&["--http-idle-timeout", "1s"]).await;
+    let port = d.rest_port;
+    let (reply, took) = tokio::task::spawn_blocking(move || {
+        let mut tcp = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let part = "--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"f\"\r\n\r\nsome bytes";
+        let head = format!(
+            "PUT /v1/files/up HTTP/1.1\r\nHost: axed\r\nContent-Type: multipart/form-data; boundary=b\r\nContent-Length: 100000\r\n\r\n{part}"
+        );
+        tcp.write_all(head.as_bytes()).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+        let started = Instant::now();
+        let mut reply = Vec::new();
+        let _ = tcp.read_to_end(&mut reply);
+        (String::from_utf8_lossy(&reply).into_owned(), started.elapsed())
+    })
+    .await
+    .unwrap();
+    assert!(reply.starts_with("HTTP/1.1 400"), "{reply}");
+    assert!(took < Duration::from_secs(6), "closed after {took:?}");
+    assert!(!d.root.path().join("ws/up").exists());
+}

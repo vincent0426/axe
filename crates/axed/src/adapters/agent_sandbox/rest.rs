@@ -24,7 +24,7 @@ use super::sendfile;
 use crate::Daemon;
 use crate::auth::{TOKEN_HEADER, Token};
 use crate::fileio::{self, Sink, blocking};
-use crate::listen::ConnectionLimit;
+use crate::listen::{ConnectionLimit, Tracked};
 use crate::timefmt::rfc3339;
 
 /// sandboxd's cap on a recursive listing. A flat listing has none.
@@ -35,10 +35,11 @@ const EXTRACT_LIMITS: ExtractLimits = ExtractLimits { max_entries: 100_000, max_
 /// Serves the REST API until `shutdown`, then lets open requests finish.
 ///
 /// hyper's header-read timeout, set to `--http-idle-timeout`, starts each
-/// time a connection waits for a request, so it closes idle keep-alive
-/// connections and clients that trickle headers alike, and never interrupts
-/// a request being processed. Stuck writes and stalled uploads time out
-/// after the same span.
+/// time an HTTP/1 connection waits for a request, so it closes idle
+/// keep-alive connections and clients that trickle headers alike, and never
+/// interrupts a request being processed. A connection with no request open
+/// that receives nothing but HTTP/2 keepalive for the same span is closed
+/// too. Stuck writes and stalled uploads time out after the same span.
 pub async fn serve(
     listener: TcpListener,
     daemon: Arc<Daemon>,
@@ -77,9 +78,15 @@ pub async fn serve(
             () = &mut shutdown => break,
         };
         let app = app.clone();
+        let streams = conn.streams();
         let service = hyper::service::service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
             req.extensions_mut().insert(regions.clone());
-            app.clone().call(req.map(Body::new))
+            let open = Some(streams.open());
+            let response = app.clone().call(req.map(Body::new));
+            async move {
+                let response = response.await?;
+                Ok::<_, std::convert::Infallible>(response.map(|body| Body::new(Tracked::new(body, open))))
+            }
         });
         let conn = builder.serve_connection(TokioIo::new(conn), service).into_owned();
         let conn = graceful.watch(conn);
@@ -711,7 +718,10 @@ async fn file_part(req: Request) -> Result<BodyStream, ApiError> {
     // one-slot channel keeps upload backpressure intact.
     let (found_tx, found_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
     let (tx, rx) = tokio::sync::mpsc::channel(1);
-    tokio::spawn(async move {
+    // The task holds the request body; it must end with its consumer, or a
+    // client that stops sending would keep the task and its connection
+    // waiting forever.
+    let task = AbortOnDrop(tokio::spawn(async move {
         let mut field = loop {
             match form.next_field().await {
                 Ok(Some(field)) if field.name() == Some("file") => break field,
@@ -738,11 +748,22 @@ async fn file_part(req: Request) -> Result<BodyStream, ApiError> {
                 return;
             }
         }
-    });
+    }));
     match found_rx.await {
-        Ok(Ok(())) => Ok(Box::pin(tokio_stream::wrappers::ReceiverStream::new(rx))),
+        Ok(Ok(())) => Ok(Box::pin(tokio_stream::wrappers::ReceiverStream::new(rx).map(move |item| {
+            let _producer = &task;
+            item
+        }))),
         Ok(Err(msg)) => Err(ApiError::bad(msg)),
         Err(_) => Err(ApiError::bad("invalid multipart body")),
+    }
+}
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 
@@ -1011,3 +1032,21 @@ mod tests {
         let range = [("range", "bytes=0-1"), ("if-range", old)];
         assert_eq!(preconditions(&headers(&range), epoch), Serve(Some(b"bytes=0-1")));
     }
+
+    /// The task reading a multipart upload holds the request body, so it
+    /// must end when the upload's reader is dropped.
+    #[tokio::test]
+    async fn dropping_a_multipart_upload_releases_the_request_body() {
+        let (tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<bytes::Bytes>>(1);
+        let head = "--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"f\"\r\n\r\nsome bytes";
+        tx.send(Ok(head.into())).await.unwrap();
+        let req = axum::http::Request::builder()
+            .method("PUT")
+            .header(header::CONTENT_TYPE, "multipart/form-data; boundary=b")
+            .body(Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx)))
+            .unwrap();
+        let body = file_part(req).await.ok().expect("the file part is found");
+        drop(body);
+        tokio::time::timeout(Duration::from_secs(5), tx.closed()).await.expect("the request body was released");
+    }
+}

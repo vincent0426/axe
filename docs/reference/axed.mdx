@@ -63,6 +63,10 @@ With a token configured, every call needs it except `GET /v1/health` on the REST
 
 Open client connections are capped at half the soft `RLIMIT_NOFILE`, clamped between 16 and 65536. The cap is split evenly among the listeners, with the REST port counting as one, and each gets at least one connection. Connections beyond a listener's share wait in that listener's accept backlog, so clients of one listener cannot use up the connections of another. A gRPC client must complete the HTTP/2 preface and first frame within 10 seconds of connecting.
 
+<ParamField path="--grpc-idle-timeout" type="DURATION" default="5m">
+  Close a gRPC connection that has no call open and receives nothing but HTTP/2 keepalive pings for this long, so idle clients do not hold connection slots. A call that stays quiet, such as `Attach` to a silent process, keeps its connection however long it lasts. Clients reconnect on their next call. `0` disables the limit.
+</ParamField>
+
 ## Workspace
 
 <ParamField path="--root-dir" type="path" default="/workspace">
@@ -164,7 +168,7 @@ These flags affect only the Agent Sandbox adapter.
 </ParamField>
 
 <ParamField path="--http-idle-timeout" type="DURATION" default="60s">
-  **sandboxd.** Close REST connections that wait this long for a request, have writes stuck this long (the client stopped reading), or stall an upload this long. `0` disables the limit.
+  **sandboxd.** Close REST connections that wait this long for a request, have writes stuck this long (the client stopped reading), or stall an upload this long. Over HTTP/2, a connection with no request open that receives nothing but keepalive pings for this long is closed too. `0` disables the limit.
 </ParamField>
 
 <ParamField path="--execute-default-time-limit" type="DURATION" default="0">

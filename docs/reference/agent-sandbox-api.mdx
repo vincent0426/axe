@@ -44,7 +44,7 @@ A gRPC call gets `UNAUTHENTICATED`.
 - **Unknown paths** return `404` with an empty body.
 - **Unsupported methods** return `405` with an `Allow` header and the plain-text body `method not allowed`.
 - **Booleans** in the query accept `1`, `t`, `T`, `TRUE`, `true`, `True` and `0`, `f`, `F`, `FALSE`, `false`, `False`. An empty value or an absent parameter is `false`. Anything else is `400 INVALID_ARGUMENT` with the message `<name> "<value>" must be a boolean`.
-- **Timeouts.** A connection that waits `--http-idle-timeout` (default `60s`) for a request, has writes stuck that long, or stalls an upload that long is closed.
+- **Timeouts.** A connection that waits `--http-idle-timeout` (default `60s`) for a request, has writes stuck that long, or stalls an upload that long is closed. Over HTTP/2, a connection with no request open that receives nothing but keepalive pings for that long is closed too.
 - **Query strings** are parsed as Go's `url.ParseQuery` parses them: a parameter with a malformed `%` escape or a `;` is dropped, and the first of repeated parameters counts.
 
 ## GET /v1/health

@@ -17,7 +17,7 @@ Inside the sandbox, AXE assumes the code it runs is hostile and protects itself 
 - **Everything is bounded.** Retained output, buffered `Execute` output, the number of processes, client connections and file watches are all capped.
 - **No descriptors leak.** At startup axed marks every inherited descriptor close-on-exec. Processes it starts inherit only standard input, output and error.
 - **Untrusted input cannot crash the daemon.** axed is often PID 1, so a crash ends the sandbox. Deep directory trees, odd file times and files swapped for FIFOs are handled as input, not panics.
-- **Slow clients are cut off.** A gRPC connection must complete its HTTP/2 handshake within 10 seconds. REST connections idle, stuck writing or stalled mid-upload for `--http-idle-timeout` (default `60s`) are closed.
+- **Slow clients are cut off.** A gRPC connection must complete its HTTP/2 handshake within 10 seconds, and is closed after `--grpc-idle-timeout` (default `5m`) with no call open. REST connections idle, stuck writing or stalled mid-upload for `--http-idle-timeout` (default `60s`) are closed.
 
 [Design](/design) has the details.
 
