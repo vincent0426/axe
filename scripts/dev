@@ -1,14 +1,43 @@
 #!/usr/bin/env bash
 # Runs a command in a Linux toolchain container. AXE targets Linux only.
+#
+#   scripts/dev <command...>
+#   scripts/dev --image           build the toolchain image and print its name
+#   scripts/dev --target-volume   print what holds this checkout's target/, for `docker run -v`
+#
+# The toolchain version comes from rust-toolchain.toml. Each checkout gets its
+# own target volume, so worktrees never run each other's binaries. With
+# AXE_DEV_CACHE set to a host directory, the cargo registry, git checkouts and
+# target/ live there instead of in volumes (CI caches that directory).
 set -euo pipefail
+shopt -s inherit_errexit
 repo="$(cd "$(dirname "$0")/.." && pwd)"
-docker build -q -t axe-dev -f "$repo/scripts/dev.Dockerfile" "$repo/scripts" >/dev/null
+rust="$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$repo/rust-toolchain.toml")"
+[ -n "$rust" ] || { echo "no channel in rust-toolchain.toml" >&2; exit 1; }
+image="axe-dev:$rust"
+registry=axe-cargo-registry git=axe-cargo-git
+target="axe-target-$(printf %s "$repo" | cksum | cut -d' ' -f1)"
+if [ -n "${AXE_DEV_CACHE:-}" ]; then
+  mkdir -p "$AXE_DEV_CACHE"/{registry,git,target}
+  cache="$(cd "$AXE_DEV_CACHE" && pwd)"
+  registry="$cache/registry" git="$cache/git" target="$cache/target"
+fi
+if [ "${1:-}" = --target-volume ]; then
+  echo "$target"
+  exit 0
+fi
+docker build -q -t "$image" --build-arg RUST_VERSION="$rust" -f "$repo/scripts/dev.Dockerfile" "$repo/scripts" >/dev/null
+if [ "${1:-}" = --image ]; then
+  echo "$image"
+  exit 0
+fi
 tty=(); [ -t 0 ] && tty=(-t)
+# shellcheck disable=SC2086 # AXE_DEV_DOCKER_ARGS is a list of docker flags
 exec docker run --rm -i ${tty[@]+"${tty[@]}"} \
   -v "$repo":/src -w /src \
-  -v axe-cargo-registry:/usr/local/cargo/registry \
-  -v axe-cargo-git:/usr/local/cargo/git \
-  -v axe-target:/src/target \
+  -v "$registry":/usr/local/cargo/registry \
+  -v "$git":/usr/local/cargo/git \
+  -v "$target":/src/target \
   -e CARGO_TERM_COLOR="${CARGO_TERM_COLOR:-auto}" \
   ${AXE_DEV_DOCKER_ARGS:-} \
-  axe-dev "$@"
+  "$image" "$@"
