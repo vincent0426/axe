@@ -33,7 +33,8 @@
 //! while let Some(event) = events.next().await {
 //!     match event {
 //!         Event::Output(Item::Chunk(chunk)) => print!("{}", String::from_utf8_lossy(&chunk.data)),
-//!         Event::Output(Item::Gap { .. }) => {} // only lossy readers see gaps
+//!         // A lossy reader, or one opened at an evicted offset, gets gaps.
+//!         Event::Output(Item::Gap { .. }) => {}
 //!         Event::Exited(exit) => println!("exit code {}", exit.status.code()),
 //!     }
 //! }

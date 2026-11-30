@@ -22,8 +22,8 @@ pub enum Event {
     Exited(Exit),
 }
 
-/// Replays output from a reader, then reports the exit. Whether gaps appear
-/// is the reader's [`Delivery`](crate::output::Delivery).
+/// Replays output from a reader, then reports the exit. Gaps appear when the
+/// reader is [`Lossy`](crate::output::Delivery::Lossy), or first if it starts at an evicted offset.
 #[derive(Debug)]
 pub struct Events {
     process: Arc<Process>,

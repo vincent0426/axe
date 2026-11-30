@@ -170,7 +170,7 @@ exit code 3, timed out false
 
 Offsets count bytes in one log that combines stdout and stderr, so the interleaving survives replay. `Chunk::stream_offset` gives the position within the chunk's own stream, for protocols that address the two separately.
 
-`process.events(reader, replay)` turns any reader into output followed by the exit. `Replay::Follow` waits for output until the log ends, then yields `Event::Exited`. `Replay::Snapshot` yields only what is retained now, and ends with `Event::Exited` only if the process has already exited. Gaps appear only if the reader is lossy. `events.next()` is cancel-safe, so it can sit in a `tokio::select!`.
+`process.events(reader, replay)` turns any reader into output followed by the exit. `Replay::Follow` waits for output until the log ends, then yields `Event::Exited`. `Replay::Snapshot` yields only what is retained now, and ends with `Event::Exited` only if the process has already exited. Gaps appear if the reader is lossy, or once at the start if it was opened at an offset already evicted. `events.next()` is cancel-safe, so it can sit in a `tokio::select!`.
 
 ## Run a command to completion
 
