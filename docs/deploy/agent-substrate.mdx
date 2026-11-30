@@ -1,0 +1,62 @@
+---
+title: "Agent Substrate"
+description: "Run axed as the guest daemon in Agent Substrate actors in place of ate-env-guest."
+---
+
+This page shows how to run axed as the guest daemon inside Agent Substrate actors, in place of `ate-env-guest`, and what has been tested.
+
+## What Agent Substrate expects
+
+Agent Substrate snapshots whole sandboxes without calling into the guest. It cancels client streams before a snapshot, may cold-boot from the persisted disk instead of restoring memory, and expects the main process to survive SIGTERM so the actor can be suspended. axed handles each of these:
+
+- **Memory restores are transparent.** Processes keep running. Clients reconnect and continue from an output offset.
+- **Cold boots are visible.** A cold boot starts a new axed with a new `instance_id`, so no client mistakes a new process for an old one.
+- **Timeouts count running time.** Time spent suspended does not count against a process's timeout. axed detects a suspend when the clocks show the gap; where they do not, the platform can report the restore with `System.Configure` (`axectl resumed`). See [Snapshots](/snapshots).
+
+## Configure axed
+
+Start axed with two flags:
+
+```sh
+axed --agent-substrate --on-sigterm=stay
+```
+
+<ParamField path="--agent-substrate" type="bool" default="false">
+  Serve Agent Substrate's guest API, `ateenv.v1alpha` (its `ProcessService` and `FileSystemService`), on every listener, next to AXE's native API.
+</ParamField>
+
+<ParamField path="--on-sigterm" type="shutdown | stay" default="shutdown">
+  With `stay`, SIGTERM does not stop axed. It logs `eviction pending`, keeps running, and reports `eviction_pending: true` through `System.Health`, so the platform can suspend the sandbox instead of losing it. SIGINT always shuts down.
+</ParamField>
+
+By default axed also serves the Kubernetes Agent Sandbox API, including a REST listener on port 8080. Leave it on if you use its health endpoint for the wakeup probe, as below.
+
+## Point the wakeup probe at /v1/health
+
+axed does not serve `ate-env-guest`'s `GET /readyz`. Point the template's wakeup probe at `GET /v1/health` on `--rest-port` (8080 by default). It answers without a token.
+
+## Check eviction state
+
+After a SIGTERM, `axectl info` shows the state:
+
+```text
+ready          true
+eviction       pending
+```
+
+## What was tested
+
+Agent Substrate's own guest API tests, from `agent-substrate/env`, pass against axed with their test bodies unchanged. Three are skipped because they configure server-side policies axed does not have: a process concurrency cap, a log size cap and a default timeout.
+
+Snapshot behavior was tested under [gVisor](/deploy/gvisor) and [Firecracker](/deploy/firecracker), not inside Agent Substrate itself.
+
+## Reference
+
+<CardGroup cols={2}>
+  <Card title="Agent Substrate API" icon="book" href="/reference/agent-substrate-api">
+    The `ateenv.v1alpha` services as axed serves them.
+  </Card>
+  <Card title="Snapshots" icon="camera" href="/snapshots">
+    How axed detects suspend and restore.
+  </Card>
+</CardGroup>

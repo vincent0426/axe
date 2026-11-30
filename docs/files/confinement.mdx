@@ -1,0 +1,89 @@
+---
+title: "Path confinement"
+sidebarTitle: "Confinement"
+description: "How axed resolves every client path inside the root directory, how it treats symlinks and absolute paths, and which paths it refuses with which error."
+---
+
+This page explains how axed resolves the paths clients send, so you can predict which requests succeed and which are refused. The rules apply to every file operation, to watches, and to process working directories, in the native API and the Agent Sandbox API alike.
+
+## The root
+
+Every path is confined to one directory, set with `axed --root-dir` (default `/workspace`). axed creates it if it is missing. `axectl info` and `System.Info` report it as `root_dir`.
+
+Confinement protects the rest of the sandbox from requests, which matters when axed is more privileged than the code in the sandbox. It does not stop processes you start from reading or writing outside the root; that is the job of the sandbox around axed. See [Security](/deploy/security).
+
+## How a path resolves
+
+<Steps>
+  <Step title="Clean the path">
+    axed cleans the request path lexically first, like Go's `filepath.Clean`: it drops `.` and empty components and folds `a/../b` into `b`. A path that still climbs above the start, such as `../etc`, is refused. Because cleaning happens before symlinks are expanded, `link/..` always means the directory that holds `link`.
+  </Step>
+  <Step title="Strip the root from absolute paths">
+    An absolute path under the root, such as `/workspace/src/main.rs`, is taken relative to the root. See [absolute paths](#absolute-paths) for other absolute paths.
+  </Step>
+  <Step title="Walk one component at a time">
+    axed opens each component with `openat(O_PATH | O_NOFOLLOW)` against a directory descriptor it already holds, starting from a descriptor of the root. It never reopens the path by name after checking it, so sandboxed code that swaps a directory for a symlink mid-request cannot redirect the operation.
+  </Step>
+  <Step title="Expand symlinks itself">
+    When a component is a symlink, axed reads the link and continues resolving its target with the same rules, as described below.
+  </Step>
+</Steps>
+
+## Symlinks
+
+axed follows a symlink only while its target stays inside the root.
+
+| Link | Example (root `/workspace`) | Result |
+| --- | --- | --- |
+| Relative, inside the root | `src/lib -> ../lib` | Followed. |
+| Absolute, inside the root | `abs -> /workspace/real` | Followed. Trees made by ordinary tools work. |
+| Absolute, outside the root | `out -> /etc` | Refused. |
+| Relative, climbing out | `up -> ../../etc` | Refused when the walk would go above the root. |
+| A chain longer than 40 links, or a loop | `loop1 -> loop2 -> loop1` | Refused. |
+| Dangling, inside the root | `new -> /workspace/missing` | Treated as a missing path. |
+
+An absolute link target must start with the root's real path, after resolving any symlinks in `--root-dir` itself.
+
+Operations treat the last component differently:
+
+- **Stat, read, list, write and watch** follow a final symlink. A write through a dangling link that stays inside the root creates its target.
+- **Remove, move and copy** act on the link itself, never its target.
+- **List** reports a symlink with its target's metadata, never descends into it, and leaves out broken and escaping links.
+
+[Tar extraction](/files/transfer#extract-a-tar-archive) is stricter: no entry may pass through any symlink, including one the archive created.
+
+## Absolute paths
+
+| Path | Native `Files` | Agent Sandbox REST | Native and Substrate process `cwd` | Agent Sandbox process `cwd` |
+| --- | --- | --- | --- | --- |
+| `/workspace/src` (under the root) | Taken as `src` | Taken as `src` | Taken as `src` | Taken as `src` |
+| `/etc` (outside the root) | Refused with `PERMISSION_DENIED` | Taken as `etc` under the root | Refused with `PERMISSION_DENIED` | Taken as `etc` under the root |
+
+REST paths come from the URL, so `/v1/files/etc/passwd` names `etc/passwd` under the root. An absolute `destination` for `:move` or `:copy`, such as `/etc/moved.txt`, lands at `/workspace/etc/moved.txt`. This follows sandboxd's convention.
+
+## Depth limit
+
+Resolution holds a descriptor for each directory level, so a very deep path could use up the descriptors other operations need. axed refuses paths more than 256 directories deep. Writes that create parents stop at the same depth.
+
+Directory walks, such as recursive list, copy, remove and watch, keep only the current directory open and are not bound by this limit.
+
+## What is refused, and with which error
+
+| Request | Native gRPC | REST |
+| --- | --- | --- |
+| `..` above the root, or a symlink leading outside it | `PERMISSION_DENIED`: path traversal outside sandbox root is forbidden | 403 `PERMISSION_DENIED` |
+| Absolute path outside the root | `PERMISSION_DENIED` | Taken relative to the root |
+| More than 40 symlinks, or a loop | `INVALID_ARGUMENT`: too many levels of symbolic links | 400 `INVALID_ARGUMENT` |
+| More than 256 levels deep | `INVALID_ARGUMENT`: path is nested more than 256 levels deep | 400 `INVALID_ARGUMENT` |
+| A component that is missing, or is a file where a directory is needed | `NOT_FOUND` | 404 `NOT_FOUND` |
+| Permission denied by the filesystem while resolving | `PERMISSION_DENIED` | 403 `PERMISSION_DENIED` |
+
+For process working directories, the same cases fail the start: `PERMISSION_DENIED` for an escape, `NOT_FOUND` for a missing directory, and `INVALID_ARGUMENT` for a path that is not a directory.
+
+```sh
+grpcurl -plaintext -d '{"path": "out/passwd"}' localhost:9090 axe.v1.Files/Stat
+# Code: PermissionDenied
+# Message: path traversal outside sandbox root is forbidden
+```
+
+[Errors](/reference/errors) lists the full mapping, and [Compatibility with sandboxd](/reference/sandboxd-compatibility) lists where these rules differ from sandboxd.

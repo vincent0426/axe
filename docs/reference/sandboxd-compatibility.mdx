@@ -1,0 +1,49 @@
+---
+title: "Compatibility with sandboxd"
+sidebarTitle: "sandboxd compatibility"
+description: "Every place axed intentionally behaves differently from sandboxd."
+---
+
+This page lists every place where axed's Agent Sandbox adapter intentionally behaves differently from sandboxd. Anything not listed here is a bug.
+
+The adapter ([`crates/axed/src/adapters/agent_sandbox`](https://github.com/vincent0426/axe/tree/main/crates/axed/src/adapters/agent_sandbox), on by default, off with `--agent-sandbox=false`) implements the Kubernetes Agent Sandbox runtime API as defined by `packages/sandboxd` in [kubernetes-sigs/agent-sandbox](https://github.com/kubernetes-sigs/agent-sandbox). [Agent Sandbox API](/reference/agent-sandbox-api) documents it in full.
+
+The protos in [`proto/process`](https://github.com/vincent0426/axe/tree/main/proto/process) and [`proto/watcher`](https://github.com/vincent0426/axe/tree/main/proto/watcher) are copied unchanged from upstream.
+
+## Processes
+
+| Behavior | sandboxd | axed | Why |
+| --- | --- | --- | --- |
+| `Execute` output with no configured limit | Buffered without bound | Capped at 256 MiB per stream; exceeding it returns `RESOURCE_EXHAUSTED`, the same code sandboxd uses for policy truncation | One command must not exhaust daemon memory |
+| `--stream-chunk-size` | Default 4096 bytes | Default `0`, which selects 64 KiB. The value is a ceiling on one read from the process; chunks are whatever one read returns, up to it | Fewer messages for bulk output. Clients never depend on chunk boundaries |
+| `TERM` for PTY processes | Inherited only | Set to `xterm-256color` when neither the request nor the daemon environment sets it | Interactive programs misbehave without `TERM` |
+
+## Filesystem REST API
+
+| Behavior | sandboxd | axed | Why |
+| --- | --- | --- | --- |
+| `EACCES` while resolving a path | 500 `INTERNAL` | 403 `PERMISSION_DENIED` | A permission error is not a server fault, and SDKs retry 500s |
+| Literal `.` or `..` segments in the URL | 301 redirect from Go's router | Cleaned lexically, then the normal rules apply (`../` above the root is 403) | No redirect for clients that refuse redirects |
+| Range requests with several ranges | `multipart/byteranges` | Range header ignored, full 200 response | RFC 9110 allows ignoring Range; no SDK sends multi-range |
+| Temporary files during upload | `.sandboxd-tmp-*` visible in the target directory, and seen by watchers | Unnamed `O_TMPFILE`, invisible until commit. Falls back to `.axe-tmp-*` on filesystems without `O_TMPFILE`; watchers do not report either | Partial uploads stay invisible and crashes leave no debris |
+| `DELETE` with an invalid `recursive` value on a missing path | 404 | 400 | Parameters are validated before the filesystem is touched |
+| Path resolution | Resolves symlinks, checks the prefix, then opens the path by name | Resolves one component at a time through held directory descriptors | A symlink swapped in during a request cannot redirect it |
+| `--http-idle-timeout` | Closes idle keep-alive connections | Same, and also closes connections stalled mid-transfer | A stalled client would otherwise hold a connection slot and a file descriptor indefinitely |
+
+## Watcher
+
+| Behavior | sandboxd | axed | Why |
+| --- | --- | --- | --- |
+| Detecting removal of the watched directory | Watches the parent directory | Uses the directory's own `IN_DELETE_SELF` and `IN_MOVE_SELF` | No events from siblings, no parent watch to maintain |
+
+## Command line
+
+axed takes sandboxd's command line as Go parses it: every sandboxd flag, with the same defaults except `--stream-chunk-size` (see [Processes](#processes)), single-dash flags (`-root-dir`), Go durations (`1.5s`, `0`), hostnames and the empty string for `--listen-host`, `--version`, and controller-runtime's `--zap-devel`, `--zap-encoder` and `--zap-log-level`. `--zap-stacktrace-level` and `--zap-time-encoding` are accepted and have no effect. `--http-idle-timeout=0` disables the idle limit, as in sandboxd. `AXE_LOG` (a tracing filter) overrides the zap level. [axed command line](/reference/axed) lists every flag.
+
+## Additions
+
+- axed also serves AXE's native API, [`axe.v1`](/reference/native-api), on every listener. It is a separate API with its own string process ids. The adapter's integer ids are the engine's internal ids, so `WriteStdin`, `SendSignal` and `ResizeTTY` accept the id of any tracked process, including ones started through `axe.v1` or Agent Substrate's API, but only the adapter's `Start` stream reports that id.
+- With `--agent-substrate`, axed also serves Agent Substrate's guest API. See [Agent Substrate API](/reference/agent-substrate-api).
+- New flags: `--listen`, `--agent-sandbox`, `--agent-substrate`, `--on-sigterm`, `--cgroups`, `--retain`, `--max-retain`, `--max-finished`, `--output-budget`, `--max-processes` and `--log-format`. `--rest-port 0` lets the kernel pick a port.
+
+[Deploy on Agent Sandbox](/deploy/agent-sandbox) shows how to swap the image.

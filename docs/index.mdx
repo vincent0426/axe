@@ -1,45 +1,42 @@
 ---
-title: "Overview"
-description: "The Agent Execution Engine: runs processes and files inside agent sandboxes."
+title: "Introduction"
+description: "AXE is the execution engine that runs processes and moves files inside agent sandboxes."
 ---
 
-Every sandbox platform for AI agents needs a component inside the sandbox that runs commands, streams their output, and reads and writes files for the agent outside. Each platform writes its own: E2B has `envd`, Kubernetes Agent Sandbox has `sandboxd`, Agent Substrate has its guest, and Kata has its agent.
+AXE is the component inside an agent sandbox that runs commands, streams their output, and reads and writes files for the agent or orchestrator outside. This page explains what it does, what it leaves to others, and where to start.
 
-AXE is that component, built once for any platform to adopt. It keeps processes running when clients disconnect, replays their output from any point, survives snapshot and restore, and confines file access so untrusted code cannot escape the workspace. It does this in a few megabytes of memory.
+## What it does
+
+Every sandbox platform for AI agents runs a daemon inside the sandbox: E2B has `envd`, Kubernetes Agent Sandbox has `sandboxd`, Agent Substrate has `ate-env-guest`, and Kata has its agent. They share a core: run commands, stream output, move files, and clean up.
+
+AXE implements that core as a standalone daemon and library:
+
+- **Processes outlive their clients.** A client that reconnects, for example after a snapshot restore, picks up output from the last byte it saw.
+- **Snapshot-aware.** AXE detects a suspend when the platform's clocks show the gap, as under gVisor. Where they do not, as on Firecracker, the platform reports the restore with `System.Configure`. Timeouts count only running time, so a sandbox paused for an hour does not wake up and kill its jobs.
+- **Safe with untrusted code.** File paths cannot be redirected outside the workspace, new and replaced files appear only when their upload completes, and memory, processes and connections are all capped.
+- **Drop-in for existing protocols.** axed serves the Kubernetes Agent Sandbox and Agent Substrate APIs, so their existing clients work unchanged.
+- **Small.** About 5 MiB of memory at idle and a 6 MB static binary. See the [benchmark](/benchmark).
 
 <Note>
-  AXE runs *inside* a sandbox. It does not create, isolate or schedule sandboxes. Containers, gVisor, Firecracker or Kata provide the isolation, and AXE runs in whatever they provide.
+  **Scope.** AXE runs *inside* a sandbox. It does not create, isolate, schedule or snapshot sandboxes. Containers, gVisor, Firecracker or Kata provide the isolation, and AXE runs in whatever they provide.
 </Note>
 
-## Start here
+## Who it is for
+
+AXE is for teams that build sandbox platforms and agent infrastructure: the people who would otherwise write and maintain their own guest daemon. If you run Kubernetes Agent Sandbox or Agent Substrate, you can swap AXE in for the stock daemon. If you build your own platform, you can run `axed` as the sandbox's first process or link the engine into your own agent.
+
+## Three ways to use it
 
 <CardGroup cols={3}>
-  <Card title="Replace sandboxd" icon="arrow-right-arrow-left" href="/getting-started#replace-sandboxd">
+  <Card title="Run the daemon" icon="terminal" href="/quickstart">
+    Start axed in Docker and drive it with axectl in five minutes.
+  </Card>
+  <Card title="Replace sandboxd" icon="arrow-right-arrow-left" href="/deploy/agent-sandbox">
     Swap one image in an Agent Sandbox template. The SDKs work unchanged.
   </Card>
-  <Card title="Run the daemon" icon="terminal" href="/getting-started#run-the-daemon">
-    Start axed anywhere and drive it with axectl.
-  </Card>
-  <Card title="Embed the engine" icon="code" href="/getting-started#embed-the-engine">
-    Link the Rust library into your own agent.
+  <Card title="Embed the engine" icon="code" href="/embed/rust">
+    Link the Rust library into your own agent and skip the daemon.
   </Card>
 </CardGroup>
 
-## Why AXE
-
-- **Drop-in for sandboxd.** The official Go, Python and TypeScript SDKs work unmodified.
-- **Processes outlive their clients.** A client that reconnects, for example after a snapshot restore, picks up output from the last byte it saw.
-- **Snapshot-aware.** Timeouts count only running time, so a sandbox paused for an hour does not wake up and kill its jobs.
-- **Safe with untrusted code.** Paths cannot be redirected outside the workspace, uploads appear only when complete, and memory, processes and connections are all capped.
-- **Small.** About 5 MiB of memory at idle, a sixth of sandboxd's, and a 6 MB static binary. See the [benchmark](/benchmark).
-
-## Platform support
-
-| Platform | Status |
-| --- | --- |
-| Linux containers | Supported |
-| Kubernetes Agent Sandbox | Supported, as a drop-in for sandboxd |
-| Agent Substrate | Supported, as a drop-in guest |
-| gVisor | Supported, including checkpoint and restore |
-| Firecracker | Supported, including snapshot and restore |
-| Kata Containers | Not tested yet |
+To see how the pieces fit together, read [Architecture](/architecture).

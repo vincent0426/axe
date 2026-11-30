@@ -1,0 +1,236 @@
+---
+title: "axed command line"
+sidebarTitle: "axed"
+description: "Every axed flag with its type, default and meaning, plus value syntax, environment variables and signals."
+---
+
+This page lists every flag `axed` accepts, grouped by what it controls. `axed --help` prints the same list. `axed --version` (or `-V`) prints the version.
+
+## Value syntax
+
+<ParamField path="SIZE" type="byte size">
+  A whole number of bytes, optionally followed by a binary unit: `B`, `K` or `KiB`, `M` or `MiB`, `G` or `GiB`. `K`, `M` and `G` mean the same as `KiB`, `MiB` and `GiB`. Examples: `4096`, `64KiB`, `1M`, `2GiB`. Decimals (`1.5MiB`) and decimal units (`1MB`) are refused.
+</ParamField>
+
+<ParamField path="DURATION" type="Go duration">
+  Go's `time.ParseDuration` syntax: `0`, or one or more decimal numbers each followed by a unit: `ns`, `us` (or `µs`), `ms`, `s`, `m`, `h`. Examples: `500ms`, `1.5s`, `1h30m`, `.5m`. A bare number other than `0` and negative durations are refused. Where a duration is a limit, `0` turns it off.
+</ParamField>
+
+<ParamField path="BOOL" type="boolean">
+  Flags marked `BOOL` that take a value need one: `--agent-sandbox=false` or `--agent-sandbox false`.
+</ParamField>
+
+`axed` accepts Go-style single-dash long flags everywhere: `-root-dir=/w` is rewritten to `--root-dir=/w` before parsing, so a command line written for sandboxd works unchanged. Rewriting stops at `--`. Single-letter flags such as `-V` are left as they are.
+
+Flags marked **sandboxd** have the same name, default and meaning as in sandboxd, except where the flag's entry says otherwise (`--stream-chunk-size`). The rest are AXE additions.
+
+## Listeners and auth
+
+<ParamField path="--listen" type="URI, repeatable" default="tcp://LISTEN_HOST:GRPC_PORT">
+  An endpoint that serves the gRPC services: AXE's native API (`axe.v1`), gRPC reflection, and the protocol adapters you enable. Forms:
+
+  - `tcp://host:port`, for example `tcp://0.0.0.0:9090`. The host must be an IP address.
+  - `unix:///path`. A stale socket at the path is removed before binding. Other file types are left alone and the bind fails.
+  - `vsock://cid:port`. Use `any` (or `-1`) as the cid to accept from any context.
+  - `fd://N`, a listening socket inherited from the parent. `axed` takes ownership and marks it close-on-exec.
+
+  Append `?auth=none` to skip the bearer token on that listener, for channels that are themselves the trust boundary. `?auth=none` is refused on `tcp://` listeners. No other query option exists.
+
+  When you pass `--listen`, it replaces the default listener and `--grpc-port` is unused. Every endpoint is bound before any is served, and a bad endpoint fails startup.
+</ParamField>
+
+<ParamField path="--listen-host" type="IP address or hostname" default="0.0.0.0">
+  **sandboxd.** Interface for the default gRPC listener and the REST listener. A hostname such as `localhost` is resolved to its first address. The empty string means every interface. Use `127.0.0.1` for loopback only.
+</ParamField>
+
+<ParamField path="--grpc-port" type="integer, 1 to 65535" default="9090">
+  **sandboxd.** Port of the default gRPC listener. Ignored when `--listen` is given.
+</ParamField>
+
+<ParamField path="--rest-port" type="integer, 0 to 65535" default="8080">
+  **sandboxd.** Port of the Agent Sandbox REST API, on `--listen-host`. `0` lets the kernel pick; the chosen port appears in the `axed listening` log line. Only bound with `--agent-sandbox=true`. Without `--listen`, it must differ from `--grpc-port` unless it is `0`.
+</ParamField>
+
+<ParamField path="--auth-token-file" type="path">
+  **sandboxd.** File holding the bearer token, for example a mounted Kubernetes Secret. Surrounding whitespace is trimmed. An empty file fails startup. `axed` keeps only the token's SHA-256 digest in memory. Conflicts with `--auth-token-sha256`.
+</ParamField>
+
+<ParamField path="--auth-token-sha256" type="hex string">
+  **sandboxd.** Hex SHA-256 digest of the bearer token, 64 hex digits. Conflicts with `--auth-token-file`.
+</ParamField>
+
+With a token configured, every call needs it except `GET /v1/health` on the REST port. gRPC reflection needs it too, except on `?auth=none` listeners. Clients send it as `Authorization: Bearer <token>` or `X-Sandboxd-Token: <token>`, as HTTP headers or gRPC metadata. Without a token, `axed` logs a warning at startup when any TCP port is open.
+
+All listeners share one cap on open client connections: half the soft `RLIMIT_NOFILE`, between 16 and 65536. Connections beyond it wait in the kernel's accept backlog. A gRPC client must complete the HTTP/2 preface and first frame within 10 seconds of connecting.
+
+## Workspace
+
+<ParamField path="--root-dir" type="path" default="/workspace">
+  **sandboxd.** Directory that file operations and working directories are confined to. Created if missing. See [File confinement](/files/confinement).
+</ParamField>
+
+## Limits and retention
+
+<ParamField path="--retain" type="SIZE" default="1MiB">
+  Output kept per process for replay, unless a client asks for more. Raised to at least the chunk size.
+</ParamField>
+
+<ParamField path="--max-retain" type="SIZE" default="64MiB">
+  Most output a client may ask to keep per process. A larger request fails with `INVALID_ARGUMENT`. Raised to at least `--retain` and the chunk size.
+</ParamField>
+
+<ParamField path="--output-budget" type="SIZE" default="256MiB">
+  Ceiling on output retention reserved across all processes. A start evicts the oldest finished processes to fit, and fails with `RESOURCE_EXHAUSTED` when running processes fill it. Raised to at least `--max-retain`. It also bounds the output that all concurrent unary executions (`Exec`, `Execute`, `ExecuteWithLimits`) buffer together.
+</ParamField>
+
+<ParamField path="--max-processes" type="integer" default="1024">
+  Most processes tracked at once, running or finished.
+</ParamField>
+
+<ParamField path="--max-finished" type="integer" default="256">
+  Finished processes kept for reattach before the oldest is forgotten.
+</ParamField>
+
+<ParamField path="--cgroups" type="auto | off | required" default="auto">
+  Whether to place each process in its own cgroup v2 leaf.
+
+  - `auto` uses cgroups when `axed` owns a writable cgroup v2 subtree (it is PID 1, or alone in its cgroup), and otherwise logs `cgroups unavailable; using process groups and rlimits`.
+  - `off` never uses cgroups.
+  - `required` refuses to start without them.
+
+  Without cgroups, CPU limits and `System.Freeze` are refused, memory and task limits fall back to rlimits, and OOM kills are not detected. See [Platform requirements](/reference/platform-requirements).
+</ParamField>
+
+<ParamField path="--stream-chunk-size" type="SIZE" default="0 (64 KiB)">
+  **sandboxd** name, different default and meaning. Largest stdout or stderr read from a process at once: a ceiling, not a fixed chunk size. `0` selects 64 KiB. Chunks are whatever one read returns, up to this size. In sandboxd the default is 4096 bytes. See [sandboxd compatibility](/reference/sandboxd-compatibility#processes).
+</ParamField>
+
+## Lifecycle
+
+<ParamField path="--on-sigterm" type="shutdown | stay" default="shutdown">
+  What `SIGTERM` does.
+
+  - `shutdown` stops processes and exits.
+  - `stay` keeps running and sets `eviction_pending` in `System.Health`, so the platform can suspend the sandbox instead of losing it (Agent Substrate's eviction contract).
+
+  `SIGINT` always shuts down.
+</ParamField>
+
+<ParamField path="--shutdown-timeout" type="DURATION" default="10s">
+  **sandboxd.** Bound on graceful shutdown.
+</ParamField>
+
+On shutdown, `axed`:
+
+1. Reports not ready: `GET /v1/health` returns 503 and `System.Health` returns `ready: false`.
+2. Sends `SIGTERM` to every running process group, and kills the remaining trees after 2 seconds or `--shutdown-timeout`, whichever is shorter.
+3. Stops accepting connections and lets open calls finish until `--shutdown-timeout` has passed since step 1, then closes the rest.
+
+`axed` exits with status 0 after a shutdown, 1 when startup fails or a server stops unexpectedly, and 2 when the command line does not parse.
+
+## Protocols
+
+<ParamField path="--agent-sandbox" type="BOOL" default="true">
+  Serve the Kubernetes Agent Sandbox (sandboxd) API: `process.v1` and `watcher.v1` on every gRPC listener, and the REST API on `--rest-port`. With `false`, no REST port is opened. See [Agent Sandbox API](/reference/agent-sandbox-api).
+</ParamField>
+
+<ParamField path="--agent-substrate" type="flag" default="off">
+  Serve Agent Substrate's guest API (`ateenv.v1alpha`) on every gRPC listener. Takes no value. See [Agent Substrate API](/reference/agent-substrate-api).
+</ParamField>
+
+AXE's native API (`axe.v1`) and gRPC reflection are always served on every listener. Reflection lists only the services enabled by these flags, and needs the token like every other service. See [Native API](/reference/native-api).
+
+## Logging
+
+`axed` logs to stderr. ANSI colors are used only when stderr is a terminal.
+
+<ParamField path="--log-format" type="json | text" default="json">
+  Log format. Without this flag, the format is `text` under `--zap-devel` or `--zap-encoder=console`, and `json` otherwise.
+</ParamField>
+
+<ParamField path="AXE_LOG" type="environment variable">
+  A tracing filter, for example `debug`, `axed=debug`, or `info,axe=trace`. When set and valid, it overrides the level from `--zap-log-level` and `--zap-devel`. The default level is `info`.
+</ParamField>
+
+## Agent Sandbox settings
+
+These flags affect only the Agent Sandbox adapter.
+
+<ParamField path="--metadata-env-prefix" type="string" default="SANDBOX_">
+  **sandboxd.** Only environment variables with this prefix appear on `GET /v1/metadata`. The empty string means `SANDBOX_`. Variables whose names contain a sensitive word (`TOKEN`, `SECRET`, `PASSWORD`, `PASSWD`, `CRED`, `KEY`, `AUTH`, `BEARER`, `PRIVATE`, `CERT`, any case) are always left out.
+</ParamField>
+
+<ParamField path="--http-idle-timeout" type="DURATION" default="60s">
+  **sandboxd.** Close REST connections that wait this long for a request, have writes stuck this long (the client stopped reading), or stall an upload this long. `0` disables the limit.
+</ParamField>
+
+<ParamField path="--execute-default-time-limit" type="DURATION" default="0">
+  **sandboxd.** Time limit for `Execute`, and for `ExecuteWithLimits` calls that set none. `0` means none. Measured as running time, so suspended time does not count.
+</ParamField>
+
+<ParamField path="--execute-max-time-limit" type="DURATION" default="0">
+  **sandboxd.** Largest `time_limit` a caller may request. When no default is set, calls that set no limit get this one. `0` means no maximum. Startup fails if the default exceeds it.
+</ParamField>
+
+<ParamField path="--execute-default-stdout-limit-bytes" type="SIZE" default="0">
+  **sandboxd.** Stdout bytes kept by `Execute` and `ExecuteWithLimits` when the call sets no limit. `0` falls back to the maximum.
+</ParamField>
+
+<ParamField path="--execute-max-stdout-limit-bytes" type="SIZE" default="0">
+  **sandboxd.** Largest stdout limit a caller may request. `0` means no maximum. Startup fails if the default exceeds a nonzero maximum.
+</ParamField>
+
+<ParamField path="--execute-default-stderr-limit-bytes" type="SIZE" default="0">
+  **sandboxd.** The same as the stdout default, for stderr.
+</ParamField>
+
+<ParamField path="--execute-max-stderr-limit-bytes" type="SIZE" default="0">
+  **sandboxd.** The same as the stdout maximum, for stderr.
+</ParamField>
+
+Whatever these flags say, unary execution keeps at most 256 MiB per stream. With no limit configured, output past that is dropped and `Execute` fails with `RESOURCE_EXHAUSTED`.
+
+## zap flags
+
+controller-runtime's logging flags, accepted so a sandboxd pod spec starts `axed` unchanged.
+
+<ParamField path="--zap-devel" type="optional boolean" default="false">
+  Development logging: `text` format at `debug` level. Write it bare or with `=`: `--zap-devel`, `--zap-devel=false`. Accepts `true`, `false`, `yes`, `no`, `on`, `off`, `1`, `0`.
+</ParamField>
+
+<ParamField path="--zap-encoder" type="json | console">
+  `console` selects the `text` log format and `json` the `json` format, unless `--log-format` is set.
+</ParamField>
+
+<ParamField path="--zap-log-level" type="string or integer">
+  `debug`, `info`, `warn` or `error` (`dpanic`, `panic` and `fatal` mean `error`), or a verbosity number: `0` is `info`, `1` is `debug`, `2` and higher is `trace`. Overrides the level `--zap-devel` sets. `AXE_LOG` overrides it.
+</ParamField>
+
+<ParamField path="--zap-stacktrace-level" type="debug | info | warn | error | dpanic | panic | fatal">
+  Accepted and ignored. Hidden from `--help`.
+</ParamField>
+
+<ParamField path="--zap-time-encoding" type="epoch | millis | nano | iso8601 | rfc3339 | rfc3339nano">
+  Accepted and ignored. Hidden from `--help`.
+</ParamField>
+
+## Examples
+
+sandboxd's command line, unchanged:
+
+```sh
+axed -root-dir=/workspace -grpc-port=9090 -rest-port=8080 -auth-token-file=/var/run/secrets/token -zap-devel
+```
+
+A microVM guest on vsock, with no Agent Sandbox API, as PID 1:
+
+```sh
+axed --listen 'vsock://any:1024?auth=none' --agent-sandbox=false --on-sigterm stay
+```
+
+A loopback TCP listener with a token, plus a Unix socket without one:
+
+```sh
+axed --listen tcp://127.0.0.1:9090 --listen 'unix:///run/axe.sock?auth=none' \
+  --auth-token-file /run/token --retain 4MiB --output-budget 1GiB
+```

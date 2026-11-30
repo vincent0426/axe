@@ -1,0 +1,143 @@
+---
+title: "Agent Substrate API"
+sidebarTitle: "Agent Substrate API"
+description: "Agent Substrate's ateenv.v1alpha guest API as axed serves it: every RPC, how it maps onto the engine, and the policies axed does not implement."
+---
+
+This page documents the Agent Substrate guest data plane, `ateenv.v1alpha`, as axed serves it with `--agent-substrate`. It lets axed replace `ate-env-guest` inside Substrate actors. The proto is copied unchanged from agent-substrate/env: [`proto/ateenv/v1alpha/guest.proto`](https://github.com/vincent0426/axe/blob/main/proto/ateenv/v1alpha/guest.proto).
+
+[Deploy on Agent Substrate](/deploy/agent-substrate) covers templates, eviction and snapshots.
+
+## Enabling it
+
+`--agent-substrate` adds `ateenv.v1alpha.ProcessService` and `ateenv.v1alpha.FileSystemService` to every gRPC listener, next to [`axe.v1`](/reference/native-api). The flag takes no value. It is off by default.
+
+```sh
+axed --agent-substrate --listen 'unix:///run/ateenv.sock?auth=none' --on-sigterm stay
+```
+
+The services use the same auth as every other gRPC service: with a token configured, send `authorization: Bearer <token>` or `x-sandboxd-token: <token>` metadata, or serve them on a non-TCP listener with `?auth=none`.
+
+## What is supported
+
+| RPC | Supported | Notes |
+| --- | --- | --- |
+| `ProcessService.StartProcess` | Yes | `timeout` counts running time. No guest default timeout. |
+| `ProcessService.GetProcess` | Yes | |
+| `ProcessService.StreamProcessOutput` | Yes | Per-stream offsets, exact while the bytes are retained. |
+| `ProcessService.WriteProcessInput` | Yes | |
+| `ProcessService.SignalProcess` | Yes | Any signal number. |
+| `FileSystemService.ReadFile` | Yes | Including create-on-read with `mode`. |
+| `FileSystemService.WriteFile` | Yes | Offset `0` replaces atomically. |
+| `GET /readyz` | No | Use `GET /v1/health` on `--rest-port` (needs `--agent-sandbox=true`, the default). |
+
+### Policies axed does not implement
+
+`ate-env-guest` applies these server-side policies. axed does not:
+
+| Policy in `ate-env-guest` | In axed |
+| --- | --- |
+| A cap on concurrently running processes | No separate cap. `--max-processes` bounds processes tracked, running or finished, and a start fails with `RESOURCE_EXHAUSTED` beyond it. |
+| A cap on spooled log size | Output is retained in a ring of `--retain` bytes per process (default 1 MiB). Older bytes are evicted, not capped. |
+| A default timeout for processes started without one | No default. A process without `timeout` runs until it exits or is signalled. |
+
+## Process ids
+
+`process_id` is the engine's process id: an opaque 32-hex-digit string, the same id `axe.v1` uses. A process started through `ateenv` is visible through `axe.v1` and the other way round. Ids belong to one axed instance; after a cold boot they are unknown.
+
+An empty `process_id` fails with `INVALID_ARGUMENT`; an unknown one with `NOT_FOUND`.
+
+## ProcessService
+
+### StartProcess
+
+Launches a process in the background and returns its `Process` once it is running.
+
+| Field | Meaning in axed |
+| --- | --- |
+| `command` | Program and arguments. Required; empty fails with `INVALID_ARGUMENT`. |
+| `cwd` | Working directory inside `--root-dir`. Empty means the root. An absolute path under the root is accepted; an absolute path outside it, or a path that climbs above it, fails with `PERMISSION_DENIED`, as in `FileSystemService`. A missing directory fails with `NOT_FOUND`, a non-directory with `INVALID_ARGUMENT`. |
+| `env` | Added to the daemon's environment. |
+| `stdin` | Open a stdin pipe for `WriteProcessInput`. Without it stdin is `/dev/null`. |
+| `timeout` | Kill the process tree with `SIGKILL` after this much running time. Time the sandbox spends suspended does not count, unlike the wall-clock timeout the proto describes. Unset or zero means no timeout. |
+
+Processes run on pipes; the API has no terminal option. Each keeps `--retain` bytes of output and stays queryable after it exits, until `--max-finished` newer processes have finished or the output budget needs the space.
+
+### GetProcess
+
+Returns the process's current state.
+
+`Process` fields:
+
+| Field | Meaning |
+| --- | --- |
+| `process_id` | The engine's process id. |
+| `command` | The command. |
+| `pid` | Host pid of the leader. Still reported after the process exits. |
+| `state` | `PROCESS_STATE_RUNNING` or `PROCESS_STATE_EXITED`. |
+| `exit_code` | Valid once exited: the exit status, or 128 plus the signal number. `0` while running. |
+| `started_at` | When it started. |
+| `finished_at` | When it exited. Unset while running. |
+
+### StreamProcessOutput
+
+Streams stdout and stderr.
+
+| Field | Meaning in axed |
+| --- | --- |
+| `stdout_offset`, `stderr_offset` | Byte offsets within each stream. Bytes before them are not delivered. Negative values mean `0`. |
+| `follow` | Keep streaming until the process exits, then send a final `exit` message with the finished `Process`. Without it, the output retained so far is sent, followed by `exit` only if the process has already exited. |
+
+Messages carry `stdout` or `stderr` chunks of up to `--stream-chunk-size` bytes, then `exit`. Output that was evicted before the stream reached it is skipped without notice; the protocol has no gap message. A following stream holds the process back if the client reads slower than the process writes and retention is full.
+
+To wait for a process, follow with offsets past the end of both streams. The stream ends with `exit` and no output.
+
+### WriteProcessInput
+
+A client stream of stdin chunks. The first message must carry `process_id`; it is ignored after.
+
+| Field | Meaning |
+| --- | --- |
+| `data` | Bytes to write. May be empty. |
+| `close` | Close stdin after `data`. axed stops reading the stream there. |
+
+The response's `bytes_written` is the total bytes written by this call. Writing non-empty `data` to a process started without `stdin`, or whose stdin is already closed, fails with `FAILED_PRECONDITION`; empty `data` and `close` succeed. An empty stream fails with `INVALID_ARGUMENT`.
+
+### SignalProcess
+
+Delivers `signal` to the process group and returns the process state right after.
+
+- `SIGNAL_UNSPECIFIED` (0) or a negative number fails with `INVALID_ARGUMENT` (`signal is required`).
+- Any positive signal number is delivered, including ones the enum does not list.
+- A process that has exited fails with `FAILED_PRECONDITION`.
+
+## FileSystemService
+
+Paths are relative to `--root-dir`, or absolute under it. An absolute path outside the root fails with `PERMISSION_DENIED`, as does a path that climbs above it. An empty path fails with `INVALID_ARGUMENT`.
+
+### ReadFile
+
+Streams the file in chunks of up to 64 KiB.
+
+| Field | Meaning |
+| --- | --- |
+| `path` | The file. A directory fails with `FAILED_PRECONDITION`. |
+| `mode` | When nonzero and the file does not exist, it is created empty with these permission bits (and missing parent directories), and the stream ends without chunks. When zero, a missing file fails with `NOT_FOUND`. Existing files are never modified. |
+
+### WriteFile
+
+A client stream. `path`, `mode` and `seek_offset` are read from the first message only. Every message may carry a `chunk`.
+
+| Field | Meaning |
+| --- | --- |
+| `path` | The file. Required. Missing parent directories are created. |
+| `mode` | Permission bits. `0` means `0644`. With `seek_offset` `0` they apply to the replacement file, even when a file already existed. With a positive offset they apply only when the file is created. |
+| `seek_offset` | `0` replaces the file: data goes to an unnamed temporary file that is linked into place when the stream ends cleanly, so readers never see it half written and a failed stream leaves the old file untouched. A positive offset edits the file in place, creating it if absent: writing starts at the offset, a shorter file is extended with zero bytes, and bytes after the written range stay. Negative fails with `INVALID_ARGUMENT`. |
+
+The response's `bytes_written` is the total across all chunks. A stream with no messages fails with `INVALID_ARGUMENT`.
+
+## Health and eviction
+
+`ate-env-guest`'s `GET /readyz` is not served. Point the template's wakeup probe at `GET /v1/health` on `--rest-port`, which never needs a token and returns `503` while shutting down.
+
+With `--on-sigterm stay`, axed keeps running on `SIGTERM` and reports `eviction_pending: true` through [`System.Health`](/reference/native-api#health), so the actor can be suspended instead of stopped.

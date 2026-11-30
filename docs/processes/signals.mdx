@@ -1,0 +1,143 @@
+---
+title: "Signals, exits and limits"
+sidebarTitle: "Signals and limits"
+description: "Send signals to process groups, wait for exits and read exit codes, set running-time timeouts, and cap memory, CPU, tasks and open files."
+---
+
+This page shows how to signal and kill processes, wait for them and read how they ended, and limit their running time and resources, with and without cgroups.
+
+## Process groups and trees
+
+Every process axed starts leads its own process group. A process on a terminal also leads its own session. Children it starts join that group unless they create their own, as a shell with job control or `setsid` does.
+
+When axed manages a delegated cgroup v2 tree, each process also gets its own cgroup, which holds every descendant no matter what group or session it joins. `axectl info` shows the cgroup, or `-` without one. [Containers and hosts](/deploy/containers) explains how to give axed a cgroup.
+
+## Send a signal
+
+`Processes.Signal` delivers any positive signal number to the process group. Set `leader_only` to signal only the process you started; axed then uses a pidfd, so the signal cannot reach a recycled pid. Signalling a process that has already exited succeeds and does nothing.
+
+<Tabs>
+  <Tab title="axectl">
+    ```sh
+    axectl kill build              # SIGTERM to the process group
+    axectl kill -s KILL build      # or -s 9
+    axectl kill -s HUP build
+    ```
+
+    `-s` takes a number or one of `HUP`, `INT`, `QUIT`, `KILL`, `USR1`, `USR2`, `TERM`, `STOP`, `CONT` and `WINCH`. Names are case-insensitive, and the `SIG` prefix is optional: `TERM`, `term`, `SIGTERM` and `sigterm` all work. `axectl kill` always signals the group.
+  </Tab>
+  <Tab title="gRPC">
+    ```sh
+    grpcurl -plaintext -d '{"process": {"name": "build"}, "signal": 15}' \
+      localhost:9090 axe.v1.Processes/Signal
+    grpcurl -plaintext -d '{"process": {"name": "build"}, "signal": 1, "leader_only": true}' \
+      localhost:9090 axe.v1.Processes/Signal
+    ```
+
+    A signal of 0 or less fails with `INVALID_ARGUMENT`.
+  </Tab>
+</Tabs>
+
+<Note>
+  The Agent Sandbox `SendSignal` accepts only `SIGINT`, `SIGTERM` and `SIGKILL`, and always signals the group.
+</Note>
+
+## Kill a whole tree
+
+A signal reaches only the process group. Descendants that left the group, or that ignore the signal, survive it. axed kills the whole tree with `SIGKILL` when:
+
+- a timeout expires,
+- you remove a running process with `Processes.Remove` and `kill: true` (`axectl rm -f`),
+- the stream of an attached `Run` (without `detach`) or an `Exec` call ends before the process exits.
+
+With a cgroup, the kill uses `cgroup.kill` and reaches every descendant. Without one, axed kills the process group and every descendant it can find through `/proc`.
+
+When the process you started exits on its own, anything it left running in its group or cgroup keeps running while axed keeps its record. With a cgroup, axed kills those leftovers when it forgets the record. Processes started with `Exec`, or through the Agent Sandbox API, are not kept, so their leftovers are killed as soon as they exit.
+
+## Wait for an exit
+
+`Processes.Wait` returns the `Process` once it has exited and its output is complete. `axectl wait` exits with the process's exit code.
+
+```sh
+axectl kill build
+axectl wait build; echo $?     # 143
+```
+
+The `Exit` message says how the process ended:
+
+| Field | Meaning |
+| --- | --- |
+| `exit_code` | The exit status, or 128 plus the signal number when a signal killed it. SIGTERM gives 143 and SIGKILL 137. |
+| `signal` | Set only when a signal killed the process. |
+| `timed_out` | axed killed the tree because its timeout expired. |
+| `oom_killed` | The kernel's OOM killer acted in the process's cgroup. Only reported with cgroups. |
+
+`Process.usage` adds `user_cpu`, `system_cpu` and `peak_memory_bytes`. With a cgroup these cover the whole tree.
+
+`axectl ps` summarizes this in its `STATE` column as `running`, `exited`, `timed-out` or `oom-killed`, with the exit code in `EXIT`.
+
+## Set a timeout
+
+`Limits.timeout` (`axectl --timeout`) kills the tree after the process has **run** for that long. Time the sandbox spends suspended does not count, so a sandbox restored after an hour in a snapshot does not wake up and kill its jobs. [Snapshots](/snapshots) explains how axed measures running time.
+
+<Tabs>
+  <Tab title="axectl">
+    ```sh
+    axectl run --name t --timeout 2s -- sleep 30
+    axectl wait t; echo $?     # 137
+    axectl ps                  # STATE timed-out
+    ```
+
+    `--timeout` takes durations such as `500ms`, `30s` or `1m30s`.
+  </Tab>
+  <Tab title="gRPC">
+    ```sh
+    grpcurl -plaintext -d '{"spec": {"command": ["sleep", "30"], "limits": {"timeout": "2s"}}}' \
+      localhost:9090 axe.v1.Processes/Start
+    ```
+
+    A zero timeout fails with `INVALID_ARGUMENT`. Leave the field unset for no timeout.
+  </Tab>
+</Tabs>
+
+<Note>
+  The Agent Sandbox equivalent is `time_limit` on `ExecuteWithLimits`, bounded by axed's `--execute-default-time-limit` and `--execute-max-time-limit`. It uses the same running-time clock.
+</Note>
+
+## Limit resources
+
+`Spec.limits` takes four resource limits. Each must be positive; 0 fails with `INVALID_ARGUMENT`. How axed enforces them depends on whether it has a cgroup.
+
+| Field | `axectl` | With a cgroup | Without a cgroup |
+| --- | --- | --- | --- |
+| `memory_bytes` | `--memory BYTES` | `memory.max` for the whole tree, with swap disabled. Exceeding it OOM-kills the tree and sets `oom_killed`. | `RLIMIT_AS` on each process. Allocations past it fail inside the program; nothing is reported as `oom_killed`. |
+| `cpu_millis` | `--cpus MILLICORES` | `cpu.max`; 1000 is one CPU. | Refused with `FAILED_PRECONDITION`. |
+| `max_tasks` | none | `pids.max` for the whole tree. | `RLIMIT_NPROC`, which the kernel counts per user, not per tree. |
+| `open_files` | none | `RLIMIT_NOFILE` on each process. | `RLIMIT_NOFILE` on each process. |
+
+```sh
+axectl run --memory 536870912 --cpus 1500 -- make -j4     # 512 MiB, 1.5 CPUs
+```
+
+```sh
+grpcurl -plaintext -d '{"spec": {"command": ["make"], "limits": {"memory_bytes": 536870912, "max_tasks": 256, "open_files": 1024}}}' \
+  localhost:9090 axe.v1.Processes/Start
+```
+
+A memory-hungry command shows the difference:
+
+```sh
+axectl exec --memory 30000000 -- dd if=/dev/zero of=/dev/null bs=100M count=1
+# with a cgroup: killed, exit 137, STATE oom-killed
+# without:       dd: memory exhausted by input buffer of size 104857600 bytes (100 MiB), exit 1
+```
+
+<Warning>
+  A cgroup needs kernel support for each controller. On a guest kernel built without the `cpu` controller, CPU limits are refused even though axed has a cgroup. See [Platform requirements](/reference/platform-requirements).
+</Warning>
+
+The Agent Sandbox API has no resource limits; the platform sets them for the whole sandbox.
+
+## Shutdown
+
+When axed shuts down (SIGINT, or SIGTERM with the default `--on-sigterm=shutdown`), it stops accepting starts, sends SIGTERM to every running process group, waits up to two seconds (or `--shutdown-timeout` if shorter), and then kills what is left.

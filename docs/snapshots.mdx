@@ -1,0 +1,145 @@
+---
+title: "Snapshots and restore"
+sidebarTitle: "Snapshots"
+description: "What survives a sandbox snapshot, how clients reconnect, how axed detects resumes, and how to use Freeze and Configure around a snapshot."
+---
+
+This page explains what happens to axed and its processes when the platform suspends and restores the sandbox, how your client picks up where it left off, and which hooks you can call before and after a snapshot.
+
+axed does not take snapshots. The platform does, usually without telling the guest: gVisor's `runsc checkpoint`, Firecracker and Cloud Hypervisor snapshots, or Agent Substrate's suspend. axed is built to come through them intact.
+
+## What survives
+
+A memory snapshot captures the whole sandbox, so everything axed holds comes back:
+
+- every process, running or finished, with its id, name, labels and exit status,
+- every output log, with the same offsets,
+- every stdin offset,
+- the process table's `instance_id`,
+- the listeners inside the sandbox.
+
+What does not survive is every client connection. Streams such as `Attach`, `Run`, `Watch` and `Files.Write` break, and some platforms (Agent Substrate) cancel them before the snapshot is taken. A replace or create-only upload that had not committed leaves nothing behind. Watches must be started again.
+
+<Warning>
+  A broken `Run` stream kills its process unless you set `detach`, and a broken `Exec` call kills its process too. Start long-running work with `Start`, or with `Run` and `detach: true`, if it must survive a snapshot.
+</Warning>
+
+## Reconnect a client
+
+<Steps>
+  <Step title="Remember where you were">
+    While attached, keep the process id and the offset one past the last output byte you received (`Output.offset` plus the length of `data`).
+  </Step>
+  <Step title="Check the instance">
+    After reconnecting, call `System.Info` and compare its `instance_id` with the one you saw before. If it changed, the sandbox cold-booted: the old processes are gone and their ids return `NOT_FOUND`.
+  </Step>
+  <Step title="Reattach from your offset">
+    ```sh
+    axectl attach --from 1180 build
+    ```
+
+    ```sh
+    grpcurl -plaintext -d '{"process": {"id": "44f52f99bfa0cf0048f2b8753f0c3648"}, "from_offset": 1180}' \
+      localhost:9090 axe.v1.Processes/Attach
+    ```
+
+    You get exactly the bytes after the ones you saw, or a `gap` event if some were evicted in the meantime. See [The output log](/processes/output).
+  </Step>
+  <Step title="Retry writes safely">
+    Retry a start with the same `request_id` and a stdin write with the same `offset`, and axed acknowledges work that already happened instead of repeating it. See [Start processes](/processes/run#retry-a-start-safely) and [Terminals and input](/processes/terminals#make-retries-safe-with-offsets).
+  </Step>
+</Steps>
+
+## How axed detects a resume
+
+Because platforms snapshot without calling into the guest, axed detects resumes itself. A background thread samples three clocks every second: `CLOCK_MONOTONIC`, `CLOCK_BOOTTIME` and `CLOCK_REALTIME`. Each pattern below counts as a resume:
+
+| Pattern | Typical platform | What axed sees |
+| --- | --- | --- |
+| Boot time jumped more than 5 s past monotonic time | gVisor, which hides suspended time from `CLOCK_MONOTONIC` but not from `CLOCK_BOOTTIME` | The suspended time, which timers never saw |
+| Monotonic time jumped more than 5 s past the one-second tick | A VMM that catches the guest's clocks up on restore | The sampler appears to have overslept; the excess is recorded as frozen time |
+| Wall time and monotonic time diverged by more than 30 s, in either direction | An old VMM whose clock stays frozen until NTP steps it | A wall-clock step with no matching running time |
+
+Each detected resume increments `generation` and records its time in `resumed_at` (the most recent 16). `System.Info` reports both; `axectl info` shows `generation`:
+
+```text
+instance       d556af249746e7d135975019779baf38
+generation     1
+```
+
+A scheduler stall longer than 5 seconds looks like a resume too. The cost is one extra generation and a timeout extended by the stall.
+
+## Timeouts count running time
+
+A process timeout measures the time the sandbox ran: monotonic time minus the frozen time axed detected. When a timer fires, axed samples the clocks again before killing, so a timer woken by a VM resume does not kill on the spot. A process started with a 20 s timeout and suspended for an hour still gets 20 s of running time. See [Signals, exits and limits](/processes/signals#set-a-timeout).
+
+Time spent stopped by `System.Freeze` is not suspended time: the sandbox keeps running, so it counts toward timeouts.
+
+## Before a snapshot: Freeze
+
+`System.Freeze` stops every running process tree through its cgroup (`cgroup.freeze`), so nothing changes state while the platform captures memory. It waits for every tree to change state, up to `timeout` (0 means 5 seconds), and returns `changed` and `total`.
+
+<Tabs>
+  <Tab title="axectl">
+    ```sh
+    axectl freeze           # 1 of 1 process trees frozen
+    # take the snapshot
+    axectl freeze --thaw    # 1 of 1 process trees thawed
+    ```
+  </Tab>
+  <Tab title="gRPC">
+    ```sh
+    grpcurl -plaintext -d '{"frozen": true, "timeout": "10s"}' localhost:9090 axe.v1.System/Freeze
+    grpcurl -plaintext -d '{"frozen": false}' localhost:9090 axe.v1.System/Freeze
+    ```
+  </Tab>
+</Tabs>
+
+- Freeze needs cgroups. Without them it fails with `FAILED_PRECONDITION`.
+- A `changed` lower than `total` means some trees did not finish changing state within the timeout.
+- Processes started after a freeze are not frozen.
+- The frozen state is part of the snapshot. Thaw after you restore, or the processes stay stopped.
+
+Freezing is optional. A memory snapshot is consistent without it; Freeze gives you a quiet point, for example to snapshot the disk at the same moment.
+
+## After a restore: Configure
+
+`System.Configure` hands axed state that only the host knows. Call it after every restore on platforms whose clocks do not reveal the resume.
+
+| Field | Effect |
+| --- | --- |
+| `resumed` | Records a resume and increments `generation`, for platforms whose clocks show nothing. |
+| `wall_time` | Steps `CLOCK_REALTIME` to this time if it is off by more than 50 ms. Needs `CAP_SYS_TIME` when a step is needed. The step itself does not count as a resume. |
+| `entropy` | Credits these bytes to the kernel entropy pool, so clones of one snapshot stop sharing random state. Needs `CAP_SYS_ADMIN`. |
+
+The response carries `clock_correction` (positive when the clock moved forward) and the new `generation`.
+
+`axectl resumed` sends the local wall time, 64 bytes of fresh entropy, and `resumed: true`:
+
+```sh
+axectl resumed                  # generation 1, clock stepped 0.000s
+axectl resumed --no-entropy     # when axed lacks CAP_SYS_ADMIN
+```
+
+<Warning>
+  axed applies the fields in the order of the table: it records the resume first, then steps the wall clock, then adds entropy. It stops at the first step that fails and returns that error, but the resume is already recorded by then. A clock step without `CAP_SYS_TIME` fails with `PERMISSION_DENIED: setting the clock needs CAP_SYS_TIME`, and then no entropy is added. Adding entropy without `CAP_SYS_ADMIN` fails with `PERMISSION_DENIED: adding entropy needs CAP_SYS_ADMIN`. The default image runs axed without either capability, so use `--no-entropy`, or leave `entropy` empty, and make sure the clock is within 50 ms or grant `CAP_SYS_TIME`.
+</Warning>
+
+`axectl resumed` uses the clock of the machine where `axectl` runs, so run it on the host or wherever the time is right.
+
+## Platform notes
+
+<AccordionGroup>
+  <Accordion title="gVisor">
+    gVisor's clocks reveal the suspend on their own: boot time includes it and monotonic time does not, so detection is automatic and timers are unaffected. gVisor offers no delegated cgroup, so `Freeze` is not available. After a checkpoint and restore, a detached process keeps running, replay from offset 0 is intact, generation becomes 1 with a gap about as long as the suspension, and a timeout fires after its full running time. See [gVisor](/deploy/gvisor).
+  </Accordion>
+  <Accordion title="Firecracker">
+    Firecracker freezes the guest's clocks across a snapshot, so timeouts stay right without help, but the guest's wall clock falls behind and nothing in the clocks reveals the resume. Call `System.Configure` (`axectl resumed`) after every restore: it records the resume, steps the clock and adds entropy. Clients reconnect through the surviving vsock listener. axed manages the guest's cgroup v2 hierarchy there, so `Freeze` is available. See [Firecracker](/deploy/firecracker).
+  </Accordion>
+  <Accordion title="Cold boot fallback">
+    Some platforms, Agent Substrate among them, restore from the persisted disk instead of memory when a memory snapshot is not available. That is a cold boot: axed starts fresh with a new `instance_id` and generation 0, and process ids from before return `NOT_FOUND`. Files on the persisted disk remain. Compare `instance_id` on every reconnect to tell the two cases apart. See [Agent Substrate](/deploy/agent-substrate).
+  </Accordion>
+  <Accordion title="Eviction">
+    A platform that sends SIGTERM before suspending would normally make axed shut down. Start axed with `--on-sigterm=stay` to keep it running instead; `System.Health` then reports `eviction_pending: true`, and `axectl info` shows `pending` on its `eviction` line. SIGINT always shuts down.
+  </Accordion>
+</AccordionGroup>

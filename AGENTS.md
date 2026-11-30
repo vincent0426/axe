@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Guidance for coding agents working in this repository. To *use* AXE, start with [docs/getting-started.md](docs/getting-started.md).
+Guidance for coding agents working in this repository. To *use* AXE, start with the [documentation](https://axe-engine.mintlify.site).
 
 ## Layout
 
@@ -13,7 +13,7 @@ Guidance for coding agents working in this repository. To *use* AXE, start with 
 | `proto/` | `axe/v1` is AXE's own API. `process`, `watcher` and `ateenv` are copied unchanged from upstream; never edit them. |
 | `tests/` | End-to-end suites, run with `tests/run.sh <suite>`. |
 | `bench/` | The benchmark against sandboxd. |
-| `docs/` | Design, configuration, compatibility and portability. |
+| `docs/` | The documentation site (Mintlify). `docs.json` defines its navigation. |
 
 ## Commands
 
@@ -36,6 +36,6 @@ CI runs only when started by hand: `gh workflow run ci`.
 - **Untrusted input must not crash the daemon.** axed is often PID 1 and its release build aborts on panic. No `unwrap` on anything a client or sandboxed process controls; walk directories iteratively.
 - **Everything is bounded.** New buffers, queues and tables need a limit.
 - **Adapters stay thin.** Protocol quirks live in `crates/axed/src/adapters`; semantics live in the engine.
-- **sandboxd compatibility.** Any intended difference from sandboxd goes in `docs/compatibility.md`; anything else is a bug.
+- **sandboxd compatibility.** Any intended difference from sandboxd goes in `docs/reference/sandboxd-compatibility.mdx`; anything else is a bug.
 - **Tests assert behavior.** A fix comes with a test that fails without it.
 - **Commits** follow Conventional Commits (`fix(axed): ...`, `docs: ...`), with a body that explains why.

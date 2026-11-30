@@ -1,0 +1,125 @@
+---
+title: "Terminals and input"
+sidebarTitle: "Terminals and input"
+description: "Run processes on a pseudo-terminal, write to stdin with retry-safe offsets, resize, and attach and detach interactively."
+---
+
+This page shows how to give a process a terminal, write to its stdin so that retries never repeat input, resize the terminal, and attach and detach interactively.
+
+## Start a process on a terminal
+
+Set `terminal` in `Spec` (`axectl -t`) to run the process on a pseudo-terminal instead of pipes. The process becomes the leader of a new session with the terminal as its controlling terminal.
+
+<Tabs>
+  <Tab title="axectl">
+    ```sh
+    axectl run -t -a --name shell -- bash    # start a shell and attach to it
+    ```
+
+    `axectl` sends your terminal's size, or 80x24 when it is not running on a terminal.
+  </Tab>
+  <Tab title="gRPC">
+    ```sh
+    grpcurl -plaintext -d '{"spec": {"command": ["bash"], "terminal": {"cols": 120, "rows": 40}}, "name": "shell"}' \
+      localhost:9090 axe.v1.Processes/Start
+    ```
+
+    A `terminal` with `cols` or `rows` set to 0 leaves the kernel's default size.
+  </Tab>
+</Tabs>
+
+On a terminal:
+
+- stdout and stderr are one stream, reported as stdout.
+- stdin is always open; you do not need `stdin`.
+- `TERM` is set to `xterm-256color` when neither the request nor axed's environment sets it.
+- `Process.terminal` is `true`.
+
+<Note>
+  In the Agent Sandbox API, set `pty` (with `cols` and `rows`) on `process.v1.ProcessService/Start`. Without `pty`, that API always opens stdin.
+</Note>
+
+## Write to stdin
+
+A process without a terminal has stdin only if you start it with `stdin: true` (`axectl run -i`). Otherwise stdin is `/dev/null`, and writes fail with `FAILED_PRECONDITION`.
+
+`Processes.WriteInput` writes bytes and returns the new stdin offset, the total number of bytes accepted so far. `Process.stdin_offset` reports the same number.
+
+```sh
+grpcurl -plaintext -d '{"process": {"name": "cat"}, "data": "aGVsbG8K", "offset": 0}' \
+  localhost:9090 axe.v1.Processes/WriteInput
+# {"offset": "6"}
+```
+
+`data` is base64 in grpcurl's JSON. Set `eof: true` to close stdin after the write. On a terminal, `eof` writes the end-of-file character (Ctrl-D, `0x04`) instead, which a shell reads as end of input at the start of a line. That byte counts toward the stdin offset, so the returned offset includes it, and a retried `eof` writes it again.
+
+### Make retries safe with offsets
+
+Name the stdin offset your bytes start at, and a retry after a lost reply cannot repeat input:
+
+| `offset` compared with bytes accepted | Result |
+| --- | --- |
+| Equal | All bytes are written. |
+| Lower, and the bytes end at or before what was accepted | Nothing is written. The current offset is returned. |
+| Lower, and the bytes run past what was accepted | Only the bytes not yet accepted are written. |
+| Higher | Fails with `FAILED_PRECONDITION`, because the write would leave a hole. |
+
+Leave `offset` unset to append without the check.
+
+For a stream of input, `Processes.StreamInput` takes a client stream of `InputChunk`s. The first chunk must name the process; every chunk may carry `data` and `eof`. The call returns the final offset. `StreamInput` does not check offsets, so use `WriteInput` when you need safe retries.
+
+<Note>
+  The Agent Sandbox `WriteStdin` takes `input` or `eof`, with no offsets. Its `eof` on a terminal process fails with `FAILED_PRECONDITION`; write `0x04` instead.
+</Note>
+
+## Resize
+
+`Processes.Resize` sets the terminal's `cols` and `rows`. It fails with `FAILED_PRECONDITION` when the process has no terminal or has exited.
+
+```sh
+grpcurl -plaintext -d '{"process": {"name": "shell"}, "cols": 200, "rows": 50}' \
+  localhost:9090 axe.v1.Processes/Resize
+```
+
+`axectl` resizes for you when it forwards your input to a terminal process from a terminal: with `attach -i`, `run -a` and `exec`. It sends your size right away and again on every window change. A plain `axectl attach` without `-i` only reads output and does not resize. The Agent Sandbox equivalent is `ResizeTTY`.
+
+## Attach interactively
+
+<Steps>
+  <Step title="Start a process with input">
+    Start it with a terminal (`-t`), or with `-i` to keep a pipe stdin open. `-a` attaches right away and implies `-i`.
+
+    ```sh
+    axectl run -t --name shell -- bash
+    ```
+  </Step>
+  <Step title="Attach with input">
+    ```sh
+    axectl attach -i shell
+    ```
+
+    `attach` replays the retained output, then follows. `-i` forwards your stdin. If both the process and your session are terminals, `axectl` switches your terminal to raw mode, so keys such as Ctrl-C reach the remote process instead of stopping `axectl`.
+  </Step>
+  <Step title="Detach">
+    Press **Ctrl-P Ctrl-Q**. `axectl` prints `axectl: detached from process <id>`, exits 0, and the process keeps running. Attach again whenever you like.
+  </Step>
+</Steps>
+
+`axectl` holds a Ctrl-P until the next key arrives: if that key is not Ctrl-Q, both keys go to the process. The detach keys are fixed; `axectl` has no option to change them. They work only when `axectl` forwards your input: in `run -a` and `attach -i`. A plain `axectl attach` reads no input, so stop it with Ctrl-C; the process keeps running. `axectl exec` cannot detach, because its process dies with the client.
+
+When stdin reaches end-of-file on a process without a terminal, `axectl` closes the process's stdin. This lets you pipe input:
+
+```sh
+axectl run -i --name upper -- tr a-z A-Z
+echo hello | axectl attach -i upper     # prints HELLO, exits with tr's status
+```
+
+If you run `axectl` through the Docker wrapper, piping input needs `docker run -i` rather than `-it`, because Docker refuses `-t` when its stdin is not a terminal.
+
+### Docker claims Ctrl-P Ctrl-Q
+
+Docker uses Ctrl-P Ctrl-Q as its own default detach sequence for `docker run -it`. If you run `axectl` in a container, Docker sees the keys first and detaches the `axectl` container instead of `axectl` detaching from the process. Give Docker a different sequence with `--detach-keys`, as the `axectl` wrapper in the [quickstart](/quickstart) does.
+
+## Exit codes
+
+`axectl attach` and `axectl run -a` exit with the process's exit code once it exits, 0 when you detach, 130 when interrupted with Ctrl-C outside raw mode, and 125 when `axectl` itself fails. [Signals, exits and limits](/processes/signals) explains how exit codes are formed.

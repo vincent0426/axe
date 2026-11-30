@@ -1,0 +1,102 @@
+---
+title: "Installation"
+description: "Build the default image, copy the static binaries into your own image or rootfs, or build from source."
+---
+
+This page shows the ways to get `axed` and `axectl`: the default image, the static binaries for your own image or microVM rootfs, and a source build. The repository does not publish prebuilt images, so each path starts from a checkout.
+
+```sh
+git clone https://github.com/vincent0426/axe.git
+cd axe
+```
+
+## The default image
+
+```sh
+docker build -t axe .
+```
+
+The default target matches sandboxd's runtime image, so Agent Sandbox manifests work with it unchanged:
+
+| | |
+| --- | --- |
+| Base | `debian:bookworm-slim`, with `ca-certificates` and `procps` |
+| User | `1000` |
+| Working directory | `/workspace`, owned by 1000:1000 |
+| Ports | `8080` (REST), `9090` (gRPC) |
+| Binaries | `/usr/local/bin/axed` and `/usr/local/bin/axectl` |
+| sandboxd path | `/usr/local/bin/sandboxd`, a symlink to `axed` |
+| Entrypoint | `/usr/local/bin/axed` |
+
+Arguments after the image name go to axed:
+
+```sh
+docker run --rm -p 8080:8080 -p 9090:9090 axe --log-format text
+```
+
+To add tools for your agent, build your own image `FROM` this one, switching to root for the install and back to user 1000.
+
+## The static binaries
+
+The `static` target holds only the two binaries, built for musl and statically linked, at `/axed` and `/axectl`:
+
+```sh
+docker build --target static -t axe:static .
+```
+
+Copy them into any image:
+
+```dockerfile
+FROM your-app-image
+COPY --from=axe:static /axed /axectl /usr/local/bin/
+ENTRYPOINT ["/usr/local/bin/axed"]
+```
+
+Or extract them to a directory, for example to build a microVM root filesystem:
+
+```sh
+cid=$(docker create axe:static)
+docker cp "$cid:/axed" rootfs/usr/local/bin/
+docker cp "$cid:/axectl" rootfs/usr/local/bin/
+docker rm "$cid"
+```
+
+The binaries need no shared libraries, so they run on any Linux distribution, including busybox and distroless images. [Firecracker](/deploy/firecracker) shows a complete rootfs.
+
+## Build from source
+
+AXE builds and runs on Linux only. The workspace needs Rust 1.88 or later.
+
+<Tabs>
+  <Tab title="Linux">
+    ```sh
+    cargo build --release -p axed -p axectl
+    ```
+
+    The binaries are in `target/release/`. They link against your system's libc. For static binaries, use the `static` image target, which builds against musl.
+  </Tab>
+  <Tab title="macOS">
+    `scripts/dev` runs any command in a Linux toolchain container, with the repository mounted and the cargo cache in Docker volumes:
+
+    ```sh
+    scripts/dev cargo build --release -p axed -p axectl
+    scripts/dev cargo test --workspace
+    ```
+
+    The build output lives in the `axe-target` Docker volume, not on your Mac. To run the cgroup tests too, give the container a delegated cgroup:
+
+    ```sh
+    AXE_DEV_DOCKER_ARGS="--privileged --cgroupns=private" scripts/dev cargo test --workspace
+    ```
+  </Tab>
+</Tabs>
+
+## Architectures
+
+The image builds for the architecture of the machine that builds it, for example `x86_64` on most Linux servers and `aarch64` (arm64) on Apple silicon through Docker. The repository has no cross-compilation setup; to get binaries for another architecture, build on a machine of that architecture or under emulation.
+
+## Next steps
+
+- [Quickstart](/quickstart): drive the daemon with `axectl`.
+- [Platform requirements](/reference/platform-requirements): what AXE needs from the kernel.
+- [axed reference](/reference/axed): every flag.

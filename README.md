@@ -9,7 +9,7 @@
 
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
-[Documentation](https://axe-engine.mintlify.site) · [Quickstart](#quickstart) · [Getting started](docs/getting-started.md) · [Design](docs/design.md) · [Configuration](docs/configuration.md) · [Benchmark](docs/benchmark.md) · [Security](SECURITY.md)
+[Documentation](https://axe-engine.mintlify.site) · [Quickstart](https://axe-engine.mintlify.site/quickstart) · [Architecture](https://axe-engine.mintlify.site/architecture) · [API reference](https://axe-engine.mintlify.site/reference/native-api) · [Security](SECURITY.md)
 
 </div>
 
@@ -17,7 +17,7 @@
 
 Every sandbox platform for AI agents needs a component inside the sandbox that runs commands, streams their output, and reads and writes files for the agent outside. Each platform writes its own: E2B has `envd`, Kubernetes Agent Sandbox has `sandboxd`, Agent Substrate has its guest, and Kata has its agent.
 
-AXE is that component, built once for any platform to adopt. It keeps processes running when clients disconnect, replays their output from any point, survives snapshot and restore, and confines file access so untrusted code cannot escape the workspace. It does this in a few megabytes of memory.
+AXE is one implementation of that component that any platform can use. It keeps processes running when clients disconnect, replays their output from any point, survives snapshot and restore, and confines file access so untrusted code cannot escape the workspace. It does this in a few megabytes of memory.
 
 > [!NOTE]
 > **Scope:** AXE runs *inside* a sandbox. It does not create, isolate or schedule sandboxes. Containers, gVisor, Firecracker or Kata provide the isolation, and AXE runs in whatever they provide.
@@ -32,8 +32,8 @@ AXE is that component, built once for any platform to adopt. It keeps processes 
 
 - **Drop-in for sandboxd.** Replace the image in an Agent Sandbox template and change nothing else. The official Go, Python and TypeScript SDKs work unmodified.
 - **Processes outlive their clients.** A client that reconnects, for example after a snapshot restore, picks up output from the last byte it saw.
-- **Snapshot-aware.** AXE notices when the sandbox was suspended, and timeouts count only running time, so a sandbox paused for an hour does not wake up and kill its jobs.
-- **Safe with untrusted code.** File paths cannot be redirected outside the workspace, uploads appear only when complete, and memory, processes and connections are all capped.
+- **Snapshot-aware.** AXE detects a suspend when the platform's clocks show the gap, as under gVisor, and the platform can report a restore with `axectl resumed` where they do not, as on Firecracker. Timeouts count only running time, so a sandbox paused for an hour does not wake up and kill its jobs.
+- **Safe with untrusted code.** File paths cannot be redirected outside the workspace, new and replaced files appear only when their upload completes, and memory, processes and connections are all capped.
 - **Small.** About 5 MiB of memory at idle, a sixth of sandboxd's, and a 6 MB static binary.
 
 ## Quickstart
@@ -47,7 +47,7 @@ docker build -t axe .
 docker run --rm -p 8080:8080 -p 9090:9090 axe
 ```
 
-The image has the same layout as sandboxd's: Debian base, user 1000, `/workspace`, ports 8080 and 9090, and the binary at `/usr/local/bin/sandboxd`. Both of upstream's deployment templates work unchanged.
+The image has the same layout as sandboxd's ([details](https://axe-engine.mintlify.site/installation#the-default-image)), so both of upstream's deployment templates work unchanged.
 
 ### Run it anywhere
 
@@ -59,8 +59,10 @@ docker build --target static -t axe:static .
 
 ```dockerfile
 COPY --from=axe:static /axed /axectl /usr/local/bin/
-ENTRYPOINT ["/usr/local/bin/axed", "--listen", "vsock://any:1024?auth=none"]
+ENTRYPOINT ["/usr/local/bin/axed", "--listen", "vsock://any:1024?auth=none", "--agent-sandbox=false"]
 ```
+
+From the host, point `axectl` at it with `AXE_ADDR=vsock://<cid>:1024` where the hypervisor exposes guest vsock directly, or through the platform's vsock proxy where it does not, as with Firecracker's Unix socket. The [Firecracker guide](https://axe-engine.mintlify.site/deploy/firecracker) shows a complete setup.
 
 Then drive it with `axectl`:
 
@@ -75,10 +77,11 @@ axectl run -t -a -- bash               # open an interactive shell
 Link `crates/axe` into your own agent instead of running the daemon. [`examples/embed.rs`](crates/axe/examples/embed.rs) is a complete program:
 
 ```sh
-cargo run -p axe --example embed
+cargo run -p axe --example embed               # on Linux
+scripts/dev cargo run -p axe --example embed   # on macOS
 ```
 
-[Getting started](docs/getting-started.md) walks through all three, with a Docker setup for `axectl`, the sandboxd API at a glance, and what embedding requires.
+The [quickstart](https://axe-engine.mintlify.site/quickstart) walks through a full session with `axectl` in Docker, and the [documentation](https://axe-engine.mintlify.site) covers each way of using AXE.
 
 ## Performance
 
@@ -94,7 +97,7 @@ Compared with sandboxd, both built for production and run on the same machine:
 | 64 MiB download | 12.8 ms | 12.8 ms |
 | 64 MiB upload | 39.7 ms | 28.8 ms |
 
-sandboxd is still faster at uploads. [The benchmark write-up](docs/benchmark.md) explains how these were measured and why.
+sandboxd is faster at uploads. [The benchmark write-up](docs/benchmark.md) explains how these were measured and why.
 
 ## Platform support
 
@@ -107,25 +110,24 @@ sandboxd is still faster at uploads. [The benchmark write-up](docs/benchmark.md)
 | Firecracker | Supported, including snapshot and restore |
 | Kata Containers | Not tested yet |
 
-[Portability](docs/portability.md) covers what AXE needs from each platform.
+The [deployment guides](https://axe-engine.mintlify.site/deploy/agent-sandbox) cover each platform, and [platform requirements](https://axe-engine.mintlify.site/reference/platform-requirements) list what AXE needs from Linux.
 
 ## Documentation
 
-- [Design](docs/design.md): how AXE works, and what it leaves out on purpose.
-- [Getting started](docs/getting-started.md): replace sandboxd, run the daemon, or embed the engine.
-- [Configuration](docs/configuration.md): every flag, and the `axectl` commands.
-- [Compatibility with sandboxd](docs/compatibility.md): every place AXE behaves differently.
-- [Portability](docs/portability.md): platform requirements and test coverage.
-- [Benchmark](docs/benchmark.md): results against sandboxd, and how they were measured.
-- [Native API](proto/axe/v1/axe.proto): AXE's own gRPC services.
+The full documentation is at [axe-engine.mintlify.site](https://axe-engine.mintlify.site):
+
+- [Quickstart](https://axe-engine.mintlify.site/quickstart): a five-minute session with the daemon and `axectl`.
+- [Architecture](https://axe-engine.mintlify.site/architecture): how the engine, the daemon and the adapters fit together.
+- [Deploy](https://axe-engine.mintlify.site/deploy/agent-sandbox): Kubernetes Agent Sandbox, Agent Substrate, Firecracker, gVisor and plain containers.
+- [Embed in Rust](https://axe-engine.mintlify.site/embed/rust): use the engine as a library.
+- [Reference](https://axe-engine.mintlify.site/reference/axed): flags, CLI, APIs, error codes and sandboxd compatibility.
 
 ## Development
 
 AXE targets Linux. `scripts/dev` runs any command in a Linux container, so development also works on macOS.
 
 ```sh
-scripts/dev cargo test --workspace   # unit and integration tests
-tests/run.sh                         # list the end-to-end suites
+scripts/dev cargo test --workspace
 ```
 
 ## Security

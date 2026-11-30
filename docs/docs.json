@@ -16,15 +16,62 @@
     "groups": [
       {
         "group": "Get started",
-        "pages": ["index", "getting-started"]
+        "pages": [
+          "index",
+          "quickstart",
+          "architecture",
+          "installation"
+        ]
+      },
+      {
+        "group": "Deploy",
+        "pages": [
+          "deploy/agent-sandbox",
+          "deploy/agent-substrate",
+          "deploy/firecracker",
+          "deploy/gvisor",
+          "deploy/containers",
+          "embed/rust",
+          "deploy/security"
+        ]
+      },
+      {
+        "group": "Processes",
+        "pages": [
+          "processes/run",
+          "processes/output",
+          "processes/terminals",
+          "processes/signals",
+          "snapshots"
+        ]
+      },
+      {
+        "group": "Files",
+        "pages": [
+          "files/transfer",
+          "files/watch",
+          "files/confinement"
+        ]
       },
       {
         "group": "Reference",
-        "pages": ["configuration", "compatibility", "portability"]
+        "pages": [
+          "reference/axed",
+          "reference/axectl",
+          "reference/native-api",
+          "reference/agent-sandbox-api",
+          "reference/agent-substrate-api",
+          "reference/errors",
+          "reference/sandboxd-compatibility",
+          "reference/platform-requirements"
+        ]
       },
       {
-        "group": "Internals",
-        "pages": ["design", "benchmark"]
+        "group": "Resources",
+        "pages": [
+          "design",
+          "benchmark"
+        ]
       }
     ]
   },

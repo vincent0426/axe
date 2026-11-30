@@ -1,0 +1,140 @@
+---
+title: "Errors"
+sidebarTitle: "Errors"
+description: "The engine's error variants, how axed maps them to gRPC status codes and REST responses, and the errno translations."
+---
+
+This page lists every error the engine returns, the gRPC code and REST response each becomes, and the errors the daemon adds on top. The mapping lives in [`crates/axed/src/errors.rs`](https://github.com/vincent0426/axe/blob/main/crates/axed/src/errors.rs); the variants in [`crates/axe/src/error.rs`](https://github.com/vincent0426/axe/blob/main/crates/axe/src/error.rs).
+
+## Engine errors
+
+Every fallible engine call returns `axe::Result<T>`, whose error is `axe::Error`. The variant is the category to branch on; the message is for people.
+
+| Variant | Meaning | Examples |
+| --- | --- | --- |
+| `InvalidArgument(String)` | The request is malformed or names the wrong kind of thing. | Empty command; `retain_bytes` above the maximum; invalid signal number; not a directory; FIFO, socket or device; path nested more than 256 levels; more than 40 symlinks; listing past its entry limit; move into itself. |
+| `NotFound(String)` | The process, path or program does not exist. | Unknown process; missing path or parent; command not found. |
+| `PermissionDenied(String)` | Confinement or the kernel refused. | Path leaves the root; archive entry escapes; the kernel refused a signal; program not executable. |
+| `FailedPrecondition(String)` | The request is valid but the state does not allow it. | CPU limit or freeze without cgroups; supervisor shutting down; process still running; no stdin; PTY has no EOF to close; resize without a PTY; create-only path exists; stdin offset past what was accepted. |
+| `Conflict(String)` | Something already exists or is in the way. | Name owned by a running process; destination exists; directory not empty; path exists and is not a directory. |
+| `ResourceExhausted(String)` | A bound was reached. | Running processes hold the whole output budget or process table; archive past its limits. |
+| `Io { context, source }` | An operating-system error with no specific category. Displays as `<context>: <source>`. | `write: No space left on device`. |
+
+## gRPC status codes
+
+Every gRPC API (`axe.v1`, `process.v1`, `watcher.v1`, `ateenv.v1alpha`) maps engine errors the same way. The message is the error's display text.
+
+| Engine error | gRPC code |
+| --- | --- |
+| `InvalidArgument` | `INVALID_ARGUMENT` |
+| `NotFound` | `NOT_FOUND` |
+| `PermissionDenied` | `PERMISSION_DENIED` |
+| `FailedPrecondition` | `FAILED_PRECONDITION` |
+| `Conflict` | `ALREADY_EXISTS` |
+| `ResourceExhausted` | `RESOURCE_EXHAUSTED` |
+| `Io` with `ENOENT` | `NOT_FOUND` |
+| `Io` with `ENOTDIR` | `NOT_FOUND` |
+| `Io` with `EACCES` or `EPERM` | `PERMISSION_DENIED` |
+| Any other `Io` | `INTERNAL` |
+
+<Note>
+  `Conflict` becomes `ALREADY_EXISTS` in gRPC even when nothing "exists" in the usual sense, for example removing a non-empty directory without `recursive`.
+</Note>
+
+## REST responses
+
+The Agent Sandbox REST API returns errors as JSON with `Content-Type: application/json`:
+
+```json
+{"code":"NOT_FOUND","message":"path does not exist under the root"}
+```
+
+| Engine error | HTTP status | `code` | `message` |
+| --- | --- | --- | --- |
+| `InvalidArgument` | 400 | `INVALID_ARGUMENT` | The error's text |
+| `NotFound` | 404 | `NOT_FOUND` | The error's text |
+| `PermissionDenied` | 403 | `PERMISSION_DENIED` | The error's text |
+| `FailedPrecondition` | 412 | `FAILED_PRECONDITION` | The error's text |
+| `Conflict` | 409 | `CONFLICT` | The error's text |
+| `ResourceExhausted` | 413 | `RESOURCE_EXHAUSTED` | The error's text |
+
+`Io` errors map by errno. Several replace the message with a fixed one, so host paths and kernel wording do not leak to clients:
+
+| errno | HTTP status | `code` | `message` |
+| --- | --- | --- | --- |
+| `ENOENT`, `ENOTDIR` | 404 | `NOT_FOUND` | `path does not exist within the sandbox` |
+| `EACCES`, `EPERM`, `EROFS` | 403 | `PERMISSION_DENIED` | `permission denied` |
+| `ENOSPC`, `EDQUOT` | 507 | `RESOURCE_EXHAUSTED` | `no space left in the sandbox filesystem` |
+| `ENAMETOOLONG` | 400 | `INVALID_ARGUMENT` | `path or path component is too long for the sandbox filesystem` |
+| `ELOOP` | 400 | `INVALID_ARGUMENT` | `too many levels of symbolic links` |
+| `EEXIST`, `ENOTEMPTY` | 409 | `CONFLICT` | The error's text |
+| `EISDIR` | 409 | `CONFLICT` | `path is a directory, not a file` |
+| Anything else | 500 | `INTERNAL` | The error's text |
+
+<Note>
+  The gRPC and REST mappings differ for some errnos. `EROFS`, `ENOSPC`, `EDQUOT`, `ENAMETOOLONG`, `ELOOP`, `EEXIST`, `ENOTEMPTY` and `EISDIR` are `INTERNAL` over gRPC but have specific REST statuses.
+</Note>
+
+### Errors the REST layer adds
+
+| Status | `code` or body | When |
+| --- | --- | --- |
+| 400 | `INVALID_ARGUMENT` | A bad query parameter or header, a malformed multipart body, a stalled upload, or a missing `destination`. |
+| 401 | `UNAUTHENTICATED`, `missing or invalid bearer token` | No valid token. Sent with `WWW-Authenticate: Bearer realm="sandboxd"`. |
+| 404 | `NOT_FOUND`, `unknown action; use :move or :copy` | `POST` to a path without `:move` or `:copy`. |
+| 404 | Empty body | An unknown endpoint. |
+| 405 | Plain text `method not allowed`, with `Allow` | An unsupported method. |
+| 304, 412 | Empty body | Conditional `GET` with `If-Modified-Since` or `If-Unmodified-Since`. |
+| 416 | Plain text `invalid range: failed to overlap` | A `Range` that cannot be satisfied. |
+| 503 | `UNAVAILABLE`, `sandboxd is shutting down` | `GET /v1/health` during shutdown. |
+
+## Errors the gRPC layer adds
+
+These do not come from the engine.
+
+| Code | API | When |
+| --- | --- | --- |
+| `UNAUTHENTICATED` | All | No valid token: `missing or invalid bearer token`. |
+| `INVALID_ARGUMENT` | All | Missing required fields, non-positive limits or signals, `ProcessRef` without an id or name, an empty client stream, a `Files.Write` stream that does not start with a header or sends anything after its commit. |
+| `NOT_FOUND` | All | Unknown process id or name. |
+| `ABORTED` | `axe.v1` | `Files.Write` ended without a commit. |
+| `FAILED_PRECONDITION` | `axe.v1` | `Files.Read` on a directory; `Files.Write` commit size mismatch. |
+| `FAILED_PRECONDITION` | `ateenv.v1alpha` | `SignalProcess` on an exited process; `ReadFile` on a directory. |
+| `FAILED_PRECONDITION` | `process.v1` | Any `ResizeTTY` failure: `failed to resize TTY: ...`. |
+| `RESOURCE_EXHAUSTED` | `axe.v1`, `watcher.v1` | 64 watches already running across all APIs. |
+| `RESOURCE_EXHAUSTED` | `process.v1` | `Execute` exceeded its time limit, or its output was truncated. |
+| `INTERNAL` | `axe.v1`, `watcher.v1` | A watch failed after it started: `watch failed: ...`. |
+
+## axectl
+
+`axectl` prints a daemon error as `axectl: <kind>: <message>`, where `<kind>` names the gRPC code (`not found`, `invalid argument`, `permission denied`, `failed precondition`, `already exists`, `unauthenticated`, `unavailable`, `resource exhausted`, or `error`), and exits with 125. See [axectl exit codes](/reference/axectl#exit-codes).
+
+## In Rust
+
+Match on the variant:
+
+```rust
+use std::io::Read;
+
+use axe::fs::{Opened, Root};
+
+fn read_config(root: &Root) -> axe::Result<Option<String>> {
+    let mut file = match root.open("config.toml") {
+        Ok(Opened::File(file, _)) => file,
+        Ok(Opened::Directory(_)) => return Err(axe::Error::InvalidArgument("config.toml is a directory".into())),
+        Err(axe::Error::NotFound(_)) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let mut text = String::new();
+    file.read_to_string(&mut text).map_err(|e| axe::Error::io("read config.toml", e))?;
+    Ok(Some(text))
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let root = Root::new("/tmp/agent-workspace")?;
+    println!("{:?}", read_config(&root)?);
+    Ok(())
+}
+```
+
+`axe::Error::io(context, source)` builds an `Io` error from a `std::io::Error`. `Error` implements `std::error::Error`, so `?` converts it into `Box<dyn std::error::Error>`.

@@ -1,0 +1,98 @@
+---
+title: "Security"
+description: "AXE's security model, bearer tokens, choosing a transport, and how to report a vulnerability."
+---
+
+This page explains what AXE protects against and what it leaves to the sandbox, how to require a token, which transport to use, and how to report a vulnerability.
+
+## Security model
+
+AXE is not an isolation boundary. The sandbox it runs in is: a container, gVisor, Firecracker or Kata. Anything that can reach axed's API can run any command as axed's user, by design. Your job is to make sure only your platform can reach it.
+
+Inside the sandbox, AXE assumes the code it runs is hostile and protects itself and the workspace from that code:
+
+- **Paths stay in the root.** File paths resolve one directory at a time against open handles, so sandboxed code cannot redirect a file operation outside `--root-dir` by swapping in a symlink. See [Confinement](/files/confinement).
+- **Uploads are atomic.** An upload that creates or replaces a file makes it appear only when the upload commits, so nobody reads a half-written file. Appends write to the existing file in place.
+- **Everything is bounded.** Retained output, buffered `Execute` output, the number of processes, client connections and file watches are all capped.
+- **No descriptors leak.** At startup axed marks every inherited descriptor close-on-exec. Processes it starts inherit only standard input, output and error.
+- **Untrusted input cannot crash the daemon.** axed is often PID 1, so a crash ends the sandbox. Deep directory trees, odd file times and files swapped for FIFOs are handled as input, not panics.
+- **Slow clients are cut off.** A gRPC connection must complete its HTTP/2 handshake within 10 seconds. REST connections idle, stuck writing or stalled mid-upload for `--http-idle-timeout` (default `60s`) are closed.
+
+[Design](/design) has the details.
+
+## Tokens
+
+Without a token, anyone who can reach a TCP port can run commands. axed logs a warning at startup when a TCP listener is open with no token.
+
+Configure one of these two flags. They are mutually exclusive.
+
+<ParamField path="--auth-token-file" type="path">
+  File holding the bearer token, for example a mounted Kubernetes Secret. Surrounding whitespace is trimmed. An empty file is an error.
+</ParamField>
+
+<ParamField path="--auth-token-sha256" type="hex">
+  The hex SHA-256 of the token, so the token itself never appears on the command line.
+</ParamField>
+
+Either way, axed keeps only the SHA-256 digest in memory and compares in constant time. To compute the digest of a token file:
+
+```sh
+printf %s "$(cat token)" | sha256sum
+```
+
+Clients send the token in either header, on gRPC and REST alike:
+
+```text
+Authorization: Bearer <token>
+X-Sandboxd-Token: <token>
+```
+
+With `axectl`, set `AXE_TOKEN` or pass `--token`.
+
+### Which endpoints require it
+
+| Endpoint | Token required when configured |
+| --- | --- |
+| TCP listeners, including the default gRPC port 9090 | Always. `?auth=none` is rejected on TCP. |
+| Unix socket, vsock and `fd://` listeners | Yes, unless the listener has `?auth=none` |
+| REST API on `--rest-port` | Every request except `GET /v1/health` |
+| gRPC server reflection | Yes, on the same terms as the listener's other services. It lists only the services axed serves. |
+
+`GET /v1/health` stays open so readiness and wakeup probes work without the token. The native `System.Health` RPC does require it.
+
+## Transports
+
+axed serves the same gRPC services on every `--listen` endpoint. Repeat `--listen` to serve several at once. Passing any `--listen` replaces the default listener on `tcp://LISTEN_HOST:GRPC_PORT`; add it back explicitly if you still want it.
+
+| Transport | URI | Use it when |
+| --- | --- | --- |
+| TCP | `tcp://0.0.0.0:9090` | Clients reach the sandbox over the network: containers, pods, gVisor, networked microVMs. Always use a token. |
+| Unix socket | `unix:///run/axe.sock` | A supervisor in the same environment, or a socket bind-mounted to the host. File permissions on the socket control access. |
+| vsock | `vsock://any:1024` | A microVM without guest networking, such as Firecracker or Kata. Only the VMM can reach it. |
+| Inherited descriptor | `fd://3` | systemd socket activation, or a socket your init already bound. |
+
+Append `?auth=none` to a Unix, vsock or fd listener when the channel itself is the trust boundary, for example vsock that only the host's VMM can reach:
+
+```sh
+axed --listen 'vsock://any:1024?auth=none' --agent-sandbox=false
+```
+
+The REST API is separate. With `--agent-sandbox` (the default), it always listens on TCP at `--listen-host` and `--rest-port`. Turn it off with `--agent-sandbox=false` if you do not need it, or bind it to loopback with `--listen-host 127.0.0.1`, which also moves the default gRPC listener to loopback.
+
+## No TLS
+
+axed does not terminate TLS. Put one of these in front of it:
+
+- pod isolation plus a Kubernetes NetworkPolicy that admits only your control plane,
+- a service mesh that provides mutual TLS,
+- vsock or a Unix socket, which never leave the machine.
+
+Treat the token as a second layer on top of network isolation, not a replacement for it: without TLS it crosses the network in clear text.
+
+## /v1/metadata
+
+`GET /v1/metadata` on the REST port returns axed's environment variables whose names start with `--metadata-env-prefix` (default `SANDBOX_`; an empty prefix also means `SANDBOX_`). It leaves out any variable whose name contains `TOKEN`, `SECRET`, `PASSWORD`, `PASSWD`, `CRED`, `KEY`, `AUTH`, `BEARER`, `PRIVATE` or `CERT`, in any case. It requires the token when one is configured. The name filter is a safety net, not a guarantee: do not put secrets in variables that match the prefix.
+
+## Report a vulnerability
+
+Report vulnerabilities privately through [GitHub's security advisories](https://github.com/vincent0426/axe/security/advisories/new). Do not open a public issue. Include what you found, how to reproduce it, and the version or commit you tested. You will get a reply within a week. See [SECURITY.md](https://github.com/vincent0426/axe/blob/main/SECURITY.md).

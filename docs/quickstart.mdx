@@ -1,0 +1,140 @@
+---
+title: "Quickstart"
+description: "Start axed in Docker, run a long job, disconnect, replay its output from an offset, and open a shell."
+---
+
+In about five minutes you will start axed with a token, run a job that keeps running after you disconnect, replay its output from a byte offset, and open an interactive shell. Everything runs in Docker, so it works on Linux and macOS.
+
+You need Docker, `git` and `openssl`.
+
+<Steps>
+  <Step title="Build the image">
+    Clone the repository and build the default image. It holds both binaries: the `axed` daemon and the `axectl` CLI.
+
+    ```sh
+    git clone https://github.com/vincent0426/axe.git
+    cd axe
+    docker build -t axe .
+    ```
+  </Step>
+
+  <Step title="Start axed with a token">
+    Create a Docker network and a random token, then start axed with the token mounted as a file.
+
+    ```sh
+    docker network create axe
+    echo -n "$(openssl rand -hex 16)" > token
+    docker run -d --name axed --network axe -v "$PWD/token:/run/token:ro" \
+      axe --auth-token-file /run/token
+    ```
+
+    axed serves its native API on port 9090. It logs `cgroups unavailable; using process groups and rlimits`, which is expected in a container without a delegated cgroup. See [Containers and hosts](/deploy/containers) if you want cgroups.
+  </Step>
+
+  <Step title="Define the axectl wrapper">
+    Run `axectl` in a container on the same network. This shell function passes the address and token for you.
+
+    ```sh
+    axectl() {
+      docker run --rm -it --detach-keys=ctrl-] --network axe --entrypoint axectl \
+        -e AXE_ADDR=axed:9090 -e AXE_TOKEN="$(cat token)" axe "$@"
+    }
+    axectl info
+    ```
+
+    `axectl info` prints the daemon's version, instance id, and limits. In a script or CI job with no terminal, use `-i` instead of `-it`.
+
+    <Tip>
+      On Linux you can run `axectl` on the host instead. Start axed with `-p 9090:9090` added to `docker run` so the port is published, copy `axectl` out of the image with `docker create` and `docker cp` (see [Installation](/installation#the-static-binaries)), and set `AXE_ADDR=127.0.0.1:9090` and `AXE_TOKEN="$(cat token)"`.
+    </Tip>
+  </Step>
+
+  <Step title="Start a long job">
+    `axectl run` starts a detached process and prints its id. The process keeps running after `axectl` exits.
+
+    ```sh
+    axectl run --name build -- sh -c 'for i in $(seq 1 300); do echo step $i; sleep 1; done'
+    ```
+
+    You have now disconnected: the client is gone, and the job is still running inside the sandbox.
+  </Step>
+
+  <Step title="Check on it">
+    List processes. The `OUTPUT` column is the number of bytes the process has written so far.
+
+    ```sh
+    axectl ps
+    ```
+
+    ```text
+    ID                                NAME         PID      STATE      EXIT     OUTPUT  COMMAND
+    3488d52e997f479ea52172b7bef35c29  build        19       running    -            35  sh -c for i in $(seq 1 300); do echo step $i; sleep 1; done
+    ```
+
+    Print everything retained so far with `axectl logs build`.
+  </Step>
+
+  <Step title="Replay from an offset">
+    Pass the byte count you noted back with `--from` to get only what came after it. This is how a client that reconnects picks up where it left off.
+
+    ```sh
+    axectl logs --from 35 build
+    ```
+
+    axed keeps the newest 1 MiB of output per process by default (`--retain`). If the bytes you ask for were already evicted, you get the rest along with a note of how many bytes were dropped. See [Output and replay](/processes/output).
+  </Step>
+
+  <Step title="Follow live output">
+    Add `-f` to keep following. Ctrl-C stops following, not the process.
+
+    ```sh
+    axectl logs -f build
+    ```
+  </Step>
+
+  <Step title="Open a shell">
+    Start a shell with a terminal (`-t`) and attach to it (`-a`). Ctrl-P Ctrl-Q detaches and leaves it running.
+
+    ```sh
+    axectl run -t -a --name shell -- bash
+    ```
+
+    Reattach later with `axectl attach -i shell`. Docker claims Ctrl-P Ctrl-Q for itself, which is why the wrapper sets `--detach-keys`. See [Terminals](/processes/terminals).
+  </Step>
+
+  <Step title="Kill the job and read its exit code">
+    `axectl kill` sends SIGTERM to the process group. `axectl wait` exits with the process's exit code.
+
+    ```sh
+    axectl kill build
+    axectl wait build; echo $?
+    ```
+
+    It prints `143`: a process killed by a signal reports 128 plus the signal number, and SIGTERM is 15. Remove the finished record with `axectl rm build`.
+  </Step>
+
+  <Step title="Clean up">
+    ```sh
+    docker rm -f axed
+    docker network rm axe
+    rm token
+    ```
+  </Step>
+</Steps>
+
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="Architecture" icon="sitemap" href="/architecture">
+    How axed, the adapters and the engine fit together.
+  </Card>
+  <Card title="Replace sandboxd" icon="arrow-right-arrow-left" href="/deploy/agent-sandbox">
+    Run AXE in Kubernetes Agent Sandbox.
+  </Card>
+  <Card title="Run processes" icon="play" href="/processes/run">
+    Names, labels, limits, timeouts and attached runs.
+  </Card>
+  <Card title="axectl reference" icon="terminal" href="/reference/axectl">
+    Every command and flag.
+  </Card>
+</CardGroup>
