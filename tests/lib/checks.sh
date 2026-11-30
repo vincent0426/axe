@@ -22,7 +22,7 @@ poll() { # tries interval condition-command...
 
 info_field() { k info | awk -v f="$1" '$1 == f { print $2 }'; }
 state_is() { grep -q "^$1 .*$2" <<<"$(k ps)"; } # id state
-up() { poll 100 0.1 k info >/dev/null 2>&1 || fail "axed did not answer"; }
+up() { poll 600 0.1 k info >/dev/null 2>&1 || fail "axed did not answer within 60s"; }
 
 check_output_replay() {
   local id

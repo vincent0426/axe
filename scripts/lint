@@ -25,9 +25,9 @@ for f in $(git -C "$repo" ls-files --cached --others --exclude-standard scripts 
   esac
 done
 # Excluded: SC2016 (single-quoted scripts for sh -c and docker exec are the
-# point), SC2119 and SC2329 (functions called with no arguments, or only
-# through trap, poll or check).
-(cd "$repo" && shellcheck -x -e SC2016,SC2119,SC2329 "${scripts[@]}")
+# point), and SC2119, SC2317 and SC2329 (functions called with no arguments,
+# or only through trap, poll or check).
+(cd "$repo" && shellcheck -x -e SC2016,SC2119,SC2317,SC2329 "${scripts[@]}")
 for f in "${scripts[@]}"; do
   if head -1 "$repo/$f" | grep -q '^#!' && ! grep -q '^shopt -s inherit_errexit$' "$repo/$f"; then
     echo "$f: missing shopt -s inherit_errexit" >&2; exit 1

@@ -22,7 +22,7 @@ cache="$repo/tests/.cache/firecracker"
 work="$(mktemp -d "${TMPDIR:-/tmp}/axe-fc.XXXXXX")"
 mkdir -p "$cache"
 
-[ -r /dev/kvm ] && [ -w /dev/kvm ] || { echo "needs read-write /dev/kvm" >&2; exit 2; }
+if [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then echo "needs read-write /dev/kvm" >&2; exit 2; fi
 
 version="${FIRECRACKER_VERSION:-$FIRECRACKER_VERSION_PINNED}"
 fc="$cache/firecracker-$version-$arch"
@@ -98,7 +98,7 @@ echo "==> processes, PTYs, limits and tree kill inside the microVM"
 [ "$(info_field pid1)" = true ] || fail "axed is not PID 1"
 echo "guest cgroup controllers: $(k exec -- cat /sys/fs/cgroup/cgroup.subtree_control)"
 cg="$(info_field cgroup)"
-[ -n "$cg" ] && [ "$cg" != - ] || fail "axed did not take the guest's cgroup v2 hierarchy"
+if [ -z "$cg" ] || [ "$cg" = - ]; then fail "axed did not take the guest's cgroup v2 hierarchy"; fi
 check_output_replay
 check_pty
 id=$(k run --memory 33554432 -- sh -c 'x=$(yes | head -c 200000000); echo survived')
@@ -116,8 +116,10 @@ sleep "$freeze"
 boot "$work/api2"
 api "$work/api2" PUT snapshot/load "{\"snapshot_path\":\"$work/snap\",\"mem_backend\":{\"backend_type\":\"File\",\"backend_path\":\"$work/mem\"},\"resume_vm\":true}"
 up
-snapshot_verify "$freeze"
+# Firecracker freezes the guest's clocks, so nothing reveals the resume until
+# the host reports it.
 resumed=$(k resumed)
 echo "after axectl resumed: $resumed"
 [ "$(echo "$resumed" | awk '{print $2}' | tr -d ,)" -ge 1 ] || fail "resume not recorded"
+snapshot_verify "$freeze"
 echo PASS
