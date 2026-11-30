@@ -116,7 +116,7 @@ sandboxd is still faster at uploads. [The benchmark write-up](docs/benchmark.md)
 - [Configuration](docs/configuration.md): every flag, and the `axectl` commands.
 - [Compatibility with sandboxd](docs/compatibility.md): every place AXE behaves differently.
 - [Portability](docs/portability.md): platform requirements and test coverage.
-- [Benchmark](docs/benchmark.md): method, results and the experiments behind them.
+- [Benchmark](docs/benchmark.md): results against sandboxd, and how they were measured.
 - [Native API](proto/axe/v1/axe.proto): AXE's own gRPC services.
 
 ## Development
