@@ -34,7 +34,7 @@ AXE is one implementation of that component that any platform can use. It keeps 
 - **Processes outlive their clients.** A client that reconnects, for example after a snapshot restore, picks up output from the last byte it saw.
 - **Snapshot-aware.** AXE detects a suspend when the platform's clocks show the gap, as under gVisor, and the platform can report a restore with `axectl resumed` where they do not, as on Firecracker. Timeouts count only running time, so a sandbox paused for an hour does not wake up and kill its jobs.
 - **Safe with untrusted code.** File paths cannot be redirected outside the workspace, new and replaced files appear only when their upload completes, and memory, processes and connections are all capped.
-- **Small.** About 5 MiB of memory at idle, a sixth of sandboxd's, and a 6 MB static binary.
+- **Small.** About 5 MiB of memory at idle, under a sixth of sandboxd's, and a 6 MB static binary.
 
 ## Quickstart
 
@@ -97,7 +97,7 @@ Compared with sandboxd, both built for production and run on the same machine:
 | 64 MiB download | 12.8 ms | 12.8 ms |
 | 64 MiB upload | 39.7 ms | 28.8 ms |
 
-sandboxd is faster at uploads. [The benchmark write-up](docs/benchmark.md) explains how these were measured and why.
+sandboxd is faster at uploads. [The benchmark write-up](https://axe-engine.mintlify.site/benchmark) explains how these were measured and why.
 
 ## Platform support
 

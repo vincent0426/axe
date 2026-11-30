@@ -268,8 +268,10 @@ axectl resumed [--no-entropy]
 ```
 
 <ParamField path="--no-entropy" type="flag">
-  Skip the entropy. axed needs `CAP_SYS_ADMIN` to add it, and `CAP_SYS_TIME` to step the clock.
+  Skip the entropy step.
 </ParamField>
+
+axed records the resume first, then steps its wall clock if it is more than 50 ms off (needs `CAP_SYS_TIME`), then adds the entropy (needs `CAP_SYS_ADMIN`). It stops at the first step that fails; the resume stays recorded. `--no-entropy` skips only the last step, so without `CAP_SYS_TIME` the command still fails when the clock is off.
 
 Uses `System.Configure` with `resumed: true`. See [Snapshots](/snapshots).
 

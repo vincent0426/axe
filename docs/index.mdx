@@ -12,7 +12,7 @@ Every sandbox platform for AI agents runs a daemon inside the sandbox: E2B has `
 AXE implements that core as a standalone daemon and library:
 
 - **Processes outlive their clients.** A client that reconnects, for example after a snapshot restore, picks up output from the last byte it saw.
-- **Snapshot-aware.** AXE detects a suspend when the platform's clocks show the gap, as under gVisor. Where they do not, as on Firecracker, the platform reports the restore with `System.Configure`. Timeouts count only running time, so a sandbox paused for an hour does not wake up and kill its jobs.
+- **Snapshot-aware.** AXE detects a suspend when the platform's clocks show the gap, as under gVisor. Where they do not, as on Firecracker, the platform reports the restore with `System.Configure` (`axectl resumed`). Timeouts count only running time, so a sandbox paused for an hour does not wake up and kill its jobs.
 - **Safe with untrusted code.** File paths cannot be redirected outside the workspace, new and replaced files appear only when their upload completes, and memory, processes and connections are all capped.
 - **Drop-in for existing protocols.** axed serves the Kubernetes Agent Sandbox and Agent Substrate APIs, so their existing clients work unchanged.
 - **Small.** About 5 MiB of memory at idle and a 6 MB static binary. See the [benchmark](/benchmark).

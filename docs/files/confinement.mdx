@@ -61,6 +61,8 @@ Operations treat the last component differently:
 
 REST paths come from the URL, so `/v1/files/etc/passwd` names `etc/passwd` under the root. An absolute `destination` for `:move` or `:copy`, such as `/etc/moved.txt`, lands at `/workspace/etc/moved.txt`. This follows sandboxd's convention.
 
+Watches follow the file rules of their API: the native `Files.Watch` refuses an absolute path outside the root, and the Agent Sandbox `WatchDir` takes it relative to the root, like the REST API.
+
 ## Depth limit
 
 Resolution holds a descriptor for each directory level, so a very deep path could use up the descriptors other operations need. axed refuses paths more than 256 directories deep. Writes that create parents stop at the same depth.

@@ -85,7 +85,7 @@ Everything else in the templates stays as it is: `runAsNonRoot`, `allowPrivilege
 
 ## Flags
 
-axed accepts sandboxd's command line as Go parses it: every sandboxd flag with the same defaults, single-dash flags such as `-root-dir`, Go durations such as `1.5s`, and controller-runtime's `--zap-*` logging flags. Existing `command` and `args` work unchanged.
+axed accepts sandboxd's command line as Go parses it: every sandboxd flag with the same defaults except `--stream-chunk-size` (see [compatibility](/reference/sandboxd-compatibility)), single-dash flags such as `-root-dir`, Go durations such as `1.5s`, and controller-runtime's `--zap-*` logging flags. Existing `command` and `args` work unchanged.
 
 axed also has its own flags, such as `--retain`, `--output-budget` and `--cgroups`. See the [axed reference](/reference/axed) for all of them, and [sandboxd compatibility](/reference/sandboxd-compatibility) for every place axed intentionally behaves differently.
 

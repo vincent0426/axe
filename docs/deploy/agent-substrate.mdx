@@ -21,8 +21,8 @@ Start axed with two flags:
 axed --agent-substrate --on-sigterm=stay
 ```
 
-<ParamField path="--agent-substrate" type="bool" default="false">
-  Serve Agent Substrate's guest API, `ateenv.v1alpha` (its `ProcessService` and `FileSystemService`), on every listener, next to AXE's native API.
+<ParamField path="--agent-substrate" type="switch" default="off">
+  Takes no value. Serve Agent Substrate's guest API, `ateenv.v1alpha` (its `ProcessService` and `FileSystemService`), on every listener, next to AXE's native API.
 </ParamField>
 
 <ParamField path="--on-sigterm" type="shutdown | stay" default="shutdown">

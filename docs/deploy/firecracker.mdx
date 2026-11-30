@@ -104,7 +104,7 @@ After restore, detached processes are still running and their output replays int
 
 ### Call axectl resumed after every restore
 
-Firecracker freezes the guest clocks across the snapshot, so timeouts stay correct without help, but the clocks do not show the gap: axed may not detect the resume on its own, and the guest's wall clock falls behind. After every restore, report the restore with `System.Configure`:
+Firecracker freezes the guest clocks across the snapshot, so timeouts stay correct without help, but the clocks do not show the gap, so axed does not detect the resume on its own, and the guest's wall clock falls behind. After every restore, report the restore with `System.Configure`:
 
 ```sh
 axectl resumed
