@@ -16,7 +16,6 @@ For anything larger than a small fix, open an issue first so we can agree on the
 | `crates/axe-proto` | Generated code for everything in `proto/`. |
 | `proto/` | `axe/v1` is AXE's own API. `process`, `watcher` and `ateenv` are copied unchanged from upstream; never edit them. |
 | `tests/` | End-to-end suites, run with `tests/run.sh <suite>`. |
-| `bench/` | The benchmark against sandboxd. |
 | `docs/` | The documentation site (Mintlify). `docs.json` defines its navigation. |
 
 Read these before changing how something works:
@@ -65,7 +64,7 @@ The workspace denies `clippy::unwrap_used`, `clippy::expect_used` and the method
 | Cgroup tests | `AXE_DEV_DOCKER_ARGS="--privileged --cgroupns=private" scripts/dev cargo test --workspace` | Docker that can run a privileged container. On a Linux host, a writable delegated cgroup v2 subtree works too. |
 | Fault and load scenarios | `AXE_DEV_DOCKER_ARGS="--privileged --cgroupns=private" scripts/dev cargo test -p axed --test stress --locked -- --ignored --test-threads=1` | The same as the cgroup tests. Ignored by default because they are slow. |
 | End-to-end suites | `tests/run.sh <suite>` | See below. Run `tests/run.sh` with no argument to list the suites. |
-| Lint | `scripts/lint` | `shellcheck`, `go`, `python3` and `npm` on the host. Checks shell scripts, the benchmark, the conformance suites and the toolchain pin. |
+| Lint | `scripts/lint` | `shellcheck`, `go`, `python3` and `npm` on the host. Checks shell scripts, the conformance suites and the toolchain pin. |
 
 On a cold cache, the first build takes several minutes; later runs reuse the target volume. CI's timeouts give an upper bound: 60 minutes for the Rust tests and stress scenarios together, 45 minutes per conformance suite.
 

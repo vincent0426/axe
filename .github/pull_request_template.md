@@ -10,7 +10,7 @@ CI runs only when the owner starts it, so paste results here. -->
 - [ ] `cargo fmt --all --check`
 - [ ] `cargo clippy --workspace --all-targets --locked -- -D warnings`
 - [ ] `cargo test --workspace --locked` (with `AXE_DEV_DOCKER_ARGS="--privileged --cgroupns=private"` if it touches cgroups)
-- [ ] `scripts/lint` (if it touches shell scripts, workflows, bench or tests)
+- [ ] `scripts/lint` (if it touches shell scripts, workflows or tests)
 - [ ] `tests/run.sh` suites (if it changes wire behavior): go, python, substrate, go-sandboxd, python-sandboxd
 
 ## Docs

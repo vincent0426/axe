@@ -1,5 +1,4 @@
 target/
-bench/.build/
 tests/.cache/
 __pycache__/
 .claude/

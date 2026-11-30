@@ -1,6 +1,6 @@
 # shellcheck shell=bash
 # Pinned upstream sources and verified downloads, shared by the end-to-end
-# suites and the benchmark. Sourcing this also sources tests/pins.sh.
+# suites. Sourcing this also sources tests/pins.sh.
 
 # shellcheck source=tests/pins.sh
 . "$(dirname "${BASH_SOURCE[0]}")/../pins.sh"

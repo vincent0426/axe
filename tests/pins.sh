@@ -1,6 +1,6 @@
 # shellcheck shell=bash
 # shellcheck disable=SC2034 # read by the scripts that source this file
-# Every upstream pin used by the end-to-end suites and the benchmark. Commits
+# Every upstream pin used by the end-to-end suites. Commits
 # are full SHAs. Downloads are checked against the digests here before they
 # enter tests/.cache; overriding a version that has no digest here fails
 # unless AXE_ALLOW_UNPINNED=1 (see pinned_digest in tests/lib/upstream.sh).

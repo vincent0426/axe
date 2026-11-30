@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Checks everything outside the Rust workspace: shell scripts, the benchmark's
-# Go and Python code, the conformance suites, and that every build uses the
-# toolchain pinned in rust-toolchain.toml. Needs shellcheck, go, python3 and
+# Checks everything outside the Rust workspace: shell scripts, the conformance
+# suites, and that every build uses the toolchain pinned in
+# rust-toolchain.toml. Needs shellcheck, go, python3 and
 # npm on the host. CI runs it as the lint job.
 set -euo pipefail
 shopt -s inherit_errexit
@@ -19,7 +19,7 @@ grep -q "^FROM rust:$rust-alpine AS build\$" "$repo/Dockerfile" \
 
 step "shellcheck"
 scripts=()
-for f in $(git -C "$repo" ls-files --cached --others --exclude-standard scripts tests bench); do
+for f in $(git -C "$repo" ls-files --cached --others --exclude-standard scripts tests); do
   case "$(head -1 "$repo/$f")" in
     '#!/usr/bin/env bash'|'# shellcheck shell=bash') scripts+=("$f") ;;
   esac
@@ -37,11 +37,8 @@ done
 step "shell helpers"
 bash "$repo/tests/lib/test.sh"
 
-step "bench: go vet, go test, python"
-(cd "$repo/bench/loadgen" && GOOS=linux go vet . && GOOS=linux go build -o /dev/null .)
-if [ "$(uname -s)" = Linux ]; then (cd "$repo/bench/loadgen" && go test .); fi
-python3 -m py_compile "$repo"/bench/*.py "$repo/tests/agent-sandbox/test_axe_conformance.py" "$repo/tests/firecracker/vsock_proxy.py"
-python3 -m unittest "$repo/bench/test_bench.py"
+step "python"
+python3 -m py_compile "$repo/tests/agent-sandbox/test_axe_conformance.py" "$repo/tests/firecracker/vsock_proxy.py"
 
 step "Go conformance suite: go vet against the pinned SDK"
 export_pinned "$AGENT_SANDBOX_URL" "$AGENT_SANDBOX_COMMIT" "$work/agent-sandbox"

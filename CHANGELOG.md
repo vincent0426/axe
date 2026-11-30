@@ -27,6 +27,6 @@ The first public release. Nothing has been tagged yet; this section lists what t
 - `axectl`, the command-line client: `run`, `exec`, `attach`, `logs`, `ps`, `kill`, `wait`, `rm`, `watch`, `freeze`, `resumed` and `info`.
 - A Dockerfile with two targets: a default image laid out like sandboxd's runtime image, and a `static` image holding the statically linked musl binaries.
 - End-to-end suites (`tests/run.sh`) for the Agent Sandbox Go and Python SDKs, upstream's templates on kind, Agent Substrate's guest tests, gVisor with checkpoint and restore, and Firecracker with snapshot and restore.
-- A benchmark against sandboxd (`bench/`) and documentation at [axe-engine.mintlify.site](https://axe-engine.mintlify.site).
+- Documentation at [axe-engine.mintlify.site](https://axe-engine.mintlify.site), with benchmark results against sandboxd.
 
 [Unreleased]: https://github.com/vincent0426/axe/commits/main

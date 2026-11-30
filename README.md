@@ -100,7 +100,7 @@ Compared with sandboxd, both built for production and run on the same machine:
 | 64 MiB download | 13.2 ms | 12.4 ms |
 | 64 MiB upload | 53.4 ms | 54.9 ms |
 
-File transfers are about even. [The benchmark write-up](https://axe-engine.mintlify.site/benchmark) explains how these were measured and why.
+File transfers are about even. [Full results](https://axe-engine.mintlify.site/benchmark).
 
 ## Platform support
 
