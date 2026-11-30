@@ -39,7 +39,7 @@ inside() { docker exec "$c" bash -c "$1"; }
 k() { docker exec "$c" /gv/runsc --platform=systrap --network=none --ignore-cgroups --root=/run/runsc exec axe /usr/local/bin/axectl "$@"; }
 on_fail() {
   echo "--- runsc run / restore logs ---"
-  inside 'ls -l /tmp /bundle/rootfs/usr/local/bin; tail -50 /tmp/run.log /tmp/restore.log; r list 2>&1' || true
+  inside 'ls -l /tmp /bundle/rootfs/usr/local/bin; tail -n 50 /tmp/run.log /tmp/restore.log; r list 2>&1' || true
 }
 
 inside 'printf "#!/bin/sh\nexec /gv/runsc --platform=systrap --network=none --ignore-cgroups --root=/run/runsc \"\$@\"\n" > /usr/local/bin/r
