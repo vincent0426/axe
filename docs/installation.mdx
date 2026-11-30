@@ -3,12 +3,23 @@ title: "Installation"
 description: "Build the default image, copy the static binaries into your own image or rootfs, or build from source."
 ---
 
-This page shows the ways to get `axed` and `axectl`: the default image, the static binaries for your own image or microVM rootfs, and a source build. The repository does not publish prebuilt images, so each path starts from a checkout.
+This page shows the ways to get `axed` and `axectl`: the default image, the static binaries for your own image or microVM rootfs, and a source build. No version has been released yet, so today each path starts from a checkout.
 
 ```sh
 git clone https://github.com/vincent0426/axe.git
 cd axe
 ```
+
+## Prebuilt images
+
+Starting with the first tagged version, each release publishes images to the GitHub Container Registry and attaches static binaries to its [GitHub release](https://github.com/vincent0426/axe/releases). None exist yet. Until then, build from a checkout as shown below.
+
+| Image | Contents |
+| --- | --- |
+| `ghcr.io/vincent0426/axe:X.Y.Z` | The [default image](#the-default-image). Also tagged `X.Y` and `latest`. |
+| `ghcr.io/vincent0426/axe:X.Y.Z-static` | The [static binaries](#the-static-binaries) alone. |
+
+Both are built for `linux/amd64` and `linux/arm64`. Each release also attaches `axed` and `axectl` as static musl archives for `x86_64` and `aarch64`, a `SHA256SUMS` file and an SPDX SBOM. Each release signs its images and checksums with Sigstore keyless signing and records build provenance.
 
 ## The default image
 
