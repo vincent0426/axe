@@ -9,7 +9,7 @@
 
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
-[Quickstart](#quickstart) · [Getting started](docs/getting-started.md) · [Design](docs/design.md) · [Configuration](docs/configuration.md) · [Benchmark](docs/benchmark.md) · [Security](SECURITY.md)
+[Documentation](https://axe-engine.mintlify.site) · [Quickstart](#quickstart) · [Getting started](docs/getting-started.md) · [Design](docs/design.md) · [Configuration](docs/configuration.md) · [Benchmark](docs/benchmark.md) · [Security](SECURITY.md)
 
 </div>
 
