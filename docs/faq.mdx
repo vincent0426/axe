@@ -10,7 +10,7 @@ They are the same kind of component: the daemon inside a sandbox that runs comma
 AXE implements the core they share once, as an engine library and a daemon, `axed`, that any platform can adopt.
 
 - **sandboxd.** axed is a drop-in replacement. It serves sandboxd's gRPC and REST APIs and accepts its command line unchanged, and the official Go, Python and TypeScript SDKs work unmodified. [Compatibility with sandboxd](/reference/sandboxd-compatibility) lists every intended difference.
-- **Agent Substrate's guest.** With `--agent-substrate`, axed serves the `ateenv.v1alpha` guest API in place of `ate-env-guest`. Agent Substrate's own guest tests pass against it, except three that configure server-side policies axed does not have. See [Agent Substrate](/deploy/agent-substrate).
+- **Agent Substrate's guest.** With `--agent-substrate`, axed serves the `ateenv.v1alpha` guest API in place of `ate-env-guest`. Agent Substrate's own guest tests pass against it, except one that configures a log size cap axed does not have. See [Agent Substrate](/deploy/agent-substrate).
 - **envd.** AXE does not speak envd's protocol. A platform that wants AXE in its place would need an adapter for it.
 
 Beyond those protocols, axed serves its own API, [`axe.v1`](/reference/native-api), which adds what the others lack: processes that outlive their clients, replay from any byte offset, idempotent starts, and suspend and restore that do not break timeouts.

@@ -89,7 +89,7 @@ As PID 1, axed's exit ends the sandbox, so it should be the last process the ker
 
 - **Children are preferred victims.** Each process sets its own `oom_score_adj` to `--child-oom-score-adj` (default `500`) before it execs, so its whole tree inherits it. Raising the value needs no privilege.
 - **axed lowers its own score** to `-900` when it has `CAP_SYS_RESOURCE`, unless the platform already set it lower. Without the capability it keeps the score it started with.
-- **axed reserves memory in its cgroup.** With cgroups and the memory controller, axed sets `memory.min` to 16 MiB on its own leaf, so reclaim takes the supervised trees' memory first. The kernel honours it only as far as the cgroups above axed's also protect memory.
+- **axed reserves memory in its cgroup.** With cgroups and the memory controller, axed sets `memory.min` to 16 MiB on its own leaf, so reclaim takes the supervised trees' memory first. The kernel honors it only as far as the cgroups above axed's also protect memory.
 
 Per-process memory limits (`Limits.memory_bytes`, or `--default-memory` and `--max-memory` for every process) keep one tree from using up the sandbox in the first place. With cgroups, a tree that exceeds its limit is killed whole and its exit reports `OOM_KILLED`.
 

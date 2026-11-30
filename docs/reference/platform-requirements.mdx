@@ -19,7 +19,7 @@ AXE builds for Linux on x86_64 and aarch64 only. The `axe` crate refuses to comp
 | `PR_SET_CHILD_SUBREAPER` | Collecting orphans when not PID 1 | Whoever is PID 1 reaps orphans |
 | `openat` with `O_PATH`, `O_NOFOLLOW` | Race-free path resolution | Required |
 | `O_TMPFILE` and `linkat` through `/proc/self/fd` | Invisible, crash-safe uploads | Falls back to a named `.axe-tmp-*` file |
-| `pidfd_open`, `pidfd_send_signal` | Signalling a leader without pid-reuse races | Falls back to `kill` |
+| `pidfd_open`, `pidfd_send_signal` | Signaling a leader without pid-reuse races | Falls back to `kill` |
 | inotify | Directory watching | Watch calls fail; everything else works |
 | PTYs (`/dev/ptmx`) | Terminal sessions | Terminal sessions fail |
 | cgroup v2, delegated and writable | Whole-tree kill, hard limits, OOM detection, freeze | Process groups and rlimits; no CPU limits or freeze |
@@ -72,7 +72,7 @@ It enables the `cpu`, `memory` and `pids` controllers that the cgroup offers, on
 | Running a process as another user (`Spec.user`) | `CAP_SETUID` and `CAP_SETGID`, or running as root |
 | Taking over a cgroup | Write access to the cgroup subtree |
 
-Without them, the call fails and the rest of the daemon is unaffected. `axectl resumed --no-entropy` skips the entropy.
+Without them, the call fails and the rest of the daemon is unaffected. Entropy is the exception: without `CAP_SYS_ADMIN`, axed drops the bytes and `System.Configure` still succeeds. `axectl resumed --no-entropy` skips the entropy.
 
 ## Limits axed applies to itself
 

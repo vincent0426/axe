@@ -18,7 +18,7 @@ The protos are copied unchanged from upstream: [`proto/process/v1/process.proto`
 
 ## Authentication
 
-With `--auth-token-file` or `--auth-token-sha256` set, every request needs the token except `GET /v1/health`. Send either header (as gRPC metadata on gRPC calls):
+With `--auth-token-file` or `--auth-token-sha256` set, every request needs the token except `GET /v1/health` and `GET /readyz`. Send either header (as gRPC metadata on gRPC calls):
 
 ```http
 Authorization: Bearer <token>
