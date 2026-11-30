@@ -309,7 +309,7 @@ Delivers any signal number to the process group, or to the leader alone.
 | `signal` | int32 | Signal number. Must be positive; an invalid number fails with `INVALID_ARGUMENT`. |
 | `leader_only` | bool | Signal only the leader, through its pidfd when the kernel supports it. By default axed signals the whole process group, or the leader if the group is gone. |
 
-Signalling a process whose leader has exited succeeds and does nothing, even while axed is still collecting its output. A kernel refusal fails with `PERMISSION_DENIED`.
+Signaling a process whose leader has exited succeeds and does nothing, even while axed is still collecting its output. A kernel refusal fails with `PERMISSION_DENIED`.
 
 ### Resize
 
