@@ -10,6 +10,7 @@
 #   tests/run.sh kind <upstream checkout> <kind cluster> [sides...]
 # sides default to "sandboxd axed".
 set -euo pipefail
+[ $# -ge 2 ] || { echo "usage: tests/run.sh kind <upstream checkout> <kind cluster> [sides...]" >&2; exit 2; }
 here="$(cd "$(dirname "$0")" && pwd)"
 repo="$(cd "$here/../.." && pwd)"
 upstream="$(cd "$1" && pwd)"
@@ -21,7 +22,19 @@ published=us-central1-docker.pkg.dev/k8s-staging-images/agent-sandbox/sandboxd:l
 deploy="$upstream/examples/sandboxd-sandbox/deploy"
 sdk="$upstream/clients/typescript/agentic-sandbox-client"
 
+tmp="$(mktemp -d)"
+applied=""
+
 log() { printf '== %s\n' "$*" >&2; }
+kctl() { kubectl --context "kind-$cluster" "$@"; }
+cleanup() {
+  [ -z "$applied" ] || kctl delete --ignore-not-found -f - <<<"$applied" >/dev/null 2>&1 || true
+  rm -rf "$tmp"
+}
+trap cleanup EXIT
+# The Go client example and the SDK's port-forward use the default kubeconfig.
+kind get kubeconfig --name "$cluster" > "$tmp/kubeconfig"
+export KUBECONFIG="$tmp/kubeconfig"
 
 image_for() {
   case "$1" in
@@ -34,7 +47,7 @@ image_for() {
 }
 
 [ -d "$sdk/dist" ] || (cd "$sdk" && npm ci --silent && npm run -s build)
-tsconfig="$(mktemp -d)/tsconfig.json"
+tsconfig="$tmp/tsconfig.json"
 cat >"$tsconfig" <<JSON
 { "compilerOptions": { "strict": true, "noEmit": true, "module": "nodenext", "target": "es2023", "skipLibCheck": true,
     "types": ["node"], "typeRoots": ["$sdk/node_modules/@types"],
@@ -44,7 +57,6 @@ JSON
 "$sdk/node_modules/.bin/tsc" -p "$tsconfig"
 docker pull -q node:22-slim >/dev/null
 kind load docker-image --name "$cluster" node:22-slim >/dev/null
-kubectl config use-context "kind-$cluster" >/dev/null
 
 failed=0
 for side in "${sides[@]}"; do
@@ -56,15 +68,20 @@ for side in "${sides[@]}"; do
     if ! grep -q "$image" <<<"$manifest" || grep -q "$published" <<<"$manifest"; then
       echo "image substitution failed for $topology" >&2; exit 1
     fi
-    kubectl apply -f - <<<"$manifest" >/dev/null
-    kubectl wait --for=jsonpath='{.status.readyReplicas}'=1 sandboxwarmpool/sandboxd-warmpool --timeout=180s >/dev/null
+    before="$(kctl get pods -n default -o name | sort)"
+    applied="$manifest"
+    kctl apply -f - <<<"$manifest" >/dev/null
+    kctl wait --for=jsonpath='{.status.readyReplicas}'=1 sandboxwarmpool/sandboxd-warmpool --timeout=180s >/dev/null
     (cd "$upstream" && go run ./examples/sandboxd-sandbox/client -warmpool sandboxd-warmpool -namespace default \
       -cmd "$([ "$topology" = b-inject-binary ] && echo 'npm --version' || echo 'ls /bin/sh')") \
       || { log "FAIL $side $topology: Go client example"; failed=1; }
-    kubectl wait --for=jsonpath='{.status.readyReplicas}'=1 sandboxwarmpool/sandboxd-warmpool --timeout=180s >/dev/null
+    kctl wait --for=jsonpath='{.status.readyReplicas}'=1 sandboxwarmpool/sandboxd-warmpool --timeout=180s >/dev/null
     node "$here/sdk-e2e.ts" "$sdk/dist" sandboxd-warmpool default || { log "FAIL $side $topology: sdk-e2e"; failed=1; }
-    kubectl delete -f - --wait=true <<<"$manifest" >/dev/null
-    kubectl wait --for=delete pod --all -n default --timeout=120s >/dev/null
+    created="$(comm -13 <(echo "$before") <(kctl get pods -n default -o name | sort))"
+    kctl delete -f - --wait=true <<<"$manifest" >/dev/null
+    applied=""
+    # shellcheck disable=SC2086
+    [ -z "$created" ] || kctl wait --for=delete -n default --timeout=120s $created >/dev/null
   done
 done
 exit "$failed"

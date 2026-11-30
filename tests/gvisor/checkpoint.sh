@@ -7,19 +7,17 @@
 # privileged container: runsc's sandbox processes must not share a process
 # with the test driver's shell.
 #
-# Env: GVISOR_RELEASE (default "latest"), FREEZE_SECONDS (default 15).
+# Env: GVISOR_RELEASE (default in fetch.sh), FREEZE_SECONDS (default 15).
 set -euo pipefail
 repo="$(cd "$(dirname "$0")/../.." && pwd)"
-release="${GVISOR_RELEASE:-latest}"
+# shellcheck source=tests/gvisor/fetch.sh
+. "$repo/tests/gvisor/fetch.sh"
 freeze="${FREEZE_SECONDS:-15}"
 cache="$repo/tests/.cache"
-gv="$cache/gvisor-$release"
+gv="$cache/gvisor-$gvisor_release"
 arch="$(docker info --format '{{.Architecture}}')"
 case "$arch" in arm64|aarch64) arch=aarch64 ;; *) arch=x86_64 ;; esac
-if [ ! -x "$gv/runsc" ]; then
-  mkdir -p "$gv"
-  curl -sfL "https://storage.googleapis.com/gvisor/releases/release/$release/$arch/gvisor.tar.bz2" | tar xjf - -C "$gv"
-fi
+fetch_gvisor "$gv" "$arch"
 if [ ! -d "$cache/rootfs/usr" ]; then
   mkdir -p "$cache/rootfs"
   cid=$(docker create debian:bookworm-slim)
@@ -61,15 +59,15 @@ sleep 2
 gen=$(k info | awk '/generation/{print $2}')
 echo "after restore: generation $gen"
 [ "$gen" -ge 1 ] || fail "resume was not detected"
-k ps | grep -c "^$id .*running" >/dev/null || fail "detached process did not survive"
+grep -q "^$id .*running" <<<"$(k ps)" || fail "detached process did not survive"
 after=$(k logs "$id" | wc -l)
 [ "$after" -gt "$before" ] || fail "process stopped producing output ($before -> $after lines)"
 first=$(k logs --from 0 "$id" | sed -n 1p)
 [ "$first" = "tick 0" ] || fail "replay from offset 0 returned '$first'"
 echo "after restore: still running, $after lines, replay from offset 0 intact"
 
-for _ in $(seq 40); do k ps | grep -c "^$id .*timed-out" >/dev/null && break; sleep 1; done
-k ps | grep -c "^$id .*timed-out" >/dev/null || fail "timeout never fired"
+for _ in $(seq 40); do grep -q "^$id .*timed-out" <<<"$(k ps)" && break; sleep 1; done
+grep -q "^$id .*timed-out" <<<"$(k ps)" || fail "timeout never fired"
 ticks=$(k logs "$id" | wc -l)
 echo "timed out after $ticks one-second ticks of a 20s limit, with ${freeze}s frozen"
 [ "$ticks" -ge 18 ] || fail "frozen time counted against the timeout"

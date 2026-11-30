@@ -23,19 +23,23 @@ version="${FIRECRACKER_VERSION:-v1.18.0}"
 fc="$cache/firecracker-$version"
 if [ ! -x "$fc" ]; then
   curl -fsSL "$releases/download/$version/firecracker-$version-$arch.tgz" | tar -xz -C "$work"
-  mv "$work/release-$version-$arch/firecracker-$version-$arch" "$fc"
+  mv "$work/release-$version-$arch/firecracker-$version-$arch" "$fc.part"
+  mv "$fc.part" "$fc"
 fi
 # Firecracker's CI kernels lag its releases; any 6.1 guest boots on newer VMMs.
 key="${GUEST_KERNEL:-firecracker-ci/v1.15/$arch/vmlinux-6.1.155}"
 kernel="$cache/$(basename "$(dirname "$(dirname "$key")")")-$(basename "$key")-$arch"
-[ -s "$kernel" ] || curl -fsSL -o "$kernel" "https://s3.amazonaws.com/spec.ccfc.min/$key"
+if [ ! -s "$kernel" ]; then
+  curl -fsSL -o "$kernel.part" "https://s3.amazonaws.com/spec.ccfc.min/$key"
+  mv "$kernel.part" "$kernel"
+fi
 
 # Rootfs: static busybox, static axed, and an init that mounts the kernel
 # filesystems and execs axed so it runs as PID 1.
-docker build -q --target static -t axe "$repo" >/dev/null
+docker build -q --target static -t axe-firecracker:test "$repo" >/dev/null
 root="$work/rootfs"; mkdir -p "$root"
 cid=$(docker create busybox:1.37.0-musl); docker export "$cid" | tar -x -C "$root"; docker rm "$cid" >/dev/null
-cid=$(docker create axe); mkdir -p "$root/usr/local/bin"
+cid=$(docker create axe-firecracker:test); mkdir -p "$root/usr/local/bin"
 docker cp "$cid:/axed" "$root/usr/local/bin/"; docker cp "$cid:/axectl" "$root/usr/local/bin/"; docker rm "$cid" >/dev/null
 mkdir -p "$root"/{proc,sys,dev,tmp,workspace}
 cat > "$root/init" <<'EOF'

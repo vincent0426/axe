@@ -1,3 +1,6 @@
 target/
 .git/
 tests/
+docs/
+.github/
+bench/.build/

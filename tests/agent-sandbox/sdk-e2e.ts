@@ -2,7 +2,7 @@
 // over the SDK's default kubectl port-forward. Run against sandboxd's and
 // axed's warm pools; both must pass every check.
 //   node sdk-e2e.ts <sdk dist dir> <warmpool> [namespace]
-// Node strips the types; run.sh typechecks against the SDK's declarations.
+// Node strips the types; kind.sh typechecks against the SDK's declarations.
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
 import { gzipSync } from "node:zlib";
@@ -161,9 +161,17 @@ try {
     })();
     await new Promise((r) => setTimeout(r, 500));
     await sandbox.files.write("watched.txt", "x");
-    const timeout = new Promise<never>((_, rej) => setTimeout(() => rej(new Error("no event")), 10000));
-    const ev = await Promise.race([seen, timeout]);
-    ac.abort();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<never>((_, rej) => {
+      timer = setTimeout(() => rej(new Error("no event")), 10000);
+    });
+    let ev: FileEvent;
+    try {
+      ev = await Promise.race([seen, timeout]);
+    } finally {
+      clearTimeout(timer);
+      ac.abort();
+    }
     assert.ok(["create", "write"].includes(ev.type), ev.type);
   });
 

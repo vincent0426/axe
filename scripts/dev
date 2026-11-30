@@ -4,11 +4,11 @@ set -euo pipefail
 repo="$(cd "$(dirname "$0")/.." && pwd)"
 docker build -q -t axe-dev -f "$repo/scripts/dev.Dockerfile" "$repo/scripts" >/dev/null
 tty=(); [ -t 0 ] && tty=(-t)
-exec docker run --rm -i "${tty[@]}" \
+exec docker run --rm -i ${tty[@]+"${tty[@]}"} \
   -v "$repo":/src -w /src \
   -v axe-cargo-registry:/usr/local/cargo/registry \
   -v axe-cargo-git:/usr/local/cargo/git \
   -v axe-target:/src/target \
-  -e CARGO_TERM_COLOR=${CARGO_TERM_COLOR:-auto} \
+  -e CARGO_TERM_COLOR="${CARGO_TERM_COLOR:-auto}" \
   ${AXE_DEV_DOCKER_ARGS:-} \
   axe-dev "$@"

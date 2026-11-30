@@ -1278,7 +1278,9 @@ func TestAXEWatch_SandboxRoot(t *testing.T) {
 	ch, err := sb.WatchDir(ctx, ".", false)
 	require.NoError(t, err)
 	primeWatch(t, sb, ch, ".")
-	name := "axe-root-watch-" + hex.EncodeToString([]byte(t.Name()))[:8]
+	var b [4]byte
+	_, _ = rand.Read(b[:])
+	name := "axe-root-watch-" + hex.EncodeToString(b[:])
 	_, err = sb.Run(ctx, "touch "+name+" && rm "+name)
 	require.NoError(t, err)
 	nextEvent(t, ch, 3*time.Second, func(ev FileEvent) bool { return ev.Type == FileEventCreate && ev.Path == name })
