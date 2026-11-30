@@ -20,11 +20,11 @@
 //! [`CHUNK_OVERHEAD`] bytes of capacity, evicting the oldest beyond that.
 //! Output chopped into tiny writes on alternating streams therefore keeps
 //! less than `capacity` bytes. A chunk may also sit in a larger buffer
-//! than its bytes need, shared with nobody so that it costs no copy; when
-//! that unused room and the chunks' overhead together would exceed the
-//! capacity, the oldest such chunks are copied into buffers of their own
-//! size. Either way the log never holds much more than twice its capacity
-//! in memory.
+//! than its bytes need (or still holding bytes evicted from it), shared
+//! with nobody so that it costs no copy; when that unused room and the
+//! chunks' overhead together would exceed the capacity, the oldest such
+//! chunks are copied into buffers of their own size. Either way the log
+//! never holds much more than twice its capacity in memory.
 
 use std::collections::{HashMap, VecDeque};
 use std::pin::pin;
@@ -274,11 +274,19 @@ impl State {
                 let front = self.chunks.pop_front().expect("retained bytes imply a chunk");
                 self.forget_slack(&front);
             } else {
+                let had_slack = front.slack > 0;
                 front.advance(excess);
-                if front.slack > 0
-                    && let Some(at) = self.slack_at.front_mut()
-                {
-                    *at = front.offset;
+                // A shared chunk's buffer keeps the trimmed bytes alive.
+                if matches!(front.data, Data::Shared(_)) {
+                    front.slack += excess;
+                    self.slack += excess;
+                }
+                if had_slack {
+                    if let Some(at) = self.slack_at.front_mut() {
+                        *at = front.offset;
+                    }
+                } else if front.slack > 0 {
+                    self.slack_at.push_front(front.offset);
                 }
                 self.start += excess as u64;
             }
@@ -627,6 +635,31 @@ mod tests {
             log.write_in(Stream::Stdout, Bytes::from(vec![0; len]), capacity).await;
             check_slack(&log);
         }
+    }
+
+    /// Trimming the oldest chunk leaves its whole buffer alive, so the
+    /// trimmed bytes count as slack until the chunk is copied out.
+    #[tokio::test]
+    async fn bytes_trimmed_off_a_shared_chunk_still_count_against_the_capacity() {
+        let capacity = 64 << 10;
+        let freed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let log = OutputLog::new(capacity);
+        let whole = Bytes::from_owner(Owner(vec![1; capacity], Arc::clone(&freed)));
+        log.write_in(Stream::Stdout, whole, capacity).await;
+        for n in 1..=3 {
+            log.write(Stream::Stderr, Bytes::from(vec![2; capacity / 4])).await;
+            assert_eq!(log.lock().slack, n * capacity / 4, "the trimmed bytes are still allocated");
+            check_slack(&log);
+        }
+        // More trimmed bytes than the chunk count leaves room for: the rest
+        // of the chunk is copied out and its buffer freed.
+        log.write(Stream::Stderr, Bytes::from(vec![2; 1])).await;
+        for _ in 0..100 {
+            log.write(Stream::Stdout, Bytes::from_static(b"x")).await;
+            log.write(Stream::Stderr, Bytes::from_static(b"y")).await;
+        }
+        check_slack(&log);
+        assert_eq!(freed.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
 
     #[tokio::test]
