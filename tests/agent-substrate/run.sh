@@ -5,8 +5,9 @@
 # The upstream test bodies are unchanged. Only their two setup helpers are
 # redirected: when AXE_BIN is set they start an axed with the root the test
 # asks for and dial it over a Unix socket instead of an in-process server.
-# Tests that configure server-side policy axed does not have (process
-# concurrency caps, log size caps, a default timeout) are skipped.
+# Tests that configure server-side policy start axed with the matching flags
+# (axe_flags_test.go); the one whose policy axed does not have, a log size
+# cap, is skipped.
 #
 # Env: SKIP_BUILD=1, GO_IMAGE (default golang:1.27), AXE_CONFORMANCE_WORK
 #      (scratch dir for the patched export and go-test.log; default: mktemp -d).
@@ -22,6 +23,7 @@ export_pinned "$AGENT_SUBSTRATE_ENV_URL" "$AGENT_SUBSTRATE_ENV_COMMIT" "$work/en
 for pkg in process filesystem; do
   sed "s/^package PACKAGE/package $pkg/" "$here/axe_dial_test.go" > "$work/env/guest/$pkg/axe_dial_test.go"
 done
+cp "$here/axe_flags_test.go" "$work/env/guest/process/"
 # Redirect the setup helpers; the tests themselves are untouched.
 python3 - "$work/env/guest" <<'PY'
 import sys
@@ -38,7 +40,7 @@ s = open(p).read()
 s = replace_once(p, s,
     "func setupTestServerWithConfig(t *testing.T, cfg TrackerConfig) ateenvv1alpha.ProcessServiceClient {\n\tt.Helper()\n",
     "func setupTestServerWithConfig(t *testing.T, cfg TrackerConfig) ateenvv1alpha.ProcessServiceClient {\n\tt.Helper()\n"
-    "\tif os.Getenv(\"AXE_BIN\") != \"\" {\n\t\treturn ateenvv1alpha.NewProcessServiceClient(axeConn(t, cfg.Workspace))\n\t}\n")
+    "\tif os.Getenv(\"AXE_BIN\") != \"\" {\n\t\treturn ateenvv1alpha.NewProcessServiceClient(axeConn(t, cfg.Workspace, axeFlags(cfg)...))\n\t}\n")
 open(p, "w").write(s)
 p = f"{root}/filesystem/service_test.go"
 s = open(p).read()
@@ -56,7 +58,7 @@ if ! docker run --rm -v "$work/env:/env" -w /env -v "$("$repo/scripts/dev" --tar
   -v axe-conformance-gomod:/go/pkg/mod -v axe-conformance-gocache:/root/.cache/go-build \
   -e AXE_BIN=/t/e2e/axed "${GO_IMAGE:-golang:1.27}" \
   go test -count=1 -v ./guest/process/ ./guest/filesystem/ \
-    -skip 'TestConcurrencyLimiter|TestLogCapping|TestDefaultTimeoutKills' 2>&1 | tee "$work/go-test.log" | grep -E '^(--- |ok|FAIL|PASS)'; then
+    -skip TestLogCapping 2>&1 | tee "$work/go-test.log" | grep -E '^(--- |ok|FAIL|PASS)'; then
   echo "==> FAILED (log: $work/go-test.log)"; exit 1
 fi
 grep -qE '^--- PASS' "$work/go-test.log" || { echo "==> FAILED: no test passed (log: $work/go-test.log)"; exit 1; }

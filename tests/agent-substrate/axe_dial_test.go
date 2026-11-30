@@ -14,17 +14,18 @@ import (
 )
 
 // axeConn starts an axed serving Agent Substrate's guest API with root as
-// its sandbox root and returns a connection to it over a Unix socket. It is
-// used instead of the in-process server when AXE_BIN is set.
-func axeConn(t *testing.T, root string) *grpc.ClientConn {
+// its sandbox root, and extra flags, and returns a connection to it over a
+// Unix socket. It is used instead of the in-process server when AXE_BIN is
+// set.
+func axeConn(t *testing.T, root string, extra ...string) *grpc.ClientConn {
 	t.Helper()
 	if root == "" {
 		root = t.TempDir()
 	}
 	sock := filepath.Join(t.TempDir(), "axed.sock")
-	cmd := exec.Command(os.Getenv("AXE_BIN"),
-		"--agent-substrate", "--agent-sandbox=false", "--cgroups", "off", "--log-format", "text",
-		"--listen", "unix://"+sock+"?auth=none", "--root-dir", root)
+	args := []string{"--agent-substrate", "--agent-sandbox=false", "--cgroups", "off", "--log-format", "text",
+		"--listen", "unix://" + sock + "?auth=none", "--root-dir", root}
+	cmd := exec.Command(os.Getenv("AXE_BIN"), append(args, extra...)...)
 	cmd.Stderr = os.Stderr
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("start axed: %v", err)
