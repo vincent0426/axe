@@ -122,7 +122,7 @@ impl pb::process_service_server::ProcessService for ProcessService {
                     OutStream::Stderr => pb::process_output::Output::Stderr(data),
                 }))
             };
-            let exited = |_| async { output(pb::process_output::Output::Exit(describe(&process))) };
+            let exited = |_| output(pb::process_output::Output::Exit(describe(&process)));
             exec::replay(&tx, events, emit, exited).await
         })))
     }

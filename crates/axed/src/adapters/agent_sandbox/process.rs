@@ -208,7 +208,7 @@ impl pb::process_service_server::ProcessService for ProcessService {
                     OutStream::Stderr => pb::start_response::Event::Stderr(c.data),
                 }))
             };
-            let exited = |exit: axe::Exit| async move {
+            let exited = |exit: axe::Exit| {
                 event(pb::start_response::Event::Exit(pb::ExitEvent { exit_code: exit.status.code() }))
             };
             exec::replay(&tx, events, emit, exited).await

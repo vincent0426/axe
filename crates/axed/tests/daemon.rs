@@ -1293,3 +1293,29 @@ async fn substrate_signals_to_exited_processes_are_refused() {
     let err = procs.signal_process(signal).await.unwrap_err();
     assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err:?}");
 }
+
+/// Describing a process never waits behind a stdin write the process is not
+/// reading.
+#[tokio::test]
+async fn a_blocked_stdin_write_does_not_stall_list_or_get() {
+    let d = start(&[]).await;
+    let mut procs = ProcessesClient::new(d.channel.clone());
+    let p = procs
+        .start(pb::StartRequest { spec: Some(pb::Spec { stdin: true, ..spec("sleep 60") }), ..Default::default() })
+        .await
+        .unwrap()
+        .into_inner();
+    let mut writer = procs.clone();
+    let big =
+        pb::WriteInputRequest { process: Some(by_id(&p.id)), data: vec![b'x'; 1 << 20].into(), ..Default::default() };
+    let blocked = tokio::spawn(async move { writer.write_input(big).await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!blocked.is_finished(), "the write should be stuck on a full pipe");
+    let quick = Duration::from_secs(2);
+    let got = tokio::time::timeout(quick, procs.get(by_id(&p.id))).await.expect("Get stalled").unwrap().into_inner();
+    assert!(got.stdin_offset > 0 && got.stdin_offset < 1 << 20, "{}", got.stdin_offset);
+    let list = tokio::time::timeout(quick, procs.list(pb::ListRequest::default())).await.expect("List stalled");
+    assert!(list.unwrap().into_inner().processes.iter().any(|q| q.id == p.id));
+    procs.remove(pb::RemoveRequest { process: Some(by_id(&p.id)), kill: true }).await.unwrap();
+    let _ = blocked.await;
+}

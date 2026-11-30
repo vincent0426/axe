@@ -41,19 +41,19 @@ impl Processes {
         }
     }
 
-    fn command(&self, spec: Option<pb::Spec>) -> Result<Command, Status> {
+    async fn command(&self, spec: Option<pb::Spec>) -> Result<Command, Status> {
         let spec =
             spec.filter(|s| !s.command.is_empty()).ok_or_else(|| Status::invalid_argument("command is required"))?;
         let mut cmd = Command::new(spec.command, exec::cwd(&self.daemon.root, &spec.cwd)?);
         cmd.env = spec.env.into_iter().collect();
-        cmd.user = exec::user(&spec.user)?;
         cmd.limits = self.daemon.child_limits(limits(spec.limits)?);
+        cmd.user = exec::user(spec.user).await?;
         cmd.stdio = exec::stdio(spec.terminal.map(|t| (t.cols, t.rows)), spec.stdin);
         Ok(cmd)
     }
 
-    fn start_command(&self, req: pb::StartRequest) -> Result<(Command, SpawnOptions), Status> {
-        let cmd = self.command(req.spec)?;
+    async fn start_command(&self, req: pb::StartRequest) -> Result<(Command, SpawnOptions), Status> {
+        let cmd = self.command(req.spec).await?;
         let retain_bytes =
             usize::try_from(req.retain_bytes).map_err(|_| Status::invalid_argument("retain_bytes too large"))?;
         let opts = SpawnOptions {
@@ -67,8 +67,8 @@ impl Processes {
         Ok((cmd, opts))
     }
 
-    async fn describe(&self, p: &Process) -> pb::Process {
-        describe(p, self.daemon.supervisor.lifecycle().instance()).await
+    fn describe(&self, p: &Process) -> pb::Process {
+        describe(p, self.daemon.supervisor.lifecycle().instance())
     }
 }
 
@@ -109,7 +109,7 @@ fn exit(e: &axe::Exit) -> pb::Exit {
     pb::Exit { exit_code: e.status.code(), signal: e.status.signal(), timed_out: e.timed_out, oom_killed: e.oom_killed }
 }
 
-pub async fn describe(p: &Process, instance: &str) -> pb::Process {
+fn describe(p: &Process, instance: &str) -> pb::Process {
     let window = p.output().window();
     let mut out = pb::Process {
         id: p.id().to_string(),
@@ -158,8 +158,7 @@ fn output_event(item: Item) -> pb::ProcessEvent {
     })
 }
 
-/// Streams a process's events from `reader` until it exits. The stdin
-/// offset is filled in on the way out, since it can only be read async.
+/// Streams a process's events from `reader` until it exits.
 fn follow(
     process: Arc<Process>,
     reader: axe::output::Reader,
@@ -169,10 +168,8 @@ fn follow(
 ) -> EventStream<pb::ProcessEvent> {
     async_stream(move |tx| async move {
         let _owner = owner;
-        let started = describe(&process, &instance).await;
-        tx.send(event(pb::process_event::Event::Started(started))).await?;
-        let (process, instance) = (&process, &instance);
-        let exited = |_| async move { event(pb::process_event::Event::Exited(describe(process, instance).await)) };
+        tx.send(event(pb::process_event::Event::Started(describe(&process, &instance)))).await?;
+        let exited = |_| event(pb::process_event::Event::Exited(describe(&process, &instance)));
         exec::replay(&tx, process.events(reader, replay), |item| Some(output_event(item)), exited).await
     })
 }
@@ -183,15 +180,14 @@ impl pb::processes_server::Processes for Processes {
     type AttachStream = EventStream<pb::ProcessEvent>;
 
     async fn start(&self, req: Request<pb::StartRequest>) -> Result<Response<pb::Process>, Status> {
-        let (cmd, opts) = self.start_command(req.into_inner())?;
+        let (cmd, opts) = self.start_command(req.into_inner()).await?;
         let (process, _) = self.daemon.supervisor.spawn(cmd, opts).map_err(status)?;
-        let p = self.describe(&process).await;
-        Ok(Response::new(p))
+        Ok(Response::new(self.describe(&process)))
     }
 
     async fn run(&self, req: Request<pb::RunRequest>) -> Result<Response<Self::RunStream>, Status> {
         let req = req.into_inner();
-        let (cmd, opts) = self.start_command(req.start.unwrap_or_default())?;
+        let (cmd, opts) = self.start_command(req.start.unwrap_or_default()).await?;
         let opts = SpawnOptions { attach: Some(Delivery::Lossless), ..opts };
         let (process, reader) = self.daemon.supervisor.spawn(cmd, opts).map_err(status)?;
         let owner = (!req.detach).then(|| Owned::new(Arc::clone(&process)));
@@ -202,7 +198,7 @@ impl pb::processes_server::Processes for Processes {
 
     async fn exec(&self, req: Request<pb::ExecRequest>) -> Result<Response<pb::ExecResponse>, Status> {
         let req = req.into_inner();
-        let cmd = self.command(req.spec)?;
+        let cmd = self.command(req.spec).await?;
         let limits = CaptureLimits { stdout_bytes: req.stdout_limit_bytes, stderr_bytes: req.stderr_limit_bytes };
         let r = self.daemon.supervisor.capture(cmd, limits).await.map_err(status)?;
         Ok(Response::new(pb::ExecResponse {
@@ -228,25 +224,24 @@ impl pb::processes_server::Processes for Processes {
     async fn wait(&self, req: Request<pb::ProcessRef>) -> Result<Response<pb::Process>, Status> {
         let process = self.lookup(Some(&req.into_inner()))?;
         process.wait().await;
-        let p = self.describe(&process).await;
-        Ok(Response::new(p))
+        Ok(Response::new(self.describe(&process)))
     }
 
     async fn get(&self, req: Request<pb::ProcessRef>) -> Result<Response<pb::Process>, Status> {
         let process = self.lookup(Some(&req.into_inner()))?;
-        let p = self.describe(&process).await;
-        Ok(Response::new(p))
+        Ok(Response::new(self.describe(&process)))
     }
 
     async fn list(&self, req: Request<pb::ListRequest>) -> Result<Response<pb::ListResponse>, Status> {
         let want = req.into_inner().labels;
-        let mut processes = Vec::new();
-        for p in self.daemon.supervisor.list() {
-            if want.iter().all(|(k, v)| p.labels().get(k) == Some(v)) {
-                let d = self.describe(&p).await;
-                processes.push(d);
-            }
-        }
+        let processes = self
+            .daemon
+            .supervisor
+            .list()
+            .iter()
+            .filter(|p| want.iter().all(|(k, v)| p.labels().get(k) == Some(v)))
+            .map(|p| self.describe(p))
+            .collect();
         Ok(Response::new(pb::ListResponse { processes }))
     }
 
