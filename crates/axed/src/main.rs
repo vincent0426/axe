@@ -109,9 +109,13 @@ struct Args {
     /// Finished detached processes kept for reattach.
     #[arg(long, default_value_t = 256)]
     max_finished: usize,
-    /// Ceiling on output kept across all processes.
+    /// Ceiling on output retention reserved across all processes.
     #[arg(long, value_name = "SIZE", default_value = "256MiB", value_parser = size::parse_usize)]
     output_budget: usize,
+    /// Ceiling on output buffered by all unary executions at once, on top
+    /// of --output-budget.
+    #[arg(long, value_name = "SIZE", default_value = "256MiB", value_parser = size::parse_usize)]
+    capture_budget: usize,
     /// Most processes tracked at once, running or finished.
     #[arg(long, default_value_t = 1024)]
     max_processes: usize,
@@ -211,9 +215,7 @@ async fn run(args: Args) -> Result<Instant, Box<dyn std::error::Error>> {
             output_budget_bytes: args.output_budget,
             max_processes: args.max_processes,
             chunk_size: args.sandboxd.chunk_size(),
-            // Unary executions buffer whole responses; they get a budget
-            // the size of the retention budget.
-            capture_budget_bytes: args.output_budget,
+            capture_budget_bytes: args.capture_budget,
             ..Config::default()
         },
         cgroups,

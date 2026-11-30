@@ -101,6 +101,7 @@ Daemon-wide limits are set on axed's command line:
 | `--retain` | `1MiB` | Output kept per process for replay |
 | `--max-retain` | `64MiB` | Most output a client may ask to keep per process |
 | `--output-budget` | `256MiB` | Output kept across all processes |
+| `--capture-budget` | `256MiB` | Output buffered by unary executions at once, on top of `--output-budget` |
 | `--max-processes` | `1024` | Processes tracked at once, running or finished |
 | `--max-finished` | `256` | Finished processes kept for reattach |
 

@@ -48,7 +48,7 @@ An adapter maps wire formats and error codes. Behavior lives in the engine, so e
 | Confined filesystem | Resolves each path one component at a time against held directory descriptors, so a symlink swap cannot escape the root. A new or replaced file stays invisible until its upload commits. |
 | Watcher | Streams inotify changes under a directory, and reports a queue overflow so a client knows to rescan. |
 | cgroups | With a delegated cgroup v2 subtree, gives each process its own cgroup for whole-tree kill, memory, CPU and task limits, OOM detection and freezing. Falls back to process groups and rlimits. |
-| Budgets | Caps retained output across all processes (`--output-budget`), the number of tracked processes, client connections and concurrent watches. |
+| Budgets | Caps retained output across all processes (`--output-budget`), output buffered by unary executions (`--capture-budget`), the number of tracked processes, client connections and concurrent watches. |
 
 ## The path of a request
 

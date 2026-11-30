@@ -84,7 +84,11 @@ Open client connections are capped at half the soft `RLIMIT_NOFILE`, clamped bet
 </ParamField>
 
 <ParamField path="--output-budget" type="SIZE" default="256MiB">
-  Ceiling on output retention reserved across all processes. A start evicts the oldest finished processes to fit, and fails with `RESOURCE_EXHAUSTED` when running processes fill it. Raised to at least `--max-retain`. It also bounds the output that all concurrent unary executions (`Exec`, `Execute`, `ExecuteWithLimits`) buffer together.
+  Ceiling on output retention reserved across all processes. A start evicts the oldest finished processes to fit, and fails with `RESOURCE_EXHAUSTED` when running processes fill it. Raised to at least `--max-retain`.
+</ParamField>
+
+<ParamField path="--capture-budget" type="SIZE" default="256MiB">
+  Ceiling on the output that all concurrent unary executions (`Exec`, `Execute`, `ExecuteWithLimits`) buffer together. Output past it is dropped and marked truncated. Separate from `--output-budget`, so the most process output `axed` holds at once is the sum of the two, 512 MiB by default.
 </ParamField>
 
 <ParamField path="--max-processes" type="integer" default="1024">

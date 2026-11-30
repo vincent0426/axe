@@ -44,6 +44,6 @@ axed takes sandboxd's command line as Go parses it: every sandboxd flag, with th
 
 - axed also serves AXE's native API, [`axe.v1`](/reference/native-api), on every listener. It is a separate API with its own string process ids. The adapter numbers only the processes started through its own `Start`, counting up from 1, and `WriteStdin`, `SendSignal` and `ResizeTTY` find only those; processes started through `axe.v1` or Agent Substrate's API have no integer id and take none.
 - With `--agent-substrate`, axed also serves Agent Substrate's guest API. See [Agent Substrate API](/reference/agent-substrate-api).
-- New flags: `--listen`, `--agent-sandbox`, `--agent-substrate`, `--on-sigterm`, `--cgroups`, `--retain`, `--max-retain`, `--max-finished`, `--output-budget`, `--max-processes` and `--log-format`. `--rest-port 0` lets the kernel pick a port.
+- New flags: `--listen`, `--agent-sandbox`, `--agent-substrate`, `--on-sigterm`, `--cgroups`, `--retain`, `--max-retain`, `--max-finished`, `--output-budget`, `--capture-budget`, `--max-processes`, `--grpc-idle-timeout` and `--log-format`. `--rest-port 0` lets the kernel pick a port.
 
 [Deploy on Agent Sandbox](/deploy/agent-sandbox) shows how to swap the image.

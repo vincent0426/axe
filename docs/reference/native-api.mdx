@@ -172,7 +172,7 @@ Runs a command to completion and returns its output. The process tree is killed 
 | `stdout_truncated`, `stderr_truncated` | bool | Output past the limit was dropped. |
 | `elapsed` | Duration | Wall time from start to exit. |
 
-All concurrent unary executions share a buffer budget the size of `--output-budget`. When it is exhausted, further output is dropped and marked truncated instead of waiting.
+All concurrent unary executions share a buffer budget, `--capture-budget`. When it is exhausted, further output is dropped and marked truncated instead of waiting.
 
 ### Attach
 
