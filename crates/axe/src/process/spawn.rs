@@ -1,9 +1,10 @@
 //! Launching a process: pipes or a PTY, the environment, and limits.
 
+use std::collections::HashMap;
 use std::ffi::{CString, OsStr, c_char, c_int};
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime};
@@ -13,10 +14,10 @@ use tokio::io::unix::AsyncFd;
 use tokio::net::unix::pipe;
 use tokio::sync::{Mutex as AsyncMutex, watch};
 
-use super::clone::{self, Child};
+use super::clone::{self, Child, Step};
 use super::handle::{Process, Stdin, StdinState, kill_group, kill_process};
 use super::monitor::monitor;
-use super::{Command, Limits, ProcessId, Status, Stdio, WinSize};
+use super::{Command, Limits, ProcessId, Status, Stdio, WinSize, WorkDir};
 use crate::error::{Error, IoContext, Result};
 use crate::output::{OutputLog, Reader};
 use crate::reaper::Reaper;
@@ -91,7 +92,17 @@ pub(crate) fn launch(
         drop_groups: rustix::process::getuid().is_root(),
         rlimits: &rlimits,
     };
-    let child = clone::spawn(&child, cgroup.as_ref()).map_err(|e| spawn_error(program, e))?;
+    let child = match clone::spawn(&child, cgroup.as_ref()) {
+        Ok(child) => child,
+        Err(failed) => {
+            // A child that failed may not have left its cgroup yet where
+            // the kernel cannot wait on its pidfd.
+            if let Some(cg) = cgroup {
+                tokio::task::spawn_blocking(move || cg.destroy());
+            }
+            return Err(spawn_error(program, &command.cwd, failed));
+        }
+    };
     let pid = child.pid;
     drop(child_fds);
     let started_at = SystemTime::now();
@@ -144,14 +155,20 @@ pub(crate) fn launch(
     Ok((process, reader))
 }
 
-fn spawn_error(program: &str, e: io::Error) -> Error {
-    match e.kind() {
-        io::ErrorKind::NotFound => Error::NotFound(format!("command or path not found: {program}: {e}")),
-        io::ErrorKind::PermissionDenied => Error::PermissionDenied(format!("{program}: {e}")),
-        _ if e.raw_os_error() == Some(libc::ENOTDIR) => {
-            Error::NotFound(format!("command or path not found: {program}: {e}"))
+fn spawn_error(program: &str, cwd: &WorkDir, failed: clone::Failed) -> Error {
+    let e = failed.error;
+    let missing = e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ENOTDIR);
+    match failed.step {
+        Step::Exec if missing => Error::NotFound(format!("command or path not found: {program}: {e}")),
+        Step::Cwd if missing => Error::NotFound(format!("working directory not found: {}: {e}", cwd.path().display())),
+        Step::Cwd if e.kind() == io::ErrorKind::PermissionDenied => {
+            Error::PermissionDenied(format!("working directory {}: {e}", cwd.path().display()))
         }
-        _ => Error::io(format!("failed to start {program}"), e),
+        Step::Exec if e.kind() == io::ErrorKind::PermissionDenied => Error::PermissionDenied(format!("{program}: {e}")),
+        step if e.kind() == io::ErrorKind::PermissionDenied => {
+            Error::PermissionDenied(format!("{program}: {}: {e}", step.name()))
+        }
+        step => Error::io(format!("failed to start {program}: {}", step.name()), e),
     }
 }
 
@@ -223,17 +240,23 @@ fn cstring(bytes: impl Into<Vec<u8>>) -> Result<CString> {
 /// The embedding process's environment with `env` applied on top, later
 /// entries winning, and a `TERM` for a terminal that would have none.
 fn environment(env: &[(String, String)], pty: bool) -> Vec<Vec<u8>> {
-    let entry = |k: &OsStr, v: &OsStr| [k.as_bytes(), b"=", v.as_bytes()].concat();
-    let mut out: Vec<Vec<u8>> = std::env::vars_os().map(|(k, v)| entry(&k, &v)).collect();
-    for (k, v) in env {
-        let prefix = [k.as_bytes(), b"="].concat();
-        out.retain(|e| !e.starts_with(&prefix));
-        out.push(entry(k.as_ref(), v.as_ref()));
+    let inherited = std::env::vars_os().map(|(k, v)| (k.into_vec(), v.into_vec()));
+    let given = env.iter().map(|(k, v)| (k.as_bytes().to_vec(), v.as_bytes().to_vec()));
+    let mut out: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    let mut at: HashMap<Vec<u8>, usize> = HashMap::new();
+    for (k, v) in inherited.chain(given) {
+        match at.get(&k) {
+            Some(&i) => out[i].1 = v,
+            None => {
+                at.insert(k.clone(), out.len());
+                out.push((k, v));
+            }
+        }
     }
-    if pty && !out.iter().any(|e| e.starts_with(b"TERM=")) {
-        out.push(b"TERM=xterm-256color".to_vec());
+    if pty && !at.contains_key(b"TERM".as_slice()) {
+        out.push((b"TERM".to_vec(), b"xterm-256color".to_vec()));
     }
-    out
+    out.into_iter().map(|(k, v)| [k.as_slice(), b"=", &v].concat()).collect()
 }
 
 /// Where `execvp` would look for `program`: the program itself if it has a
@@ -319,14 +342,22 @@ fn blocking(fd: OwnedFd) -> Result<OwnedFd> {
 
 /// Stdin for a process without a stdin pipe: `/dev/null`, opened once.
 fn dev_null() -> Result<c_int> {
-    static NULL: OnceLock<Option<OwnedFd>> = OnceLock::new();
-    NULL.get_or_init(|| {
-        let null = rustix::fs::open("/dev/null", OFlags::RDWR | OFlags::CLOEXEC, rustix::fs::Mode::empty()).ok()?;
-        above_stdio(null).ok()
+    static NULL: OnceLock<OwnedFd> = OnceLock::new();
+    opened_once(&NULL, || {
+        let null = rustix::fs::open("/dev/null", OFlags::RDWR | OFlags::CLOEXEC, rustix::fs::Mode::empty())
+            .context(|| "open /dev/null".into())?;
+        above_stdio(null)
     })
-    .as_ref()
-    .map(AsRawFd::as_raw_fd)
-    .ok_or_else(|| Error::io("open /dev/null", io::Error::from(io::ErrorKind::NotFound)))
+}
+
+/// The descriptor in `cell`, opened with `open` the first time that works:
+/// a failure, such as running out of descriptors, is not kept.
+fn opened_once(cell: &OnceLock<OwnedFd>, open: impl FnOnce() -> Result<OwnedFd>) -> Result<c_int> {
+    if let Some(fd) = cell.get() {
+        return Ok(fd.as_raw_fd());
+    }
+    let fd = open()?;
+    Ok(cell.get_or_init(|| fd).as_raw_fd())
 }
 
 fn open_pty(size: Option<WinSize>) -> Result<(OwnedFd, OwnedFd)> {
@@ -357,7 +388,7 @@ mod tests {
     use crate::process::{User, WorkDir};
     use crate::reaper::ExitStatus;
 
-    const MODES: [Mode; 3] = [Mode::Clone3, Mode::Clone, Mode::CloneNoPidfd];
+    const MODES: [Mode; 4] = [Mode::Clone3, Mode::Clone3Procs, Mode::Clone, Mode::CloneNoPidfd];
 
     struct Ran {
         status: ExitStatus,
@@ -370,7 +401,11 @@ mod tests {
 
     /// Starts `command` in `mode`, with stdout and stderr on one pipe, and
     /// waits for it.
-    fn run(mode: Mode, command: &Command, cgroup: Option<&crate::cgroup::Cgroup>) -> io::Result<Ran> {
+    fn run(
+        mode: Mode,
+        command: &Command,
+        cgroup: Option<&crate::cgroup::Cgroup>,
+    ) -> std::result::Result<Ran, clone::Failure> {
         let exec = Exec::new(command).unwrap();
         let rlimits = rlimits(&command.limits, cgroup.is_some());
         let (r, w) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).unwrap();
@@ -386,10 +421,7 @@ mod tests {
             drop_groups: rustix::process::getuid().is_root(),
             rlimits: &rlimits,
         };
-        let spawned = clone::spawn_as(mode, &child, cgroup).map(|(s, _)| s).map_err(|e| match e {
-            clone::Failure::Io(e) => e,
-            clone::Failure::Refused => io::Error::other("refused"),
-        });
+        let spawned = clone::spawn_as(mode, &child, cgroup).map(|(s, _)| s);
         drop(w);
         let spawned = spawned?;
         let mut out = String::new();
@@ -402,10 +434,24 @@ mod tests {
     fn each_mode(mut f: impl FnMut(Mode)) {
         for mode in MODES {
             match run(mode, &command(&["true"], Path::new("/")), None) {
-                Err(e) if e.to_string() == "refused" => eprintln!("{mode:?} refused here"),
+                Err(clone::Failure::Refused) => eprintln!("{mode:?} refused here"),
                 _ => f(mode),
             }
         }
+    }
+
+    /// The step that failed and its errno.
+    fn failure(r: std::result::Result<Ran, clone::Failure>) -> Option<(Step, i32)> {
+        match r {
+            Err(clone::Failure::Failed(f)) => Some((f.step, f.error.raw_os_error()?)),
+            _ => None,
+        }
+    }
+
+    fn each_mode_collect<T>(mut f: impl FnMut(Mode) -> T) -> Vec<(Mode, T)> {
+        let mut out = Vec::new();
+        each_mode(|mode| out.push((mode, f(mode))));
+        out
     }
 
     fn script(path: &Path, mode: u32, body: &str) {
@@ -446,17 +492,48 @@ mod tests {
         let t = tmp.path();
         script(&t.join("plain/prog"), 0o644, "");
         each_mode(|mode| {
-            let errno = |c: &Command| run(mode, c, None).err().and_then(|e| e.raw_os_error());
+            let errno = |c: &Command| failure(run(mode, c, None));
             let plain = t.join("plain").display().to_string();
-            assert_eq!(errno(&with_path(&["nothing"], t, &plain)), Some(libc::ENOENT), "{mode:?}");
+            assert_eq!(errno(&with_path(&["nothing"], t, &plain)), Some((Step::Exec, libc::ENOENT)), "{mode:?}");
             // Even root needs an execute bit.
-            assert_eq!(errno(&with_path(&["prog"], t, &plain)), Some(libc::EACCES), "{mode:?}");
-            assert_eq!(errno(&command(&["/nonexistent/x"], t)), Some(libc::ENOENT), "{mode:?}");
-            let gone = PathBuf::from("/nonexistent");
-            assert_eq!(errno(&command(&["true"], &gone)), Some(libc::ENOENT), "{mode:?}: chdir fails");
+            assert_eq!(errno(&with_path(&["prog"], t, &plain)), Some((Step::Exec, libc::EACCES)), "{mode:?}");
+            assert_eq!(errno(&command(&["/nonexistent/x"], t)), Some((Step::Exec, libc::ENOENT)), "{mode:?}");
         });
-        assert!(matches!(spawn_error("prog", io::Error::from_raw_os_error(libc::EACCES)), Error::PermissionDenied(_)));
-        assert!(matches!(spawn_error("prog", io::Error::from_raw_os_error(libc::ENOENT)), Error::NotFound(_)));
+        let failed = |step, errno| clone::Failed { step, error: io::Error::from_raw_os_error(errno) };
+        let cwd = command(&["prog"], t).cwd;
+        let err = |step, errno| spawn_error("prog", &cwd, failed(step, errno));
+        assert!(matches!(err(Step::Exec, libc::EACCES), Error::PermissionDenied(_)));
+        assert!(matches!(err(Step::Exec, libc::ENOENT), Error::NotFound(m) if m.contains("command or path not found")));
+        assert!(matches!(err(Step::User, libc::EPERM), Error::PermissionDenied(m) if m.contains("change user")));
+    }
+
+    #[test]
+    fn a_removed_working_directory_is_reported_as_the_problem() {
+        let tmp = tempfile::tempdir().unwrap();
+        let gone = tmp.path().join("gone");
+        std::fs::create_dir(&gone).unwrap();
+        let c = command(&["true"], &gone);
+        std::fs::remove_dir(&gone).unwrap();
+        each_mode(|mode| {
+            assert_eq!(failure(run(mode, &c, None)), Some((Step::Cwd, libc::ENOENT)), "{mode:?}");
+        });
+        let failed = clone::Failed { step: Step::Cwd, error: io::Error::from_raw_os_error(libc::ENOENT) };
+        let err = spawn_error("true", &c.cwd, failed);
+        assert!(
+            matches!(&err, Error::NotFound(m) if m.contains(&*gone.to_string_lossy()) && !m.contains("command")),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn a_failure_to_open_dev_null_is_not_kept() {
+        let cell = OnceLock::new();
+        let emfile = || Err(Error::io("open /dev/null", io::Error::from_raw_os_error(libc::EMFILE)));
+        assert!(opened_once(&cell, emfile).is_err());
+        let null =
+            || Ok(rustix::fs::open("/dev/null", OFlags::RDONLY | OFlags::CLOEXEC, rustix::fs::Mode::empty()).unwrap());
+        let fd = opened_once(&cell, null).expect("opened once it can be");
+        assert_eq!(opened_once(&cell, emfile).unwrap(), fd, "and kept from then on");
     }
 
     #[test]
@@ -507,6 +584,62 @@ mod tests {
             cg.destroy();
         });
         let _ = std::fs::remove_dir(&base);
+    }
+
+    /// A child that fails before `execve` wakes the parent before it has
+    /// left its cgroup; until it has, the cgroup cannot be removed.
+    #[test]
+    fn a_failed_start_returns_once_the_child_has_left_its_cgroup() {
+        let Some(base) = test_cgroup() else { return };
+        let cgroups = crate::cgroup::Cgroups::for_test(&base);
+        // The child closes its copy of each descriptor on its way out, after
+        // waking the parent and before leaving its cgroup.
+        let null = std::fs::File::open("/dev/null").unwrap();
+        let held: Vec<_> = (0..20_000).map_while(|_| null.try_clone().ok()).collect();
+        each_mode(|mode| {
+            let id = ProcessId::random();
+            let cg = cgroups.create(id, &Limits::default()).unwrap();
+            let started = run(mode, &command(&["/nonexistent/prog"], Path::new("/")), Some(&cg));
+            assert_eq!(failure(started), Some((Step::Exec, libc::ENOENT)));
+            let events = std::fs::read_to_string(base.join(format!("p{id}/cgroup.events"))).unwrap();
+            assert!(events.lines().any(|l| l == "populated 0"), "{mode:?}: {events}");
+            cg.destroy();
+        });
+        drop(held);
+        let _ = std::fs::remove_dir(&base);
+    }
+
+    /// Raising a hard limit takes privilege the requested user lacks.
+    #[test]
+    fn limits_are_set_before_the_user_is_changed() {
+        if !rustix::process::getuid().is_root() {
+            eprintln!("skipping: needs root");
+            return;
+        }
+        use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+        let own = getrlimit(Resource::Nofile);
+        let hard = own.maximum.unwrap_or(1 << 20).min(1 << 20);
+        let lowered = Rlimit { current: own.current.map(|c| c.min(hard - 1)), maximum: Some(hard - 1) };
+        setrlimit(Resource::Nofile, lowered).unwrap();
+        let ran = each_mode_collect(|mode| {
+            let mut c = command(&["sh", "-c", "ulimit -Hn"], Path::new("/"));
+            c.user = Some(User { uid: 65534, gid: 65534 });
+            c.limits.open_files = Some(hard);
+            run(mode, &c, None).map(|r| r.out)
+        });
+        setrlimit(Resource::Nofile, own).unwrap();
+        for (mode, out) in ran {
+            assert_eq!(out.unwrap(), format!("{hard}\n"), "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn a_large_environment_is_built_in_linear_time() {
+        let env: Vec<_> = (0..100_000).map(|i| (format!("AXE_VAR_{i}"), "x".to_string())).collect();
+        let started = std::time::Instant::now();
+        let built = environment(&env, false);
+        assert!(started.elapsed() < Duration::from_secs(2), "took {:?}", started.elapsed());
+        assert!(built.len() >= env.len());
     }
 
     /// A fresh cgroup under this process's own, or `None` without a

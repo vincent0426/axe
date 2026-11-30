@@ -388,6 +388,15 @@ fn is_reaped(pidfd: &OwnedFd) -> Option<bool> {
     }
 }
 
+/// Blocks until the child `pidfd` names has exited, without reaping it.
+/// Returns at once when it has already been reaped.
+pub(crate) fn wait_exited(pidfd: &OwnedFd) {
+    use rustix::process::{WaitId, WaitIdOptions, waitid};
+    while let Err(rustix::io::Errno::INTR) =
+        waitid(WaitId::PidFd(pidfd.as_fd()), WaitIdOptions::EXITED | WaitIdOptions::NOWAIT)
+    {}
+}
+
 /// Whether `waitid` takes a pidfd (Linux 5.4), so that [`Reaper::register`]
 /// can tell a child from a process that reused its pid. Without it spawns
 /// go through [`Reaper::spawn_locked`].
