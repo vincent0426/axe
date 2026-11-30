@@ -1,0 +1,32 @@
+name: Feature request
+description: Suggest something AXE should do.
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        AXE leaves some things out on purpose, such as code interpreters, port forwarding and TLS. [Design decisions](https://axe-engine.mintlify.site/design#scope) lists them and says why.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What you are trying to do, and why the current behavior does not allow it.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposal
+      description: What you would like AXE to do. Name the surface it touches, such as the engine, axe.v1, an adapter, axed flags or axectl.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives
+      description: Other ways you considered, including doing it outside AXE.
+  - type: textarea
+    id: compatibility
+    attributes:
+      label: sandboxd compatibility
+      description: Whether this would make axed behave differently from sandboxd on the Agent Sandbox API.
