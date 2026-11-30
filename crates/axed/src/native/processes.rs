@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use axe::output::{Item, Stream as OutStream};
-use axe::{Command, Limits, Process, SpawnOptions, Status as ProcStatus, Stdio, WinSize};
+use axe::{Command, Limits, Process, SpawnOptions, Status as ProcStatus, WinSize};
 use axe_proto::axe::v1 as pb;
 use futures::StreamExt;
 use tonic::{Request, Response, Status, Streaming};
@@ -43,11 +43,7 @@ impl Processes {
         cmd.env = spec.env.into_iter().collect();
         cmd.user = exec::user(&spec.user)?;
         cmd.limits = limits(spec.limits)?;
-        cmd.stdio = match spec.terminal {
-            Some(t) if t.cols > 0 && t.rows > 0 => Stdio::Pty(Some(WinSize::saturating(t.cols, t.rows))),
-            Some(_) => Stdio::Pty(None),
-            None => Stdio::Pipes { stdin: spec.stdin },
-        };
+        cmd.stdio = exec::stdio(spec.terminal.map(|t| (t.cols, t.rows)), spec.stdin);
         Ok(cmd)
     }
 
@@ -228,7 +224,7 @@ impl pb::processes_server::Processes for Processes {
     async fn attach(&self, req: Request<pb::AttachRequest>) -> Result<Response<Self::AttachStream>, Status> {
         let req = req.into_inner();
         let process = self.lookup(req.process.as_ref())?;
-        let reader = process.reader(req.from_offset, !req.lossy);
+        let reader = process.reader(req.from_offset, !req.lossy).map_err(status)?;
         let instance = self.daemon.supervisor.lifecycle().instance().to_string();
         Ok(Response::new(follow(process, reader, instance, !req.no_follow, None)))
     }

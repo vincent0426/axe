@@ -100,7 +100,7 @@ impl pb::process_service_server::ProcessService for ProcessService {
             OutStream::Stderr => req.stderr_offset.max(0) as u64,
         };
         let (from_out, from_err) = (want(OutStream::Stdout), want(OutStream::Stderr));
-        let mut reader = process.reader(None, req.follow);
+        let mut reader = process.reader(None, req.follow).map_err(status)?;
         let follow = req.follow;
         Ok(Response::new(async_stream(move |tx| async move {
             loop {
@@ -223,7 +223,7 @@ impl pb::file_system_service_server::FileSystemService for FileSystemService {
             return Err(Status::invalid_argument("seek_offset must not be negative"));
         }
         self.daemon.root.reject_outside(&first.path).map_err(status)?;
-        let mode = if first.mode == 0 { 0o644 } else { first.mode & 0o7777 };
+        let mode = fileio::mode_or(first.mode, 0o644);
         let (path, offset) = (first.path.clone(), first.seek_offset as u64);
         let root = Arc::clone(&self.daemon.root);
         // Offset zero replaces the file: written to an unnamed file and

@@ -6,6 +6,7 @@
 //! state: no leaked descriptors, no zombie children, bounded memory.
 
 use std::os::fd::AsRawFd;
+use std::os::unix::process::CommandExt;
 use std::process::{Child, Stdio};
 use std::time::{Duration, Instant};
 
@@ -65,12 +66,20 @@ async fn start(extra: &[&str]) -> Daemon {
     let root = tempfile::tempdir().unwrap();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    // SAFETY: clears close-on-exec so axed inherits the socket.
-    unsafe { libc::fcntl(listener.as_raw_fd(), libc::F_SETFD, 0) };
+    let fd = listener.as_raw_fd();
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_axed"));
+    // Only the child gets a copy of the socket that survives exec, at fd 3.
+    // SAFETY: async-signal-safe calls in the forked child.
+    unsafe {
+        cmd.pre_exec(move || {
+            let ok = if fd == 3 { libc::fcntl(3, libc::F_SETFD, 0) == 0 } else { libc::dup2(fd, 3) == 3 };
+            if ok { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+        });
+    }
     #[allow(clippy::zombie_processes, reason = "Daemon::drop waits")]
-    let child = std::process::Command::new(env!("CARGO_BIN_EXE_axed"))
+    let child = cmd
         .args(["--cgroups", "off", "--log-format", "text", "--agent-sandbox=false"])
-        .arg(format!("--listen=fd://{}", listener.as_raw_fd()))
+        .arg("--listen=fd://3")
         .args(extra)
         .arg("--root-dir")
         .arg(root.path())
@@ -186,7 +195,7 @@ async fn a_storm_of_dropped_run_streams_kills_every_tree_and_leaks_nothing() {
             .filter(|e| std::fs::read_to_string(e.path().join("cmdline")).is_ok_and(|c| c.starts_with("sleep\u{0}300")))
             .count()
     };
-    assert_eq!(sleepers(), 2 * N);
+    settle("every sleeper started", || sleepers() == 2 * N).await;
     drop(streams);
     settle("every grandchild killed", || sleepers() == 0).await;
     settle("every record forgotten and descriptor closed", || d.fds() <= base_fds + 4).await;

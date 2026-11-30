@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axe::output::{Item, Stream as OutStream};
-use axe::{Command, Limits, Process, ProcessId, SpawnOptions, Stdio, WinSize};
+use axe::{Command, Limits, Process, ProcessId, SpawnOptions, WinSize};
 use axe_proto::process::v1 as pb;
 use futures::Stream;
 use tonic::{Request, Response, Status};
@@ -136,11 +136,7 @@ impl pb::process_service_server::ProcessService for ProcessService {
     async fn start(&self, req: Request<pb::StartRequest>) -> Result<Response<StartStream>, Status> {
         let req = req.into_inner();
         let mut cmd = command(&self.daemon, req.config.as_ref())?;
-        cmd.stdio = match req.pty {
-            Some(p) if p.cols > 0 && p.rows > 0 => Stdio::Pty(Some(WinSize::saturating(p.cols, p.rows))),
-            Some(_) => Stdio::Pty(None),
-            None => Stdio::Pipes { stdin: true },
-        };
+        cmd.stdio = exec::stdio(req.pty.map(|p| (p.cols, p.rows)), true);
         let (process, reader) = self
             .daemon
             .supervisor

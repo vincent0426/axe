@@ -19,6 +19,11 @@ pub async fn blocking<T: Send + 'static>(
         .map_err(|e| axe::Error::io("filesystem task", io::Error::other(e)))?
 }
 
+/// The permission bits of a client-supplied `mode`, or `default` for 0.
+pub fn mode_or(mode: u32, default: u32) -> u32 {
+    if mode == 0 { default } else { mode & 0o7777 }
+}
+
 /// Up to `len` bytes from `file`'s current position, in chunks of up to
 /// `chunk` bytes. Each read is one hop to the blocking pool, so large chunks
 /// keep a big file to few hops.

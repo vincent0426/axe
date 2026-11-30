@@ -4,14 +4,13 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axe::watch::{ChangeKind, Event, Watcher};
+use axe::watch::{ChangeKind, Event};
 use axe_proto::watcher::v1 as pb;
 use futures::Stream;
 use tonic::{Request, Response, Status};
 
 use crate::Daemon;
 use crate::errors::status;
-use crate::fileio;
 use crate::watching;
 
 const BATCH_WINDOW: Duration = Duration::from_millis(250);
@@ -54,19 +53,18 @@ impl pb::file_watcher_service_server::FileWatcherService for WatcherService {
     async fn watch_dir(&self, req: Request<pb::WatchDirRequest>) -> Result<Response<WatchStream>, Status> {
         let req = req.into_inner();
         let path = req.path.clone();
-        let (p, recursive) = (path.clone(), req.recursive);
-        let watcher = match fileio::blocking(&self.daemon.root, move |r| Watcher::new(r, &p, recursive)).await {
-            Ok(w) => w,
-            Err(axe::Error::NotFound(_)) => {
-                return Err(Status::not_found(format!("watch path does not exist: {path}")));
-            }
-            Err(axe::Error::InvalidArgument(_)) => {
-                return Err(Status::invalid_argument(format!("watch path is not a directory: {path}")));
-            }
-            Err(axe::Error::PermissionDenied(m)) => return Err(Status::permission_denied(format!("watch path: {m}"))),
-            Err(e) => return Err(status(e)),
-        };
-        let slot = self.daemon.watches.acquire()?;
+        let (watcher, slot) = self
+            .daemon
+            .watches
+            .open(&self.daemon.root, req.path, req.recursive, |e| match e {
+                axe::Error::NotFound(_) => Status::not_found(format!("watch path does not exist: {path}")),
+                axe::Error::InvalidArgument(_) => {
+                    Status::invalid_argument(format!("watch path is not a directory: {path}"))
+                }
+                axe::Error::PermissionDenied(m) => Status::permission_denied(format!("watch path: {m}")),
+                e => status(e),
+            })
+            .await?;
         let stream = watching::stream(watcher, BATCH_WINDOW, slot, self.daemon.shutdown.clone(), None, to_wire);
         Ok(Response::new(stream))
     }

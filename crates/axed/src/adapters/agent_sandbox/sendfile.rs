@@ -71,23 +71,11 @@ pub struct Listener {
 impl Listener {
     /// The next connection and the regions its download bodies record into.
     pub async fn accept(&self) -> (Guarded<Conn>, Regions) {
-        loop {
-            let slot = self.limit.acquire().await;
-            match self.tcp.accept().await {
-                Ok((tcp, _)) => {
-                    drop(tcp.set_nodelay(true));
-                    let regions = Regions::default();
-                    let conn = Conn { tcp, regions: regions.clone() };
-                    return (Guarded::new(conn, slot, Timeout::Http(self.idle)), regions);
-                }
-                Err(e) => {
-                    tracing::debug!(error = %e, "accept failed");
-                    if matches!(e.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) {
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                    }
-                }
-            }
-        }
+        let ((tcp, _), slot) = self.limit.accept(|| self.tcp.accept()).await;
+        drop(tcp.set_nodelay(true));
+        let regions = Regions::default();
+        let conn = Conn { tcp, regions: regions.clone() };
+        (Guarded::new(conn, slot, Timeout::Http(self.idle)), regions)
     }
 }
 

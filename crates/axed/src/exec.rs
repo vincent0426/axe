@@ -4,14 +4,14 @@
 
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axe::output::{Item, Reader, Stream as OutStream};
-use axe::{Command, Exit, Process, SpawnOptions, Status as ProcStatus, User};
+use axe::{Command, Exit, Process, SpawnOptions, Status as ProcStatus, Stdio, User, WinSize};
 use bytes::Bytes;
 use futures::Stream;
-use tokio::sync::{Semaphore, SemaphorePermit};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tonic::Status;
 
 use crate::Daemon;
@@ -85,14 +85,21 @@ impl Drop for KillOnDrop {
     }
 }
 
+/// Pipes, or a terminal of `cols` x `rows` (the default size if either is 0).
+pub fn stdio(terminal: Option<(u32, u32)>, stdin: bool) -> Stdio {
+    match terminal {
+        Some((cols, rows)) if cols > 0 && rows > 0 => Stdio::Pty(Some(WinSize::saturating(cols, rows))),
+        Some(_) => Stdio::Pty(None),
+        None => Stdio::Pipes { stdin },
+    }
+}
+
 /// Bytes all concurrent unary executions may buffer together, sized from
 /// the output budget. It is separate from the supervisor's retention
 /// budget, which reserves whole retention windows up front, while captures
 /// grow with actual output.
-static BUFFERED: OnceLock<Semaphore> = OnceLock::new();
-
-fn buffered(daemon: &Daemon) -> &'static Semaphore {
-    BUFFERED.get_or_init(|| Semaphore::new(daemon.supervisor.config().output_budget_bytes.min(Semaphore::MAX_PERMITS)))
+pub fn buffer_budget(output_budget_bytes: usize) -> Arc<Semaphore> {
+    Arc::new(Semaphore::new(output_budget_bytes.min(Semaphore::MAX_PERMITS)))
 }
 
 /// Keeps a prefix of a stream and remembers whether anything was dropped.
@@ -101,14 +108,14 @@ fn buffered(daemon: &Daemon) -> &'static Semaphore {
 pub struct Capture {
     data: Vec<u8>,
     limit: usize,
-    budget: &'static Semaphore,
-    permit: Option<SemaphorePermit<'static>>,
+    budget: Arc<Semaphore>,
+    permit: Option<OwnedSemaphorePermit>,
     pub truncated: bool,
 }
 
 struct Buffered {
     data: Vec<u8>,
-    _permit: Option<SemaphorePermit<'static>>,
+    _permit: Option<OwnedSemaphorePermit>,
 }
 
 impl AsRef<[u8]> for Buffered {
@@ -119,7 +126,7 @@ impl AsRef<[u8]> for Buffered {
 
 impl Capture {
     /// A limit of 0, or one above `EXECUTE_HARD_LIMIT`, keeps the hard limit.
-    fn new(limit: u64, budget: &'static Semaphore) -> Self {
+    fn new(limit: u64, budget: Arc<Semaphore>) -> Self {
         let limit = if limit == 0 { EXECUTE_HARD_LIMIT } else { limit.min(EXECUTE_HARD_LIMIT) };
         Capture { data: Vec::new(), limit: limit as usize, budget, permit: None, truncated: false }
     }
@@ -133,7 +140,10 @@ impl Capture {
             return;
         }
         let room = (self.limit - self.data.len()).min(chunk.len()).min(self.budget.available_permits());
-        let granted = u32::try_from(room).ok().filter(|n| *n > 0).and_then(|n| self.budget.try_acquire_many(n).ok());
+        let granted = u32::try_from(room)
+            .ok()
+            .filter(|n| *n > 0)
+            .and_then(|n| Arc::clone(&self.budget).try_acquire_many_owned(n).ok());
         let kept = match granted {
             Some(p) => {
                 match self.permit.as_mut() {
@@ -157,9 +167,8 @@ impl Capture {
 
 /// Reads a process's whole output into two bounded captures.
 async fn capture(daemon: &Daemon, mut reader: Reader, stdout_limit: u64, stderr_limit: u64) -> (Capture, Capture) {
-    let budget = buffered(daemon);
-    let mut out = Capture::new(stdout_limit, budget);
-    let mut err = Capture::new(stderr_limit, budget);
+    let mut out = Capture::new(stdout_limit, Arc::clone(&daemon.buffered));
+    let mut err = Capture::new(stderr_limit, Arc::clone(&daemon.buffered));
     while let Some(item) = reader.next().await {
         if let Item::Chunk(c) = item {
             match c.stream {
@@ -240,8 +249,7 @@ mod tests {
 
     #[test]
     fn a_capture_cut_short_by_the_budget_stays_a_prefix() {
-        let budget: &'static Semaphore = Box::leak(Box::new(Semaphore::new(10)));
-        let mut c = Capture::new(0, budget);
+        let mut c = Capture::new(0, Arc::new(Semaphore::new(10)));
         c.push(b"01234567");
         c.push(b"89abc");
         c.push(b"d");

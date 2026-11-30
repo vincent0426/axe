@@ -79,7 +79,7 @@ pub async fn serve(
             req.extensions_mut().insert(regions.clone());
             app.clone().call(req.map(Body::new))
         });
-        let conn = builder.serve_connection_with_upgrades(TokioIo::new(conn), service).into_owned();
+        let conn = builder.serve_connection(TokioIo::new(conn), service).into_owned();
         let conn = graceful.watch(conn);
         tokio::spawn(async move {
             if let Err(e) = conn.await {

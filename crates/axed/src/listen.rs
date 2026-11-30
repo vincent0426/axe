@@ -6,6 +6,7 @@
 //! host socket; an inherited descriptor for socket activation or a socket a
 //! provider's init already bound. All of them serve the same gRPC API.
 
+use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -111,7 +112,17 @@ impl Endpoint {
             }
             Endpoint::Vsock { cid, port } => Acceptor::Raw(register(bind_vsock(*cid, *port)?)?),
             Endpoint::Fd(fd) => {
-                // SAFETY: the operator handed this descriptor to us; we own it now.
+                if *fd <= 2 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "descriptors 0-2 are stdio, not a listener",
+                    ));
+                }
+                if !is_listening(*fd)? {
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a listening socket"));
+                }
+                // SAFETY: the operator handed this descriptor to us, it is open, and
+                // `check_unique` ensured no other listener claims it; we own it now.
                 let owned = unsafe { OwnedFd::from_raw_fd(*fd) };
                 set_nonblocking(&owned)?;
                 // Inherited descriptors stay open across exec; without this
@@ -120,6 +131,39 @@ impl Endpoint {
                 Acceptor::Raw(register(owned)?)
             }
         })
+    }
+}
+
+/// Refuses an `fd://` descriptor listed twice, which would be owned, and
+/// closed, twice.
+pub fn check_unique(listens: &[Listen]) -> Result<(), String> {
+    let mut fds: Vec<RawFd> = listens
+        .iter()
+        .filter_map(|l| match l.endpoint {
+            Endpoint::Fd(fd) => Some(fd),
+            _ => None,
+        })
+        .collect();
+    fds.sort_unstable();
+    match fds.windows(2).find(|w| w[0] == w[1]) {
+        Some(w) => Err(format!("fd://{} is listed more than once", w[0])),
+        None => Ok(()),
+    }
+}
+
+/// Whether `fd` is a socket in the listening state (`SO_ACCEPTCONN`).
+fn is_listening(fd: RawFd) -> io::Result<bool> {
+    let mut on: libc::c_int = 0;
+    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: getsockopt writes at most `len` bytes into `on`; it fails on a
+    // descriptor that is closed or not a socket.
+    let rc = unsafe { libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_ACCEPTCONN, (&raw mut on).cast(), &raw mut len) };
+    match rc {
+        0 => Ok(on != 0),
+        _ => match io::Error::last_os_error() {
+            e if e.raw_os_error() == Some(libc::ENOTSOCK) => Ok(false),
+            e => Err(e),
+        },
     }
 }
 
@@ -193,28 +237,12 @@ impl Acceptor {
         }
     }
 
-    /// Connections as a stream, skipping per-connection accept errors so one
-    /// bad client cannot stop the listener. Each connection holds a slot of
-    /// `limit` and is closed unless it opens HTTP/2 within `HANDSHAKE_TIMEOUT`.
+    /// Connections as a stream, each holding a slot of `limit` and closed
+    /// unless it opens HTTP/2 within `HANDSHAKE_TIMEOUT`.
     pub fn incoming(self, limit: ConnectionLimit) -> impl Stream<Item = io::Result<Guarded<Conn>>> + Send {
         futures::stream::unfold((self, limit), |(acceptor, limit)| async move {
-            loop {
-                let permit = limit.acquire().await;
-                match acceptor.accept().await {
-                    Ok(c) => {
-                        return Some((
-                            Ok(Guarded::new(c, permit, Timeout::Http2Handshake(HANDSHAKE_TIMEOUT))),
-                            (acceptor, limit),
-                        ));
-                    }
-                    Err(e) => {
-                        tracing::debug!(error = %e, "accept failed");
-                        if matches!(e.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) {
-                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                        }
-                    }
-                }
-            }
+            let (c, slot) = limit.accept(|| acceptor.accept()).await;
+            Some((Ok(Guarded::new(c, slot, Timeout::Http2Handshake(HANDSHAKE_TIMEOUT))), (acceptor, limit)))
         })
     }
 }
@@ -234,25 +262,52 @@ impl tonic::transport::server::Connected for Guarded<Conn> {
 /// cover the connection after that.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Caps open client connections across every listener, so clients cannot
-/// take the descriptors that spawning processes and opening files need.
-/// Connections beyond it wait in the kernel's accept backlog.
+/// Pause after a failed accept, so an error that repeats (descriptors
+/// exhausted, a broken listener) cannot spin a CPU.
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
+
+/// Caps one listener's open client connections, so clients cannot take the
+/// descriptors that spawning processes and opening files need. Connections
+/// beyond it wait in the kernel's accept backlog.
 #[derive(Clone)]
 pub struct ConnectionLimit(Arc<Semaphore>);
 
 impl ConnectionLimit {
-    /// Half the descriptor limit, leaving the rest for processes and files.
-    pub fn from_rlimit() -> Self {
+    /// One limit per listener, sharing half the descriptor limit equally
+    /// (the rest is for processes and files), so clients of one listener
+    /// cannot lock out another's.
+    pub fn split_rlimit(listeners: usize) -> Vec<Self> {
         let soft = rustix::process::getrlimit(rustix::process::Resource::Nofile).current.unwrap_or(1 << 16);
-        Self::new((soft / 2).clamp(16, 1 << 16) as usize)
+        let total = (soft / 2).clamp(16, 1 << 16) as usize;
+        let each = (total / listeners.max(1)).max(1);
+        (0..listeners).map(|_| Self::new(each)).collect()
     }
 
     pub fn new(connections: usize) -> Self {
         Self(Arc::new(Semaphore::new(connections)))
     }
 
-    pub async fn acquire(&self) -> OwnedSemaphorePermit {
+    async fn acquire(&self) -> OwnedSemaphorePermit {
         Arc::clone(&self.0).acquire_owned().await.expect("the connection semaphore is never closed")
+    }
+
+    /// The next connection from `accept`, with its slot. Failed accepts are
+    /// skipped, so one bad client cannot stop the listener.
+    pub async fn accept<C, F>(&self, mut accept: impl FnMut() -> F) -> (C, OwnedSemaphorePermit)
+    where
+        F: Future<Output = io::Result<C>>,
+    {
+        loop {
+            let slot = self.acquire().await;
+            match accept().await {
+                Ok(c) => return (c, slot),
+                Err(e) => {
+                    tracing::debug!(error = %e, "accept failed");
+                    drop(slot);
+                    tokio::time::sleep(ACCEPT_BACKOFF).await;
+                }
+            }
+        }
     }
 }
 
@@ -450,5 +505,35 @@ mod tests {
         assert!(l.auth);
         assert!("tcp://0.0.0.0:9090?auth=none".parse::<Listen>().is_err(), "TCP listeners cannot opt out of the token");
         assert!("http://x".parse::<Listen>().is_err());
+    }
+
+    #[tokio::test]
+    async fn failing_accepts_back_off() {
+        let limit = ConnectionLimit::new(1);
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let accept = limit.accept(|| {
+            calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            std::future::ready(Err::<(), _>(io::Error::from_raw_os_error(libc::EINVAL)))
+        });
+        assert!(tokio::time::timeout(Duration::from_millis(300), accept).await.is_err());
+        let calls = calls.into_inner();
+        assert!(calls <= 10, "{calls} accepts in 300 ms");
+    }
+
+    #[tokio::test]
+    async fn fd_listeners_must_be_inherited_listening_sockets() {
+        let fd = |s: &str| s.parse::<Listen>().unwrap();
+        for stdio in ["fd://0", "fd://2"] {
+            assert!(fd(stdio).endpoint.bind().await.is_err(), "{stdio} accepted");
+        }
+        let file = tempfile::tempfile().unwrap();
+        let err = fd(&format!("fd://{}", file.as_raw_fd())).endpoint.bind().await.err().expect("a file is refused");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        let connected = std::os::unix::net::UnixStream::pair().unwrap().0;
+        let err =
+            fd(&format!("fd://{}", connected.as_raw_fd())).endpoint.bind().await.err().expect("a stream is refused");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(check_unique(&[fd("fd://7"), fd("unix:///x"), fd("fd://7")]).is_err());
+        assert!(check_unique(&[fd("fd://7"), fd("fd://8")]).is_ok());
     }
 }

@@ -173,6 +173,8 @@ pub struct Daemon {
     pub agent_sandbox: agent_sandbox::Settings,
     pub shutdown: watch::Receiver<bool>,
     pub watches: watching::WatchSlots,
+    /// Output buffered by unary executions, across all of them.
+    pub buffered: Arc<tokio::sync::Semaphore>,
 }
 
 fn main() {
@@ -186,9 +188,16 @@ fn main() {
         .thread_name("axed")
         .build()
         .expect("build tokio runtime");
-    if let Err(e) = runtime.block_on(run(args)) {
-        tracing::error!(error = %e, "axed exited with error");
-        std::process::exit(1);
+    let result = runtime.block_on(run(args));
+    // Dropping the runtime would wait for every blocking task, such as a
+    // copy of a huge tree, however long that takes.
+    match result {
+        Ok(deadline) => runtime.shutdown_timeout(deadline.saturating_duration_since(Instant::now())),
+        Err(e) => {
+            runtime.shutdown_background();
+            tracing::error!(error = %e, "axed exited with error");
+            std::process::exit(1);
+        }
     }
 }
 
@@ -211,7 +220,9 @@ fn init_logging(args: &Args) {
     }
 }
 
-async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+/// Serves until a shutdown signal, then shuts down gracefully. Returns the
+/// `--shutdown-timeout` deadline that the remaining work must meet.
+async fn run(args: Args) -> Result<Instant, Box<dyn std::error::Error>> {
     if args.listen.is_empty() && args.grpc_port == args.rest_port && args.rest_port != 0 {
         return Err(format!("--grpc-port and --rest-port must differ (both {})", args.grpc_port).into());
     }
@@ -270,6 +281,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         },
         shutdown: shutdown_rx.clone(),
         watches: watching::WatchSlots::new(64),
+        buffered: exec::buffer_budget(args.output_budget),
     });
 
     let listens = if args.listen.is_empty() {
@@ -277,6 +289,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     } else {
         args.listen.clone()
     };
+    listen::check_unique(&listens)?;
     // Bind every endpoint before serving any, so a client that gets an
     // answer knows the daemon is fully up, and a bad endpoint fails startup.
     let mut acceptors = Vec::new();
@@ -296,18 +309,17 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             "no auth token configured: anyone who can reach the TCP ports can run commands; set --auth-token-file or --auth-token-sha256"
         );
     }
-    let limit = listen::ConnectionLimit::from_rlimit();
+    let mut limits = listen::ConnectionLimit::split_rlimit(acceptors.len() + usize::from(rest_listener.is_some()));
+    let rest_limit = rest_listener.as_ref().and_then(|_| limits.pop());
     let mut servers = tokio::task::JoinSet::new();
     let mut endpoints = Vec::new();
-    for (l, acceptor) in acceptors {
+    for ((l, acceptor), limit) in acceptors.into_iter().zip(limits) {
         let token = if l.auth { token.clone() } else { auth::Token::default() };
         let router = grpc_router(&daemon, token, args.agent_sandbox, args.agent_substrate)?;
-        servers.spawn(
-            router.serve_with_incoming_shutdown(acceptor.incoming(limit.clone()), wait_for(shutdown_rx.clone())),
-        );
+        servers.spawn(router.serve_with_incoming_shutdown(acceptor.incoming(limit), wait_for(shutdown_rx.clone())));
         endpoints.push(l.endpoint.to_string());
     }
-    let mut rest_task = if let Some(rest_listener) = rest_listener {
+    let mut rest_task = if let (Some(rest_listener), Some(limit)) = (rest_listener, rest_limit) {
         endpoints.push(format!("rest://{}", rest_listener.local_addr()?));
         Some(tokio::spawn(agent_sandbox::rest::serve(
             rest_listener,
@@ -372,7 +384,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         tracing::warn!("graceful shutdown exceeded shutdown-timeout; closing remaining connections");
     }
     tracing::info!(orphans_reaped = axe::reaper::Reaper::global().orphans_reaped(), "stopped");
-    Ok(())
+    Ok(deadline)
 }
 
 /// The gRPC services one listener serves.

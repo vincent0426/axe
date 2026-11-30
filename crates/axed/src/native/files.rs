@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axe::fs::{Entry, Kind, Opened, Root, Transfer, WriteMode};
-use axe::watch::{ChangeKind, Event, Watcher};
+use axe::watch::{ChangeKind, Event};
 use axe_proto::axe::v1 as pb;
 use futures::StreamExt;
 use tonic::{Request, Response, Status, Streaming};
@@ -78,7 +78,7 @@ impl pb::files_server::Files for Files {
     async fn make_dir(&self, req: Request<pb::MakeDirRequest>) -> Result<Response<pb::FileInfo>, Status> {
         let req = req.into_inner();
         inside(&self.daemon.root, &req.path)?;
-        let mode = if req.mode == 0 { 0o755 } else { req.mode & 0o7777 };
+        let mode = fileio::mode_or(req.mode, 0o755);
         let e = blocking(&self.daemon.root, move |r| {
             r.mkdir(&req.path, mode, req.parents)?;
             r.stat(&req.path)
@@ -145,9 +145,11 @@ impl pb::files_server::Files for Files {
             _ => return Err(Status::invalid_argument("the first message must be a header")),
         };
         inside(&self.daemon.root, &header.path)?;
-        let mode = if header.mode == 0 { 0o644 } else { header.mode & 0o7777 };
+        let mode = fileio::mode_or(header.mode, 0o644);
         let path = header.path.clone();
-        let sink = match pb::WriteMode::try_from(header.write_mode).unwrap_or(pb::WriteMode::Replace) {
+        let write_mode = pb::WriteMode::try_from(header.write_mode)
+            .map_err(|_| Status::invalid_argument(format!("unknown write_mode {}", header.write_mode)))?;
+        let sink = match write_mode {
             pb::WriteMode::Append => {
                 Sink::InPlace(blocking(&self.daemon.root, move |r| r.append(&path, mode)).await.map_err(status)?)
             }
@@ -231,10 +233,7 @@ impl pb::files_server::Files for Files {
     async fn watch(&self, req: Request<pb::WatchRequest>) -> Result<Response<Self::WatchStream>, Status> {
         let req = req.into_inner();
         inside(&self.daemon.root, &req.path)?;
-        // Covering a large tree takes a while; keep it off the async workers.
-        let watcher =
-            blocking(&self.daemon.root, move |r| Watcher::new(r, &req.path, req.recursive)).await.map_err(status)?;
-        let slot = self.daemon.watches.acquire()?;
+        let (watcher, slot) = self.daemon.watches.open(&self.daemon.root, req.path, req.recursive, status).await?;
         let event = |e| pb::WatchEvent { event: Some(e) };
         let started = event(pb::watch_event::Event::Started(pb::watch_event::Started {}));
         Ok(Response::new(watching::stream(
