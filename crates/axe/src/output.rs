@@ -488,12 +488,15 @@ mod tests {
         let w = log.window();
         assert_eq!(w.end - w.start, (capacity / CHUNK_OVERHEAD) as u64, "tiny chunks keep fewer bytes");
         let mut r = log.reader(None, Delivery::Lossy).unwrap();
-        assert_eq!(r.try_next(), Some(Item::Chunk(Chunk {
-            offset: w.start,
-            stream: Stream::Stdout,
-            stream_offset: w.start / 2,
-            data: Bytes::from_static(b"x"),
-        })));
+        assert_eq!(
+            r.try_next(),
+            Some(Item::Chunk(Chunk {
+                offset: w.start,
+                stream: Stream::Stdout,
+                stream_offset: w.start / 2,
+                data: Bytes::from_static(b"x"),
+            }))
+        );
     }
 
     #[tokio::test]
@@ -524,7 +527,15 @@ mod tests {
         log.write(Stream::Stderr, Bytes::from_static(b"e")).await;
         let mut again = log.reader(Some(1), Delivery::Lossy).unwrap();
         assert_eq!(again.try_next(), Some(chunk(1, Stream::Stdout, b"bcd")));
-        assert_eq!(again.try_next(), Some(Item::Chunk(Chunk { offset: 4, stream: Stream::Stderr, stream_offset: 0, data: Bytes::from_static(b"e") })));
+        assert_eq!(
+            again.try_next(),
+            Some(Item::Chunk(Chunk {
+                offset: 4,
+                stream: Stream::Stderr,
+                stream_offset: 0,
+                data: Bytes::from_static(b"e")
+            }))
+        );
     }
 
     #[tokio::test]

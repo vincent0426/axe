@@ -2,11 +2,11 @@
 
 use std::io;
 use std::os::fd::OwnedFd;
-use std::path::{Path, PathBuf};
 use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
 use std::process::Stdio as StdStdio;
-use std::sync::{Arc, OnceLock};
 use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use rustix::fs::{OFlags, fcntl_setfl};
@@ -113,9 +113,7 @@ pub(crate) fn launch(
 
     let attached = io.into_async().and_then(|(io, pty_master)| {
         let stdin = match (stdin, &pty_master) {
-            (Some(fd), _) => {
-                Some(Stdin::Pipe(pipe::Sender::from_owned_fd(fd).context(|| "stdin".into())?))
-            }
+            (Some(fd), _) => Some(Stdin::Pipe(pipe::Sender::from_owned_fd(fd).context(|| "stdin".into())?)),
             (None, Some(master)) => Some(Stdin::Pty(Arc::clone(master))),
             (None, None) => None,
         };
@@ -271,9 +269,8 @@ fn blocking(fd: OwnedFd) -> Result<OwnedFd> {
 /// opened once, instead of opening it for every spawn.
 fn dev_null() -> StdStdio {
     static NULL: OnceLock<Option<OwnedFd>> = OnceLock::new();
-    let null = NULL.get_or_init(|| {
-        rustix::fs::open("/dev/null", OFlags::RDWR | OFlags::CLOEXEC, rustix::fs::Mode::empty()).ok()
-    });
+    let null = NULL
+        .get_or_init(|| rustix::fs::open("/dev/null", OFlags::RDWR | OFlags::CLOEXEC, rustix::fs::Mode::empty()).ok());
     match null.as_ref().and_then(|fd| fd.try_clone().ok()) {
         Some(fd) => StdStdio::from(fd),
         None => StdStdio::null(),
@@ -321,7 +318,6 @@ fn open_pty(size: Option<WinSize>) -> Result<(OwnedFd, OwnedFd)> {
     }
     Ok((master, slave))
 }
-
 
 #[cfg(test)]
 mod tests {

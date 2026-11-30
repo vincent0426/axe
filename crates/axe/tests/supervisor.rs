@@ -222,7 +222,8 @@ async fn output_budget_evicts_finished_records_then_refuses() {
             ..Config::default()
         },
         None,
-    ).unwrap();
+    )
+    .unwrap();
     let opts = SpawnOptions { retain_bytes: 2 << 20, keep: true, ..SpawnOptions::default() };
     let (done, _) = sup.spawn(sh("true"), opts.clone()).unwrap();
     done.wait().await;
@@ -451,7 +452,8 @@ async fn capture_keeps_a_prefix_within_its_limits_and_the_supervisor_budget() {
     let sup = Supervisor::new(
         Config { capture_budget_bytes: 1000, drain_grace: Duration::from_millis(300), ..Config::default() },
         None,
-    ).unwrap();
+    )
+    .unwrap();
     let limits = axe::CaptureLimits { stdout_bytes: 4, stderr_bytes: 0 };
     let r = sup.capture(sh("echo hello; echo oops >&2; exit 2"), limits).await.unwrap();
     assert_eq!(r.exit.status, ExitStatus::Exited(2));
