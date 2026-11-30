@@ -427,7 +427,8 @@ fn parse_signal(s: &str) -> Result<i32, String> {
     if let Ok(n) = s.parse::<i32>() {
         return Ok(n);
     }
-    Ok(match s.trim_start_matches("SIG").to_ascii_uppercase().as_str() {
+    let name = s.to_ascii_uppercase();
+    Ok(match name.strip_prefix("SIG").unwrap_or(&name) {
         "HUP" => libc::SIGHUP,
         "INT" => libc::SIGINT,
         "QUIT" => libc::SIGQUIT,

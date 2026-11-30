@@ -240,7 +240,7 @@ impl Process {
             data = &data[(stdin.offset - at) as usize..];
         }
         let written = match stdin.sink.as_mut() {
-            None => return Err(Error::FailedPrecondition(format!("process {} has no stdin", self.id))),
+            None => return Err(Error::FailedPrecondition("the process has no stdin".into())),
             Some(Stdin::Pipe(tx)) => tx.write_all(data).await,
             Some(Stdin::Pty(master)) => write_all_fd(master, data).await,
         };
@@ -254,10 +254,10 @@ impl Process {
     pub async fn close_stdin(&self) -> Result<()> {
         let mut stdin = self.stdin.lock().await;
         if matches!(stdin.sink.as_ref(), Some(Stdin::Pty(_))) {
-            return Err(Error::FailedPrecondition(format!(
-                "process {} has a PTY; write 0x04 (Ctrl-D) at the start of a line to end input, or send a signal",
-                self.id
-            )));
+            return Err(Error::FailedPrecondition(
+                "the process has a PTY; write 0x04 (Ctrl-D) at the start of a line to end input, or send a signal"
+                    .into(),
+            ));
         }
         stdin.sink.take();
         Ok(())
@@ -268,10 +268,7 @@ impl Process {
         let master = match (pty.as_ref(), self.status()) {
             (Some(master), Status::Running) => master,
             _ => {
-                return Err(Error::FailedPrecondition(format!(
-                    "process {} is completed or has no active PTY",
-                    self.id
-                )));
+                return Err(Error::FailedPrecondition("the process has exited or has no PTY".into()));
             }
         };
         let ws = rustix::termios::Winsize { ws_col: size.cols, ws_row: size.rows, ws_xpixel: 0, ws_ypixel: 0 };

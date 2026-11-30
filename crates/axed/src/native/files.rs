@@ -159,6 +159,7 @@ impl pb::files_server::Files for Files {
         // The writer commits only if the stream was marked complete. A failed
         // stream, or a handler dropped because the client vanished, leaves
         // the pending file uncommitted, so a broken upload leaves nothing.
+        let in_place = matches!(sink, Sink::InPlace(_));
         let complete = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (tx, mut rx) = tokio::sync::mpsc::channel::<bytes::Bytes>(4);
         let done = Arc::clone(&complete);
@@ -206,7 +207,11 @@ impl pb::files_server::Files for Files {
             }
         }
         if failure.is_none() && !committed {
-            failure = Some(Status::aborted("the write ended without a commit; nothing was written"));
+            failure = Some(Status::aborted(if in_place {
+                "the write ended without a commit; appended bytes stay in the file"
+            } else {
+                "the write ended without a commit; nothing was written"
+            }));
         }
         if failure.is_none() {
             complete.store(true, std::sync::atomic::Ordering::SeqCst);

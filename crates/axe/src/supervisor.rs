@@ -387,10 +387,10 @@ impl Supervisor {
     /// Forgets a finished process. With `kill`, a running one is killed and
     /// forgotten once it exits.
     pub async fn remove(&self, id: ProcessId, kill: bool) -> Result<()> {
-        let process = self.get(id).ok_or_else(|| Error::NotFound(format!("process {id} not found")))?;
+        let process = self.get(id).ok_or_else(|| Error::NotFound("process not found".into()))?;
         if matches!(process.status(), Status::Running) {
             if !kill {
-                return Err(Error::FailedPrecondition(format!("process {id} is still running")));
+                return Err(Error::FailedPrecondition("the process is still running".into()));
             }
             process.kill_tree();
             process.wait().await;
