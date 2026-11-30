@@ -128,7 +128,7 @@ Uses `Processes.Start`, then `Processes.Attach` with `-a`.
 
 ### exec
 
-Run a process attached to this terminal and exit with its exit code. axed kills the process if `axectl` disconnects or exits. `axectl` forwards stdin, and local end-of-file ends the process's input. For a pipe, that closes the process's stdin. On a terminal, axed sends the terminal's end-of-file character (Ctrl-D), so input piped to `exec -t` ends as well. Ctrl-P Ctrl-Q does not detach.
+Run a process attached to this terminal and exit with its exit code. axed kills the process if `axectl` disconnects or exits. `axectl` forwards stdin, and local end-of-file ends the process's input. For a pipe, that closes the process's stdin. On a terminal, axed sends the terminal's end-of-file character (Ctrl-D), so input piped to `exec -t` ends as well. A program that switches the terminal to raw mode, such as `bash` or `python3` with readline, can miss that Ctrl-D when it arrives before the program reads, and then keeps waiting; end such input with an explicit command such as `exit`. Ctrl-P Ctrl-Q does not detach.
 
 With `-t` and a local terminal, `axectl` switches to raw mode. Keys, Ctrl-C included, go to the process, and `axectl` forwards window size changes. Without raw mode, Ctrl-C makes `axectl` exit with `130`, which kills the process.
 

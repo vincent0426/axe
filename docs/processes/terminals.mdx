@@ -118,6 +118,12 @@ axectl run -i --name upper -- tr a-z A-Z
 echo hello | axectl attach -i upper     # prints HELLO, exits with tr's status
 ```
 
+The terminal acts on Ctrl-D only in its default line mode. A program that switches it to raw mode for line editing, as `bash` and `python3` do, can miss a Ctrl-D that arrives before it reads, and then waits for more input. End piped input to such a program with a command:
+
+```sh
+printf 'print(6*7)\nexit()\n' | axectl exec -t -- python3 -q
+```
+
 If you run `axectl` through the Docker wrapper, piping input needs `docker run -i` rather than `-it`, because Docker refuses `-t` when its stdin is not a terminal.
 
 ### Docker claims Ctrl-P Ctrl-Q
