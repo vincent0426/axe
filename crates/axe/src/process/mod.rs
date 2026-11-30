@@ -1,25 +1,79 @@
 //! One supervised process: how it is launched, its I/O, and its lifecycle.
 
-use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::time::{Duration, SystemTime};
 
+use crate::error::Error;
 use crate::reaper::{ExitStatus, Usage};
 
+mod events;
 mod handle;
 mod monitor;
 mod spawn;
 
-pub use handle::Process;
+pub use events::{Event, Events, Replay};
+pub use handle::{Owned, Process, SignalTarget};
 pub(crate) use spawn::{LaunchConfig, launch};
 
-/// Stable handle for a supervised process, independent of the host pid.
+/// A process's identity: 128 random bits, never reused, independent of the
+/// host pid. It prints, and parses back, as 32 lowercase hex digits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ProcessId(pub i32);
+pub struct ProcessId(u128);
+
+impl ProcessId {
+    pub(crate) fn random() -> Self {
+        let mut buf = [0u8; 16];
+        let n = rustix::rand::getrandom(&mut buf, rustix::rand::GetRandomFlags::empty());
+        assert_eq!(n.ok(), Some(buf.len()), "getrandom failed");
+        ProcessId(u128::from_be_bytes(buf))
+    }
+}
 
 impl std::fmt::Display for ProcessId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(f)
+        write!(f, "{:032x}", self.0)
+    }
+}
+
+/// Accepts exactly what [`Display`](std::fmt::Display) prints, so each id
+/// has one spelling.
+impl FromStr for ProcessId {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self, Error> {
+        if s.len() != 32 || !s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return Err(Error::InvalidArgument(format!("malformed process id {s:?}")));
+        }
+        u128::from_str_radix(s, 16)
+            .map(ProcessId)
+            .map_err(|_| Error::InvalidArgument(format!("malformed process id {s:?}")))
+    }
+}
+
+/// A working directory inside a [`Root`](crate::fs::Root), from
+/// [`Root::dir`](crate::fs::Root::dir); nothing else can make one.
+///
+/// It holds the directory's host path as resolution found it, and the
+/// kernel resolves that path again when the process starts. Resolution
+/// itself cannot leave the root, but a component swapped for a symlink
+/// between the two lookups can still redirect the starting directory. That
+/// is a narrow race, and it grants the process nothing it could not do
+/// itself with `chdir`. Starting in the directory by descriptor (`fchdir`)
+/// would close it, at the cost of forking for every spawn instead of using
+/// `posix_spawn`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkDir {
+    path: PathBuf,
+}
+
+impl WorkDir {
+    pub(crate) fn new(path: PathBuf) -> Self {
+        WorkDir { path }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 }
 
@@ -55,26 +109,18 @@ pub struct Limits {
     pub timeout: Option<Duration>,
 }
 
-/// What to run. `cwd` is a host path, used as given and resolved again by
-/// the kernel at spawn. [`Root::dir_path`](crate::fs::Root::dir_path) checks
-/// that a client's directory lies inside the root, but a symlink swapped in
-/// after that check can still redirect the working directory.
+/// What to run. How the supervisor tracks it is
+/// [`SpawnOptions`](crate::SpawnOptions).
 #[derive(Debug, Clone)]
 pub struct Command {
     pub argv: Vec<String>,
-    /// Applied on top of the daemon's own environment.
+    /// Applied on top of the embedding process's own environment.
     pub env: Vec<(String, String)>,
-    pub cwd: PathBuf,
+    pub cwd: WorkDir,
     pub stdio: Stdio,
     pub limits: Limits,
-    pub labels: BTreeMap<String, String>,
-    /// Run as this user instead of the daemon's.
+    /// Run as this user instead of the embedding process's.
     pub user: Option<User>,
-    /// Client-chosen name, unique among running processes.
-    pub name: Option<String>,
-    /// Idempotency key: spawning again with the same key returns the
-    /// process the first spawn created.
-    pub request_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,17 +130,14 @@ pub struct User {
 }
 
 impl Command {
-    pub fn new(argv: impl IntoIterator<Item = impl Into<String>>, cwd: impl Into<PathBuf>) -> Self {
+    pub fn new(argv: impl IntoIterator<Item = impl Into<String>>, cwd: WorkDir) -> Self {
         Command {
             argv: argv.into_iter().map(Into::into).collect(),
             env: Vec::new(),
-            cwd: cwd.into(),
+            cwd,
             stdio: Stdio::Pipes { stdin: false },
             limits: Limits::default(),
-            labels: BTreeMap::new(),
             user: None,
-            name: None,
-            request_id: None,
         }
     }
 }

@@ -245,7 +245,7 @@ curl -X DELETE 'localhost:8080/v1/files/src?recursive=true'
 
 ## process.v1.ProcessService
 
-Process ids in this API are the engine's internal integer ids (`int32`), not `axe.v1`'s 32-hex-digit string ids. `WriteStdin`, `SendSignal` and `ResizeTTY` accept the id of any process axed tracks, including ones started through `axe.v1` or `ateenv`, but those APIs do not expose the integer id, so in practice you use the id from a `Start` stream's `init` event.
+Process ids in this API are integers (`int32`), not `axe.v1`'s 32-hex-digit string ids. The adapter gives each process started through `Start` the next unused number, from 1, and reports it in the stream's `init` event. `WriteStdin`, `SendSignal` and `ResizeTTY` find a process by that number while axed tracks it, and answer `NOT_FOUND` otherwise. Processes started through `axe.v1` or `ateenv`, and `Execute` runs, take no number.
 
 ### Start
 

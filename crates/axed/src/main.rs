@@ -173,8 +173,6 @@ pub struct Daemon {
     pub agent_sandbox: agent_sandbox::Settings,
     pub shutdown: watch::Receiver<bool>,
     pub watches: watching::WatchSlots,
-    /// Output buffered by unary executions, across all of them.
-    pub buffered: Arc<tokio::sync::Semaphore>,
 }
 
 fn main() {
@@ -238,9 +236,10 @@ async fn run(args: Args) -> Result<Instant, Box<dyn std::error::Error>> {
     let token = auth::Token::from_args(args.auth_token_sha256.as_deref(), args.auth_token_file.as_deref())?;
 
     let root = Arc::new(Root::new(&args.root_dir).map_err(|e| format!("root dir {}: {e}", args.root_dir.display()))?);
+    let lenient_root = Arc::new(root.lenient().map_err(|e| format!("root dir {}: {e}", args.root_dir.display()))?);
     let cgroups = match args.cgroups {
         CgroupMode::Off => None,
-        mode => match axe::cgroup::Cgroups::setup(std::path::Path::new("/sys/fs/cgroup")) {
+        mode => match axe::cgroup::Cgroups::setup(std::path::Path::new("/sys/fs/cgroup"), "axed") {
             Ok(cg) => Some(cg),
             Err(e) if mode == CgroupMode::Auto => {
                 tracing::info!(reason = %e, "cgroups unavailable; using process groups and rlimits");
@@ -258,6 +257,9 @@ async fn run(args: Args) -> Result<Instant, Box<dyn std::error::Error>> {
             output_budget_bytes: args.output_budget,
             max_processes: args.max_processes,
             chunk_size,
+            // Unary executions buffer whole responses; they get a budget
+            // the size of the retention budget.
+            capture_budget_bytes: args.output_budget,
             ..Config::default()
         },
         cgroups,
@@ -271,6 +273,8 @@ async fn run(args: Args) -> Result<Instant, Box<dyn std::error::Error>> {
         eviction_pending: AtomicBool::new(false),
         started: Instant::now(),
         agent_sandbox: agent_sandbox::Settings {
+            root: lenient_root,
+            processes: agent_sandbox::process::Numbers::default(),
             policy,
             metadata_env_prefix: if args.metadata_env_prefix.is_empty() {
                 "SANDBOX_".into()
@@ -281,7 +285,6 @@ async fn run(args: Args) -> Result<Instant, Box<dyn std::error::Error>> {
         },
         shutdown: shutdown_rx.clone(),
         watches: watching::WatchSlots::new(64),
-        buffered: exec::buffer_budget(args.output_budget),
     });
 
     let listens = if args.listen.is_empty() {

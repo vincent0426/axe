@@ -1,7 +1,9 @@
 use std::io;
 
 /// Errors carry the category a caller branches on; the message is for humans.
+/// New categories may be added, so a match needs a fallback arm.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum Error {
     #[error("{0}")]
     InvalidArgument(String),

@@ -261,9 +261,6 @@ impl State {
 }
 
 /// 128 random bits as lowercase hex.
-pub(crate) fn random_id() -> String {
-    let mut buf = [0u8; 16];
-    let n = rustix::rand::getrandom(&mut buf, rustix::rand::GetRandomFlags::empty());
-    assert_eq!(n.ok(), Some(buf.len()), "getrandom failed");
-    buf.iter().map(|b| format!("{b:02x}")).collect()
+fn random_id() -> String {
+    crate::process::ProcessId::random().to_string()
 }

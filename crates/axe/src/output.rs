@@ -28,6 +28,15 @@ use crate::error::{Error, Result};
 /// and each costs the writer a scan.
 pub const MAX_LOSSLESS_READERS: usize = 64;
 
+/// How a reader treats output it has not read yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Delivery {
+    /// Hold back the process rather than miss a byte, as a terminal does.
+    Lossless,
+    /// Never slow the process; report evicted output as [`Item::Gap`].
+    Lossy,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Stream {
     Stdout,
@@ -136,6 +145,8 @@ impl State {
     }
 }
 
+/// One process's output. Only the engine writes to it; everyone else reads
+/// it through a [`Reader`].
 #[derive(Debug)]
 pub struct OutputLog {
     state: Mutex<State>,
@@ -147,7 +158,7 @@ pub struct OutputLog {
 
 impl OutputLog {
     /// `capacity` is clamped so that a single chunk always fits.
-    pub fn new(capacity: usize) -> Arc<Self> {
+    pub(crate) fn new(capacity: usize) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(State {
                 chunks: VecDeque::new(),
@@ -180,7 +191,7 @@ impl OutputLog {
 
     /// Appends `data`, waiting while lossless readers would lose bytes.
     /// Chunks larger than the capacity are split.
-    pub async fn write(&self, stream: Stream, mut data: Bytes) {
+    pub(crate) async fn write(&self, stream: Stream, mut data: Bytes) {
         while !data.is_empty() {
             let take = data.len().min(self.lock().capacity);
             let part = data.split_to(take);
@@ -218,7 +229,7 @@ impl OutputLog {
     }
 
     /// Marks the end of output. Pending and future writes are dropped.
-    pub fn close(&self) {
+    pub(crate) fn close(&self) {
         self.lock().closed = true;
         self.appended.notify_waiters();
         self.consumed.notify_waiters();
@@ -227,7 +238,8 @@ impl OutputLog {
     /// Creates a reader starting at `from` (clamped to the end of the log),
     /// or at the oldest retained byte when `from` is `None`. Fails when the
     /// log already has [`MAX_LOSSLESS_READERS`] lossless readers.
-    pub fn reader(self: &Arc<Self>, from: Option<u64>, lossless: bool) -> Result<Reader> {
+    pub fn reader(self: &Arc<Self>, from: Option<u64>, delivery: Delivery) -> Result<Reader> {
+        let lossless = delivery == Delivery::Lossless;
         let mut s = self.lock();
         if lossless && s.lossless.len() >= MAX_LOSSLESS_READERS {
             return Err(Error::ResourceExhausted(format!(
@@ -320,7 +332,7 @@ mod tests {
         let at = |offset, stream, stream_offset, data: &'static [u8]| {
             Some(Item::Chunk(Chunk { offset, stream, stream_offset, data: Bytes::from_static(data) }))
         };
-        let mut r = log.reader(None, false).unwrap();
+        let mut r = log.reader(None, Delivery::Lossy).unwrap();
         assert_eq!(r.next().await, at(0, Stream::Stdout, 0, b"out1"));
         assert_eq!(r.next().await, at(4, Stream::Stderr, 0, b"err"));
         assert_eq!(r.next().await, at(7, Stream::Stdout, 4, b"out2"));
@@ -331,7 +343,7 @@ mod tests {
     async fn resumes_mid_chunk_from_an_offset() {
         let log = OutputLog::new(1024);
         log.write(Stream::Stdout, Bytes::from_static(b"hello world")).await;
-        let mut r = log.reader(Some(6), false).unwrap();
+        let mut r = log.reader(Some(6), Delivery::Lossy).unwrap();
         assert_eq!(r.try_next(), Some(chunk(6, Stream::Stdout, b"world")));
         assert_eq!(r.try_next(), None);
     }
@@ -342,7 +354,7 @@ mod tests {
         log.write(Stream::Stdout, Bytes::from_static(b"abcdef")).await;
         assert_eq!(log.window(), Window { start: 2, end: 6 });
 
-        let mut late = log.reader(Some(0), false).unwrap();
+        let mut late = log.reader(Some(0), Delivery::Lossy).unwrap();
         assert_eq!(late.try_next(), Some(Item::Gap { from: 0, to: 2 }));
         assert_eq!(late.try_next(), Some(chunk(2, Stream::Stdout, b"cd")));
         assert_eq!(late.try_next(), Some(chunk(4, Stream::Stdout, b"ef")));
@@ -351,7 +363,7 @@ mod tests {
     #[tokio::test]
     async fn lossy_reader_that_falls_behind_sees_a_gap_and_never_blocks_the_writer() {
         let log = OutputLog::new(4);
-        let mut r = log.reader(None, false).unwrap();
+        let mut r = log.reader(None, Delivery::Lossy).unwrap();
         log.write(Stream::Stdout, Bytes::from_static(b"abcd")).await;
         log.write(Stream::Stdout, Bytes::from_static(b"ef")).await;
         assert_eq!(r.try_next(), Some(Item::Gap { from: 0, to: 2 }));
@@ -362,7 +374,7 @@ mod tests {
     #[tokio::test]
     async fn lossless_reader_blocks_the_writer_until_it_reads() {
         let log = OutputLog::new(4);
-        let mut r = log.reader(None, true).unwrap();
+        let mut r = log.reader(None, Delivery::Lossless).unwrap();
         log.write(Stream::Stdout, Bytes::from_static(b"abcd")).await;
 
         let writer = {
@@ -381,7 +393,7 @@ mod tests {
     #[tokio::test]
     async fn dropping_a_lossless_reader_releases_the_writer() {
         let log = OutputLog::new(2);
-        let r = log.reader(None, true).unwrap();
+        let r = log.reader(None, Delivery::Lossless).unwrap();
         log.write(Stream::Stdout, Bytes::from_static(b"ab")).await;
         let writer = {
             let log = Arc::clone(&log);
@@ -397,17 +409,18 @@ mod tests {
     #[test]
     fn lossless_readers_are_capped_and_released_on_drop() {
         let log = OutputLog::new(64);
-        let mut readers: Vec<_> = (0..MAX_LOSSLESS_READERS).map(|_| log.reader(None, true).unwrap()).collect();
-        assert!(matches!(log.reader(None, true), Err(Error::ResourceExhausted(_))));
-        log.reader(None, false).expect("lossy readers are not capped");
+        let mut readers: Vec<_> =
+            (0..MAX_LOSSLESS_READERS).map(|_| log.reader(None, Delivery::Lossless).unwrap()).collect();
+        assert!(matches!(log.reader(None, Delivery::Lossless), Err(Error::ResourceExhausted(_))));
+        log.reader(None, Delivery::Lossy).expect("lossy readers are not capped");
         readers.pop();
-        log.reader(None, true).expect("a dropped reader frees its slot");
+        log.reader(None, Delivery::Lossless).expect("a dropped reader frees its slot");
     }
 
     #[tokio::test]
     async fn waiting_reader_wakes_on_write_and_on_close() {
         let log = OutputLog::new(64);
-        let mut r = log.reader(None, false).unwrap();
+        let mut r = log.reader(None, Delivery::Lossy).unwrap();
         let reader = tokio::spawn(async move {
             let first = r.next().await;
             let second = r.next().await;

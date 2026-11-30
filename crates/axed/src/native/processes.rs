@@ -4,15 +4,18 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use axe::output::{Item, Stream as OutStream};
-use axe::{Command, Limits, Process, SpawnOptions, Status as ProcStatus, WinSize};
+use axe::output::{Delivery, Item, Stream as OutStream};
+use axe::{
+    CaptureLimits, Command, IfRunning, Limits, Owned, Process, ProcessId, Replay, SignalTarget, SpawnOptions,
+    Status as ProcStatus, WinSize,
+};
 use axe_proto::axe::v1 as pb;
 use futures::StreamExt;
 use tonic::{Request, Response, Status, Streaming};
 
 use crate::Daemon;
 use crate::errors::status;
-use crate::exec::{self, EventStream, KillOnDrop, async_stream};
+use crate::exec::{self, EventStream, async_stream};
 
 pub struct Processes {
     daemon: Arc<Daemon>,
@@ -26,9 +29,11 @@ impl Processes {
     fn lookup(&self, r: Option<&pb::ProcessRef>) -> Result<Arc<Process>, Status> {
         let sup = &self.daemon.supervisor;
         match r.and_then(|r| r.r#ref.as_ref()) {
-            Some(pb::process_ref::Ref::Id(id)) => {
-                sup.get_by_handle(id).ok_or_else(|| Status::not_found(format!("process {id} not found")))
-            }
+            Some(pb::process_ref::Ref::Id(id)) => id
+                .parse::<ProcessId>()
+                .ok()
+                .and_then(|p| sup.get(p))
+                .ok_or_else(|| Status::not_found(format!("process {id} not found"))),
             Some(pb::process_ref::Ref::Name(n)) => {
                 sup.get_by_name(n).ok_or_else(|| Status::not_found(format!("no process named {n:?}")))
             }
@@ -39,7 +44,7 @@ impl Processes {
     fn command(&self, spec: Option<pb::Spec>) -> Result<Command, Status> {
         let spec =
             spec.filter(|s| !s.command.is_empty()).ok_or_else(|| Status::invalid_argument("command is required"))?;
-        let mut cmd = Command::new(spec.command, exec::strict_cwd(&self.daemon, &spec.cwd)?);
+        let mut cmd = Command::new(spec.command, exec::cwd(&self.daemon.root, &spec.cwd)?);
         cmd.env = spec.env.into_iter().collect();
         cmd.user = exec::user(&spec.user)?;
         cmd.limits = limits(spec.limits)?;
@@ -47,14 +52,19 @@ impl Processes {
         Ok(cmd)
     }
 
-    fn start_command(&self, req: pb::StartRequest) -> Result<(Command, usize), Status> {
-        let mut cmd = self.command(req.spec)?;
-        cmd.labels = req.labels.into_iter().collect::<BTreeMap<_, _>>();
-        cmd.name = Some(req.name).filter(|n| !n.is_empty());
-        cmd.request_id = Some(req.request_id).filter(|r| !r.is_empty());
-        let retain =
+    fn start_command(&self, req: pb::StartRequest) -> Result<(Command, SpawnOptions), Status> {
+        let cmd = self.command(req.spec)?;
+        let retain_bytes =
             usize::try_from(req.retain_bytes).map_err(|_| Status::invalid_argument("retain_bytes too large"))?;
-        Ok((cmd, retain))
+        let opts = SpawnOptions {
+            retain_bytes,
+            keep: true,
+            attach: None,
+            name: Some(req.name).filter(|n| !n.is_empty()),
+            request_id: Some(req.request_id).filter(|r| !r.is_empty()),
+            labels: req.labels.into_iter().collect::<BTreeMap<_, _>>(),
+        };
+        Ok((cmd, opts))
     }
 
     async fn describe(&self, p: &Process) -> pb::Process {
@@ -100,13 +110,12 @@ fn exit(e: &axe::Exit) -> pb::Exit {
 
 pub async fn describe(p: &Process, instance: &str) -> pb::Process {
     let window = p.output().window();
-    let cmd = p.command();
     let mut out = pb::Process {
-        id: p.handle().to_string(),
-        name: cmd.name.clone().unwrap_or_default(),
+        id: p.id().to_string(),
+        name: p.name().unwrap_or_default().to_string(),
         pid: p.pid(),
-        command: cmd.argv.clone(),
-        labels: cmd.labels.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+        command: p.command().argv.clone(),
+        labels: p.labels().iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
         state: pb::State::Running as i32,
         terminal: p.has_pty(),
         started_at: timestamp(p.started_at()),
@@ -154,15 +163,16 @@ fn follow(
     process: Arc<Process>,
     reader: axe::output::Reader,
     instance: String,
-    follow: bool,
-    owner: Option<KillOnDrop>,
+    replay: Replay,
+    owner: Option<Owned>,
 ) -> EventStream<pb::ProcessEvent> {
     async_stream(move |tx| async move {
         let _owner = owner;
         let started = describe(&process, &instance).await;
         tx.send(event(pb::process_event::Event::Started(started))).await?;
-        let exited = async { event(pb::process_event::Event::Exited(describe(&process, &instance).await)) };
-        exec::replay(&tx, &process, reader, follow, |item| Some(output_event(item)), exited).await
+        let (process, instance) = (&process, &instance);
+        let exited = |_| async move { event(pb::process_event::Event::Exited(describe(process, instance).await)) };
+        exec::replay(&tx, process.events(reader, replay), |item| Some(output_event(item)), exited).await
     })
 }
 
@@ -172,39 +182,33 @@ impl pb::processes_server::Processes for Processes {
     type AttachStream = EventStream<pb::ProcessEvent>;
 
     async fn start(&self, req: Request<pb::StartRequest>) -> Result<Response<pb::Process>, Status> {
-        let (cmd, retain_bytes) = self.start_command(req.into_inner())?;
-        let (process, _) = self
-            .daemon
-            .supervisor
-            .spawn(cmd, SpawnOptions { retain_bytes, keep: true, attach: None })
-            .map_err(status)?;
+        let (cmd, opts) = self.start_command(req.into_inner())?;
+        let (process, _) = self.daemon.supervisor.spawn(cmd, opts).map_err(status)?;
         let p = self.describe(&process).await;
         Ok(Response::new(p))
     }
 
     async fn run(&self, req: Request<pb::RunRequest>) -> Result<Response<Self::RunStream>, Status> {
         let req = req.into_inner();
-        let (cmd, retain_bytes) = self.start_command(req.start.unwrap_or_default())?;
-        let (process, reader) = self
-            .daemon
-            .supervisor
-            .spawn(cmd, SpawnOptions { retain_bytes, keep: true, attach: Some(true) })
-            .map_err(status)?;
-        let owner = (!req.detach).then(|| KillOnDrop(Arc::clone(&process)));
+        let (cmd, opts) = self.start_command(req.start.unwrap_or_default())?;
+        let opts = SpawnOptions { attach: Some(Delivery::Lossless), ..opts };
+        let (process, reader) = self.daemon.supervisor.spawn(cmd, opts).map_err(status)?;
+        let owner = (!req.detach).then(|| Owned::new(Arc::clone(&process)));
         let instance = self.daemon.supervisor.lifecycle().instance().to_string();
-        Ok(Response::new(follow(process, reader.expect("attached"), instance, true, owner)))
+        Ok(Response::new(follow(process, reader.expect("attached"), instance, Replay::Follow, owner)))
     }
 
     async fn exec(&self, req: Request<pb::ExecRequest>) -> Result<Response<pb::ExecResponse>, Status> {
         let req = req.into_inner();
         let cmd = self.command(req.spec)?;
-        let r = exec::execute(&self.daemon, cmd, req.stdout_limit_bytes, req.stderr_limit_bytes).await?;
+        let limits = CaptureLimits { stdout_bytes: req.stdout_limit_bytes, stderr_bytes: req.stderr_limit_bytes };
+        let r = self.daemon.supervisor.capture(cmd, limits).await.map_err(status)?;
         Ok(Response::new(pb::ExecResponse {
             exit: Some(exit(&r.exit)),
             stdout_truncated: r.stdout.truncated,
             stderr_truncated: r.stderr.truncated,
-            stdout: r.stdout.into_bytes(),
-            stderr: r.stderr.into_bytes(),
+            stdout: r.stdout.data,
+            stderr: r.stderr.data,
             elapsed: duration(r.elapsed),
         }))
     }
@@ -212,9 +216,11 @@ impl pb::processes_server::Processes for Processes {
     async fn attach(&self, req: Request<pb::AttachRequest>) -> Result<Response<Self::AttachStream>, Status> {
         let req = req.into_inner();
         let process = self.lookup(req.process.as_ref())?;
-        let reader = process.reader(req.from_offset, !req.lossy).map_err(status)?;
+        let delivery = if req.lossy { Delivery::Lossy } else { Delivery::Lossless };
+        let reader = process.reader(req.from_offset, delivery).map_err(status)?;
         let instance = self.daemon.supervisor.lifecycle().instance().to_string();
-        Ok(Response::new(follow(process, reader, instance, !req.no_follow, None)))
+        let replay = if req.no_follow { Replay::Snapshot } else { Replay::Follow };
+        Ok(Response::new(follow(process, reader, instance, replay, None)))
     }
 
     async fn wait(&self, req: Request<pb::ProcessRef>) -> Result<Response<pb::Process>, Status> {
@@ -234,7 +240,7 @@ impl pb::processes_server::Processes for Processes {
         let want = req.into_inner().labels;
         let mut processes = Vec::new();
         for p in self.daemon.supervisor.list() {
-            if want.iter().all(|(k, v)| p.command().labels.get(k) == Some(v)) {
+            if want.iter().all(|(k, v)| p.labels().get(k) == Some(v)) {
                 let d = self.describe(&p).await;
                 processes.push(d);
             }
@@ -273,7 +279,8 @@ impl pb::processes_server::Processes for Processes {
         if req.signal <= 0 {
             return Err(Status::invalid_argument("signal must be positive"));
         }
-        process.signal(req.signal, req.leader_only).map_err(status)?;
+        let target = if req.leader_only { SignalTarget::Leader } else { SignalTarget::Group };
+        process.signal(req.signal, target).map_err(status)?;
         Ok(Response::new(pb::SignalResponse {}))
     }
 
@@ -287,7 +294,8 @@ impl pb::processes_server::Processes for Processes {
     async fn remove(&self, req: Request<pb::RemoveRequest>) -> Result<Response<pb::RemoveResponse>, Status> {
         let req = req.into_inner();
         let process = self.lookup(req.process.as_ref())?;
-        self.daemon.supervisor.remove(process.id(), req.kill).await.map_err(status)?;
+        let if_running = if req.kill { IfRunning::Kill } else { IfRunning::Fail };
+        self.daemon.supervisor.remove(process.id(), if_running).await.map_err(status)?;
         Ok(Response::new(pb::RemoveResponse {}))
     }
 }

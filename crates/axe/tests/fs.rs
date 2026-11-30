@@ -87,13 +87,38 @@ fn symlinks_inside_the_root_are_followed_including_absolute_ones() {
 }
 
 #[test]
-fn absolute_request_paths_map_into_the_root() {
+fn a_strict_root_refuses_absolute_paths_outside_it() {
     let sb = Sandbox::new();
     sb.put("a.txt", b"x");
     let under_root = format!("{}/a.txt", sb.root.path().display());
     assert_eq!(sb.read(&under_root), b"x");
-    assert!(matches!(sb.root.stat("/etc/passwd-not-here"), Err(Error::NotFound(_))));
-    assert_eq!(sb.root.stat("/").unwrap().kind, Kind::Directory);
+    sb.put("etc/passwd", b"inside");
+    denied(sb.root.stat("/etc/passwd"));
+    denied(sb.root.stat("/"));
+    denied(sb.root.create("/etc/new", 0o644, WriteMode::Replace));
+    denied(sb.root.dir("/etc"));
+    // Checked before the source: a missing source does not hide the escape.
+    denied(sb.root.transfer("missing", "/tmp/x", Transfer::Copy, false));
+    assert!(!sb.host("etc/new").exists());
+}
+
+#[test]
+fn a_lenient_root_takes_absolute_paths_outside_it_as_relative() {
+    let sb = Sandbox::new();
+    let lenient = sb.root.lenient().unwrap();
+    sb.put("etc/passwd", b"inside");
+    let under_root = format!("{}/etc/passwd", sb.root.path().display());
+    assert_eq!(lenient.stat(&under_root).unwrap().size, 6);
+    assert_eq!(lenient.stat("/etc/passwd").unwrap().size, 6);
+    assert!(matches!(lenient.stat("/etc/passwd-not-here"), Err(Error::NotFound(_))));
+    assert_eq!(lenient.stat("/").unwrap().kind, Kind::Directory);
+    assert_eq!(lenient.dir("/etc").unwrap().path(), sb.host("etc"));
+    lenient.transfer("/etc/passwd", "/etc/copy", Transfer::Copy, false).unwrap();
+    assert_eq!(sb.read("etc/copy"), b"inside");
+    // Confinement is the same in both modes.
+    denied(lenient.stat("../outside/secret"));
+    symlink(&sb.outside, sb.host("abs")).unwrap();
+    denied(lenient.stat("abs/secret"));
 }
 
 #[test]
@@ -145,9 +170,10 @@ fn remove_deletes_links_not_targets_and_guards_the_root() {
     assert!(sb.host("keep/f").exists());
 
     assert!(matches!(sb.root.remove("keep", false), Err(Error::Conflict(_))));
-    assert!(matches!(sb.root.remove("/", false), Err(Error::Conflict(_))));
+    assert!(matches!(sb.root.remove(".", false), Err(Error::Conflict(_))));
+    assert!(matches!(sb.root.lenient().unwrap().remove("/", false), Err(Error::Conflict(_))));
     assert!(matches!(sb.root.remove("missing", false), Err(Error::NotFound(_))));
-    sb.root.remove("/", true).unwrap();
+    sb.root.remove(".", true).unwrap();
     assert!(sb.root.path().exists());
     assert_eq!(std::fs::read_dir(sb.root.path()).unwrap().count(), 0);
 }
@@ -170,8 +196,16 @@ fn listing_is_ordered_depth_limited_and_hides_escaping_links() {
     symlink(&sb.outside, sb.host("d-escape")).unwrap();
     symlink("missing", sb.host("e-broken")).unwrap();
 
-    let flat: Vec<_> = sb.root.list("", Some(1), 10).unwrap().into_iter().map(|e| (e.name, e.kind)).collect();
-    assert_eq!(flat, [("a.txt".into(), Kind::File), ("b".into(), Kind::Directory), ("c-link".into(), Kind::Directory)]);
+    let expected: [(String, Kind); 3] =
+        [("a.txt".into(), Kind::File), ("b".into(), Kind::Directory), ("c-link".into(), Kind::Directory)];
+    let flat = |root: &Root, request| -> Vec<_> {
+        root.list(request, Some(1), 10).unwrap().into_iter().map(|e| (e.name, e.kind)).collect()
+    };
+    assert_eq!(flat(&sb.root, ""), expected);
+    assert_eq!(flat(&sb.root, "."), expected);
+    let absolute = sb.root.path().display().to_string();
+    assert_eq!(flat(&sb.root, &absolute), expected);
+    assert_eq!(flat(&sb.root.lenient().unwrap(), "/"), expected);
 
     let deep: Vec<_> = sb.root.list("", None, 10).unwrap().into_iter().map(|e| e.name).collect();
     assert_eq!(deep, ["a.txt", "b", "b/inner", "b/inner/deep.txt", "c-link"]);
@@ -258,14 +292,15 @@ fn extract_enforces_size_limits() {
 }
 
 #[test]
-fn dir_path_resolves_working_directories_inside_the_root() {
+fn dir_resolves_working_directories_inside_the_root() {
     let sb = Sandbox::new();
     std::fs::create_dir(sb.host("work")).unwrap();
     symlink(&sb.outside, sb.host("out")).unwrap();
-    assert_eq!(sb.root.dir_path("work").unwrap(), sb.host("work"));
-    denied(sb.root.dir_path("out"));
+    assert_eq!(sb.root.dir("work").unwrap().path(), sb.host("work"));
+    assert_eq!(sb.root.dir(".").unwrap().path(), sb.root.path());
+    denied(sb.root.dir("out"));
     sb.put("f", b"");
-    assert!(matches!(sb.root.dir_path("f"), Err(Error::InvalidArgument(_))));
+    assert!(matches!(sb.root.dir("f"), Err(Error::InvalidArgument(_))));
 }
 
 #[test]
@@ -328,7 +363,7 @@ fn deep_trees_are_listed_copied_and_removed() {
     assert_eq!(sb.root.list("copy", None, usize::MAX).unwrap().len(), DEPTH);
 
     sb.root.remove("d", true).unwrap();
-    sb.root.remove("/", true).unwrap();
+    sb.root.lenient().unwrap().remove("/", true).unwrap();
     assert_eq!(std::fs::read_dir(sb.root.path()).unwrap().count(), 0);
 }
 

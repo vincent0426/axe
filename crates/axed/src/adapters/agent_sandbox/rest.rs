@@ -313,7 +313,7 @@ async fn get_file(d: Arc<Daemon>, req: Request) -> ApiResult {
     let path = file_path(req.uri())?;
 
     let p = path.clone();
-    let opened = blocking(&d.root, move |root| root.open(&p)).await?;
+    let opened = blocking(&d.agent_sandbox.root, move |root| root.open(&p)).await?;
     let entry = match &opened {
         Opened::File(_, e) | Opened::Directory(e) => e.clone(),
     };
@@ -333,7 +333,8 @@ async fn get_file(d: Arc<Daemon>, req: Request) -> ApiResult {
         Opened::Directory(_) => {
             let depth = if recursive { max_depth } else { Some(1) };
             let p = path.clone();
-            let entries = blocking(&d.root, move |root| root.list(&p, depth, MAX_LISTING_ENTRIES)).await?;
+            let entries =
+                blocking(&d.agent_sandbox.root, move |root| root.list(&p, depth, MAX_LISTING_ENTRIES)).await?;
             let listing = DirectoryListing {
                 path: if path.starts_with('/') { path } else { format!("/{path}") },
                 entries: entries.into_iter().map(FileEntry::from).collect(),
@@ -562,7 +563,7 @@ async fn put_file(d: Arc<Daemon>, req: Request) -> ApiResult {
         }
         let body = upload_body(req, d.agent_sandbox.idle_timeout).await?;
         let reader = tokio_util::io::SyncIoBridge::new(tokio_util::io::StreamReader::new(body));
-        blocking(&d.root, move |root| root.extract_tar(&path, mode, reader, EXTRACT_LIMITS)).await?;
+        blocking(&d.agent_sandbox.root, move |root| root.extract_tar(&path, mode, reader, EXTRACT_LIMITS)).await?;
         return Ok(StatusCode::NO_CONTENT.into_response());
     }
     if want == Some(Kind::Directory) {
@@ -573,12 +574,12 @@ async fn put_file(d: Arc<Daemon>, req: Request) -> ApiResult {
             return Err(ApiError::bad("If-None-Match cannot be used with type=directory"));
         }
         let parents = query.bool("parents")?;
-        blocking(&d.root, move |root| root.mkdir(&path, mode, parents)).await?;
+        blocking(&d.agent_sandbox.root, move |root| root.mkdir(&path, mode, parents)).await?;
         return Ok(StatusCode::NO_CONTENT.into_response());
     }
 
     let p = path.clone();
-    let existing = blocking(&d.root, move |root| match root.stat(&p) {
+    let existing = blocking(&d.agent_sandbox.root, move |root| match root.stat(&p) {
         Ok(e) => Ok(Some(e.kind)),
         Err(Error::NotFound(_)) => Ok(None),
         Err(e) => Err(e),
@@ -597,12 +598,12 @@ async fn put_file(d: Arc<Daemon>, req: Request) -> ApiResult {
 
     let body = upload_body(req, d.agent_sandbox.idle_timeout).await?;
     if append && !create_only {
-        let file = blocking(&d.root, move |root| root.append(&path, mode)).await?;
+        let file = blocking(&d.agent_sandbox.root, move |root| root.append(&path, mode)).await?;
         write_body(Sink::InPlace(file), body, "append").await?;
         return Ok(StatusCode::NO_CONTENT.into_response());
     }
     let write_mode = if create_only { WriteMode::CreateOnly } else { WriteMode::Replace };
-    let pending = blocking(&d.root, move |root| root.create(&path, mode, write_mode)).await?;
+    let pending = blocking(&d.agent_sandbox.root, move |root| root.create(&path, mode, write_mode)).await?;
     write_body(Sink::Replace(pending), body, "write").await?.finish().await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
@@ -610,7 +611,7 @@ async fn put_file(d: Arc<Daemon>, req: Request) -> ApiResult {
 async fn delete_file(d: Arc<Daemon>, req: Request) -> ApiResult {
     let recursive = Query::parse(req.uri()).bool("recursive")?;
     let path = file_path(req.uri())?;
-    blocking(&d.root, move |root| root.remove(&path, recursive)).await?;
+    blocking(&d.agent_sandbox.root, move |root| root.remove(&path, recursive)).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
@@ -628,6 +629,6 @@ async fn post_file(d: Arc<Daemon>, req: Request) -> ApiResult {
         .filter(|v| !v.is_empty())
         .ok_or_else(|| ApiError::bad("destination is required"))?
         .to_string();
-    blocking(&d.root, move |root| root.transfer(&src, &dst, how, overwrite)).await?;
+    blocking(&d.agent_sandbox.root, move |root| root.transfer(&src, &dst, how, overwrite)).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }

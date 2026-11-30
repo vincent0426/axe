@@ -20,6 +20,10 @@ impl Root {
     /// Moves or copies `src` to `dst`. Symlinks are transferred as links.
     /// `overwrite` replaces a file with a file, never a directory.
     pub fn transfer(&self, src: &str, dst: &str, how: Transfer, overwrite: bool) -> Result<()> {
+        // A destination outside a strict root fails even when the source is
+        // missing.
+        self.reject_outside(src)?;
+        self.reject_outside(dst)?;
         let from = self.locate(src, Final::NoFollow, false)?;
         let Some(from_name) = from.name.as_deref() else {
             return Err(Error::InvalidArgument("cannot move or copy a directory into itself".into()));

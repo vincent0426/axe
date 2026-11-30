@@ -43,7 +43,7 @@ axed takes sandboxd's command line as Go parses it: every sandboxd flag, with th
 
 ## Additions
 
-- axed also serves AXE's native API, [`axe.v1`](/reference/native-api), on every listener. It is a separate API with its own string process ids. The adapter's integer ids are the engine's internal ids, so `WriteStdin`, `SendSignal` and `ResizeTTY` accept the id of any tracked process, including ones started through `axe.v1` or Agent Substrate's API, but only the adapter's `Start` stream reports that id.
+- axed also serves AXE's native API, [`axe.v1`](/reference/native-api), on every listener. It is a separate API with its own string process ids. The adapter numbers only the processes started through its own `Start`, counting up from 1, and `WriteStdin`, `SendSignal` and `ResizeTTY` find only those; processes started through `axe.v1` or Agent Substrate's API have no integer id and take none.
 - With `--agent-substrate`, axed also serves Agent Substrate's guest API. See [Agent Substrate API](/reference/agent-substrate-api).
 - New flags: `--listen`, `--agent-sandbox`, `--agent-substrate`, `--on-sigterm`, `--cgroups`, `--retain`, `--max-retain`, `--max-finished`, `--output-budget`, `--max-processes` and `--log-format`. `--rest-port 0` lets the kernel pick a port.
 

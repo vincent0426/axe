@@ -11,8 +11,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axe::fs::{Opened, WriteMode};
-use axe::output::{Item, Stream as OutStream};
-use axe::{Command, Limits, Process, SpawnOptions, Status as ProcStatus, Stdio};
+use axe::output::{Delivery, Item, Stream as OutStream};
+use axe::{Command, Limits, Process, ProcessId, Replay, SignalTarget, SpawnOptions, Status as ProcStatus, Stdio};
 use axe_proto::ateenv::v1alpha as pb;
 use futures::StreamExt;
 use tonic::{Request, Response, Status, Streaming};
@@ -37,13 +37,16 @@ impl ProcessService {
         if id.is_empty() {
             return Err(Status::invalid_argument("process_id is required"));
         }
-        self.daemon.supervisor.get_by_handle(id).ok_or_else(|| Status::not_found(format!("process {id} not found")))
+        id.parse::<ProcessId>()
+            .ok()
+            .and_then(|p| self.daemon.supervisor.get(p))
+            .ok_or_else(|| Status::not_found(format!("process {id} not found")))
     }
 }
 
 fn describe(p: &Process) -> pb::Process {
     let mut out = pb::Process {
-        process_id: p.handle().to_string(),
+        process_id: p.id().to_string(),
         command: p.command().argv.clone(),
         pid: p.pid(),
         state: pb::ProcessState::Running as i32,
@@ -72,7 +75,7 @@ impl pb::process_service_server::ProcessService for ProcessService {
         if req.command.is_empty() {
             return Err(Status::invalid_argument("command is required"));
         }
-        let mut cmd = Command::new(req.command, exec::strict_cwd(&self.daemon, &req.cwd)?);
+        let mut cmd = Command::new(req.command, exec::cwd(&self.daemon.root, &req.cwd)?);
         cmd.env = req.env.into_iter().collect();
         cmd.stdio = Stdio::Pipes { stdin: req.stdin };
         let timeout = req.timeout.and_then(|d| Duration::try_from(d).ok()).filter(|d| !d.is_zero());
@@ -101,8 +104,9 @@ impl pb::process_service_server::ProcessService for ProcessService {
         };
         let (from_out, from_err) = (want(OutStream::Stdout), want(OutStream::Stderr));
         // A follower reads losslessly; a snapshot takes what is retained.
-        let reader = process.reader(None, req.follow).map_err(status)?;
-        let follow = req.follow;
+        let (delivery, replay) =
+            if req.follow { (Delivery::Lossless, Replay::Follow) } else { (Delivery::Lossy, Replay::Snapshot) };
+        let events = process.events(process.reader(None, delivery).map_err(status)?, replay);
         Ok(Response::new(async_stream(move |tx| async move {
             let emit = |item| {
                 // This protocol has no gap notion: evicted bytes are simply
@@ -119,8 +123,8 @@ impl pb::process_service_server::ProcessService for ProcessService {
                     OutStream::Stderr => pb::process_output::Output::Stderr(data),
                 }))
             };
-            let exited = async { output(pb::process_output::Output::Exit(describe(&process))) };
-            exec::replay(&tx, &process, reader, follow, emit, exited).await
+            let exited = |_| async { output(pb::process_output::Output::Exit(describe(&process))) };
+            exec::replay(&tx, events, emit, exited).await
         })))
     }
 
@@ -156,7 +160,7 @@ impl pb::process_service_server::ProcessService for ProcessService {
         if !matches!(process.status(), ProcStatus::Running) {
             return Err(Status::failed_precondition(format!("process {} has exited", req.process_id)));
         }
-        process.signal(req.signal, false).map_err(status)?;
+        process.signal(req.signal, SignalTarget::Group).map_err(status)?;
         Ok(Response::new(describe(&process)))
     }
 }
@@ -180,7 +184,6 @@ impl pb::file_system_service_server::FileSystemService for FileSystemService {
         if req.path.is_empty() {
             return Err(Status::invalid_argument("path is required"));
         }
-        self.daemon.root.reject_outside(&req.path).map_err(status)?;
         let root = Arc::clone(&self.daemon.root);
         let opened = fileio::blocking(&root, move |root| -> axe::Result<Option<std::fs::File>> {
             match root.open(&req.path) {
@@ -216,7 +219,6 @@ impl pb::file_system_service_server::FileSystemService for FileSystemService {
         if first.seek_offset < 0 {
             return Err(Status::invalid_argument("seek_offset must not be negative"));
         }
-        self.daemon.root.reject_outside(&first.path).map_err(status)?;
         let mode = fileio::mode_or(first.mode, 0o644);
         let (path, offset) = (first.path.clone(), first.seek_offset as u64);
         let root = Arc::clone(&self.daemon.root);

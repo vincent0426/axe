@@ -56,7 +56,7 @@ impl pb::file_watcher_service_server::FileWatcherService for WatcherService {
         let (watcher, slot) = self
             .daemon
             .watches
-            .open(&self.daemon.root, req.path, req.recursive, |e| match e {
+            .open(&self.daemon.agent_sandbox.root, req.path, req.recursive, |e| match e {
                 axe::Error::NotFound(_) => Status::not_found(format!("watch path does not exist: {path}")),
                 axe::Error::InvalidArgument(_) => {
                     Status::invalid_argument(format!("watch path is not a directory: {path}"))

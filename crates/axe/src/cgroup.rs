@@ -26,18 +26,22 @@ pub struct Cgroups {
 }
 
 impl Cgroups {
-    /// Takes over the cgroup this process runs in. The daemon moves itself
-    /// into an `axed` leaf so the base can delegate controllers to per-process
-    /// children. Refuses when other processes share the cgroup, unless this
-    /// is PID 1, because moving them would surprise their owner.
-    pub fn setup(mount: &Path) -> Result<Self> {
+    /// Takes over the cgroup this process runs in, under the cgroup v2
+    /// `mount`. This process moves itself into a child named `leaf` so the
+    /// base can delegate controllers to per-process children. Refuses when
+    /// other processes share the cgroup, unless this is PID 1, because
+    /// moving them would surprise their owner.
+    pub fn setup(mount: &Path, leaf: &str) -> Result<Self> {
+        if leaf.is_empty() || leaf.contains('/') || leaf == "." || leaf == ".." {
+            return Err(Error::InvalidArgument(format!("cgroup leaf {leaf:?} must be a plain directory name")));
+        }
         let own = fs::read_to_string("/proc/self/cgroup").context(|| "read /proc/self/cgroup".into())?;
         let rel = own
             .lines()
             .find_map(|l| l.strip_prefix("0::"))
             .ok_or_else(|| Error::FailedPrecondition("cgroup v2 is not mounted in unified mode".into()))?;
         let base = mount.join(rel.trim_start_matches('/'));
-        let leaf = base.join("axed");
+        let leaf_path = base.join(leaf);
 
         let me = std::process::id();
         let procs = read_pids(&base.join("cgroup.procs"))?;
@@ -47,11 +51,11 @@ impl Cgroups {
                 base.display()
             )));
         }
-        mkdir(&leaf)?;
-        remove_stale(&base);
+        mkdir(&leaf_path)?;
+        remove_stale(&base, leaf);
         for pid in procs {
             // Kernel threads and exiting tasks cannot move; ignore them.
-            let _ = fs::write(leaf.join("cgroup.procs"), pid.to_string());
+            let _ = fs::write(leaf_path.join("cgroup.procs"), pid.to_string());
         }
         let available =
             fs::read_to_string(base.join("cgroup.controllers")).context(|| "read cgroup.controllers".into())?;
@@ -205,16 +209,17 @@ pub(crate) fn request_frozen_all<'a>(cgroups: &[&'a Cgroup], frozen: bool) -> Re
     Ok(done)
 }
 
-/// Removes per-process cgroups left by an earlier run, with whatever still
-/// runs in them.
-fn remove_stale(base: &Path) {
+/// Removes per-process cgroups (`p` and a process id) left by an earlier
+/// run, with whatever still runs in them. `leaf` is never one of them.
+fn remove_stale(base: &Path, leaf: &str) {
     let Ok(entries) = fs::read_dir(base) else { return };
     for e in entries.flatten() {
         let name = e.file_name();
         let stale = name
             .to_str()
+            .filter(|n| *n != leaf)
             .and_then(|n| n.strip_prefix('p'))
-            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
         if stale && e.file_type().is_ok_and(|t| t.is_dir()) {
             tracing::warn!(cgroup = %e.path().display(), "removing a stale per-process cgroup");
             Cgroup { path: e.path() }.destroy();
@@ -241,23 +246,31 @@ mod tests {
     #[test]
     fn an_existing_per_process_cgroup_is_never_reused() {
         let base = tempfile::tempdir().unwrap();
-        fs::create_dir(base.path().join("p1")).unwrap();
+        let taken = ProcessId::random();
+        fs::create_dir(base.path().join(format!("p{taken}"))).unwrap();
         let cgroups = Cgroups { base: base.path().to_path_buf() };
-        assert!(cgroups.create(ProcessId(1), &Limits::default()).is_err());
-        cgroups.create(ProcessId(2), &Limits::default()).expect("a fresh id gets a fresh cgroup");
+        assert!(cgroups.create(taken, &Limits::default()).is_err());
+        let fresh = ProcessId::random();
+        let _cg = cgroups.create(fresh, &Limits::default()).expect("a fresh id gets a fresh cgroup");
+        assert!(base.path().join(format!("p{fresh}")).is_dir(), "the cgroup is named after the process id");
     }
 
     #[test]
     fn setup_removes_only_stale_per_process_cgroups() {
         let base = tempfile::tempdir().unwrap();
-        for d in ["p1", "p23", "axed", "p", "px1", "other"] {
+        let id = format!("p{}", ProcessId::random());
+        for d in ["p1", "p23", id.as_str(), "axed", "p", "px1", "other", "pab12"] {
             fs::create_dir(base.path().join(d)).unwrap();
         }
-        remove_stale(base.path());
+        remove_stale(base.path(), "pab12");
         let mut left: Vec<_> =
             fs::read_dir(base.path()).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
         left.sort();
-        assert_eq!(left, ["axed", "other", "p", "px1"]);
+        assert_eq!(
+            left,
+            ["axed", "other", "p", "pab12", "px1"],
+            "the leaf survives even when it looks like a process's"
+        );
     }
 
     #[test]

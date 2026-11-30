@@ -1,5 +1,6 @@
 //! The handle to a running or finished process: stdin, signals, kills.
 
+use std::collections::BTreeMap;
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::Arc;
@@ -14,7 +15,7 @@ use tokio::sync::{Mutex as AsyncMutex, watch};
 
 use super::{Command, Exit, ProcessId, Status, WinSize};
 use crate::error::{Error, IoContext, Result};
-use crate::output::{OutputLog, Reader};
+use crate::output::{Delivery, OutputLog, Reader};
 use crate::reaper::{ExitStatus, Usage};
 
 #[derive(Debug)]
@@ -23,10 +24,23 @@ pub(super) enum Stdin {
     Pty(Arc<AsyncFd<OwnedFd>>),
 }
 
+/// Who receives a signal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignalTarget {
+    /// The process group the process leads; if the group is gone, the
+    /// leader.
+    Group,
+    /// Only the process that was started, through its pidfd when the kernel
+    /// has them, so the signal cannot reach a recycled pid.
+    Leader,
+}
+
 #[derive(Debug)]
 pub struct Process {
     pub(super) id: ProcessId,
-    pub(super) handle: String,
+    pub(super) name: Option<String>,
+    pub(super) request_id: Option<String>,
+    pub(super) labels: BTreeMap<String, String>,
     pub(super) pid: i32,
     /// Released at exit, with the terminal: a finished record kept for
     /// reattach holds no descriptors.
@@ -56,9 +70,18 @@ impl Process {
         self.id
     }
 
-    /// Opaque, never-reused identifier for clients.
-    pub fn handle(&self) -> &str {
-        &self.handle
+    /// The name given at spawn, unique among running processes.
+    pub fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+
+    /// The idempotency key given at spawn.
+    pub fn request_id(&self) -> Option<&str> {
+        self.request_id.as_deref()
+    }
+
+    pub fn labels(&self) -> &BTreeMap<String, String> {
+        &self.labels
     }
 
     /// Bytes of stdin accepted so far.
@@ -86,17 +109,19 @@ impl Process {
         *self.status.borrow()
     }
 
+    /// The output log, for its window and readers. Only the engine writes
+    /// to it.
     pub fn output(&self) -> &Arc<OutputLog> {
         &self.output
     }
 
     /// A reader of this process's output from byte offset `from`, or from
-    /// the oldest retained byte with `None`. A `lossless` reader holds back
+    /// the oldest retained byte with `None`. A lossless reader holds back
     /// the process instead of missing output; a lossy one gets gap items.
     /// Fails once the process has [`MAX_LOSSLESS_READERS`](crate::output::MAX_LOSSLESS_READERS)
     /// lossless readers.
-    pub fn reader(&self, from: Option<u64>, lossless: bool) -> Result<Reader> {
-        self.output.reader(from, lossless)
+    pub fn reader(&self, from: Option<u64>, delivery: Delivery) -> Result<Reader> {
+        self.output.reader(from, delivery)
     }
 
     /// Resolves once the process has exited and its output is complete.
@@ -193,9 +218,9 @@ impl Process {
         rustix::termios::tcsetwinsize(master.get_ref(), ws).context(|| "resize terminal".into())
     }
 
-    /// Delivers `signal` to the process group, or to the leader alone.
-    /// Signalling a process whose leader has exited is a no-op.
-    pub fn signal(&self, signal: i32, leader_only: bool) -> Result<()> {
+    /// Delivers `signal` to `target`. Signalling a process whose leader has
+    /// exited is a no-op.
+    pub fn signal(&self, signal: i32, target: SignalTarget) -> Result<()> {
         if self.reaped.load(Ordering::Acquire) || !matches!(self.status(), Status::Running) {
             return Ok(());
         }
@@ -207,7 +232,7 @@ impl Process {
             // SAFETY: plain kill syscall on our own child.
             None => unsafe { libc::kill(self.pid, signal) },
         };
-        let rc = if leader_only {
+        let rc = if target == SignalTarget::Leader {
             to_leader(signal)
         } else {
             // The group id is the leader's pid: probe the leader first so a
@@ -254,7 +279,7 @@ impl Process {
         for pid in tree {
             kill_process(pid);
         }
-        let _ = self.signal(libc::SIGKILL, true);
+        let _ = self.signal(libc::SIGKILL, SignalTarget::Leader);
     }
 
     /// Kills what an exited leader left in its process group. Call it right
@@ -271,6 +296,37 @@ impl Process {
     pub(crate) fn bury(&self) {
         if let Some(cg) = &self.cgroup {
             cg.destroy();
+        }
+    }
+}
+
+/// A process tied to its caller: dropping this kills the process tree if it
+/// is still running, as when the client that started a run goes away.
+#[derive(Debug)]
+pub struct Owned(Arc<Process>);
+
+impl Owned {
+    pub fn new(process: Arc<Process>) -> Self {
+        Owned(process)
+    }
+
+    pub fn process(&self) -> &Arc<Process> {
+        &self.0
+    }
+}
+
+impl std::ops::Deref for Owned {
+    type Target = Process;
+
+    fn deref(&self) -> &Process {
+        &self.0
+    }
+}
+
+impl Drop for Owned {
+    fn drop(&mut self) {
+        if matches!(self.0.status(), Status::Running) {
+            self.0.kill_tree();
         }
     }
 }

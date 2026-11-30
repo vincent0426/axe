@@ -20,6 +20,7 @@ use super::{Command, Limits, ProcessId, Status, Stdio, WinSize};
 use crate::error::{Error, IoContext, Result};
 use crate::output::{OutputLog, Reader};
 use crate::reaper::Reaper;
+use crate::supervisor::SpawnOptions;
 
 /// Parameters the supervisor fixes for every launch.
 #[derive(Debug, Clone)]
@@ -30,12 +31,12 @@ pub(crate) struct LaunchConfig {
 }
 
 /// Launches `command` and starts its monitor. Returns once the child is
-/// running. `attach` creates a reader before any output can be produced.
+/// running. `opts.retain_bytes` is final, and `opts.attach` creates a reader
+/// before any output can be produced.
 pub(crate) fn launch(
     id: ProcessId,
     command: Command,
-    retain_bytes: usize,
-    attach: Option<bool>,
+    opts: SpawnOptions,
     cgroup: Option<crate::cgroup::Cgroup>,
     config: &LaunchConfig,
     on_exit: impl FnOnce(ProcessId) + Send + 'static,
@@ -44,7 +45,7 @@ pub(crate) fn launch(
         return Err(Error::InvalidArgument("command is required".into()));
     };
     let mut cmd = std::process::Command::new(program);
-    cmd.args(&command.argv[1..]).current_dir(&command.cwd);
+    cmd.args(&command.argv[1..]).current_dir(command.cwd.path());
     if let Some(user) = command.user {
         cmd.uid(user.uid).gid(user.gid);
     }
@@ -52,8 +53,8 @@ pub(crate) fn launch(
         cmd.env(k, v);
     }
 
-    let output = OutputLog::new(retain_bytes);
-    let reader = attach.map(|lossless| output.reader(Some(0), lossless)).transpose()?;
+    let output = OutputLog::new(opts.retain_bytes);
+    let reader = opts.attach.map(|delivery| output.reader(Some(0), delivery)).transpose()?;
 
     let rlimits = rlimits(&command.limits, cgroup.is_some());
     let cgroup_procs = cgroup.as_ref().map(|cg| cg.procs_fd()).transpose()?;
@@ -129,7 +130,9 @@ pub(crate) fn launch(
     let (status_tx, status_rx) = watch::channel(Status::Running);
     let process = Arc::new(Process {
         id,
-        handle: crate::lifecycle::random_id(),
+        name: opts.name,
+        request_id: opts.request_id,
+        labels: opts.labels,
         pid,
         pidfd: std::sync::Mutex::new(pidfd),
         command,

@@ -4,7 +4,7 @@ use std::io::{Seek, SeekFrom};
 use std::sync::Arc;
 use std::time::Duration;
 
-use axe::fs::{Entry, Kind, Opened, Root, Transfer, WriteMode};
+use axe::fs::{Entry, Kind, Opened, Transfer, WriteMode};
 use axe::watch::{ChangeKind, Event};
 use axe_proto::axe::v1 as pb;
 use bytes::Bytes;
@@ -43,11 +43,6 @@ fn info(e: Entry) -> pb::FileInfo {
         mode: e.mode,
         modified: Some(prost_types::Timestamp::from(e.modified)),
     }
-}
-
-/// Native paths are relative to the root, or absolute under it.
-fn inside(root: &Root, path: &str) -> Result<(), Status> {
-    root.reject_outside(path).map_err(status)
 }
 
 /// The data of a write, ending at its commit. The stream fails on anything
@@ -96,13 +91,11 @@ impl pb::files_server::Files for Files {
 
     async fn stat(&self, req: Request<pb::StatRequest>) -> Result<Response<pb::FileInfo>, Status> {
         let path = req.into_inner().path;
-        inside(&self.daemon.root, &path)?;
         Ok(Response::new(info(blocking(&self.daemon.root, move |r| r.stat(&path)).await.map_err(status)?)))
     }
 
     async fn list(&self, req: Request<pb::ListDirRequest>) -> Result<Response<Self::ListStream>, Status> {
         let req = req.into_inner();
-        inside(&self.daemon.root, &req.path)?;
         let depth = (req.depth != 0).then_some(req.depth as usize);
         let entries =
             blocking(&self.daemon.root, move |r| r.list(&req.path, depth, LIST_LIMIT)).await.map_err(status)?;
@@ -116,7 +109,6 @@ impl pb::files_server::Files for Files {
 
     async fn make_dir(&self, req: Request<pb::MakeDirRequest>) -> Result<Response<pb::FileInfo>, Status> {
         let req = req.into_inner();
-        inside(&self.daemon.root, &req.path)?;
         let mode = fileio::mode_or(req.mode, 0o755);
         let e = blocking(&self.daemon.root, move |r| {
             r.mkdir(&req.path, mode, req.parents)?;
@@ -129,8 +121,6 @@ impl pb::files_server::Files for Files {
 
     async fn r#move(&self, req: Request<pb::TransferRequest>) -> Result<Response<pb::TransferResponse>, Status> {
         let req = req.into_inner();
-        inside(&self.daemon.root, &req.source)?;
-        inside(&self.daemon.root, &req.destination)?;
         blocking(&self.daemon.root, move |r| r.transfer(&req.source, &req.destination, Transfer::Move, req.overwrite))
             .await
             .map_err(status)?;
@@ -139,8 +129,6 @@ impl pb::files_server::Files for Files {
 
     async fn copy(&self, req: Request<pb::TransferRequest>) -> Result<Response<pb::TransferResponse>, Status> {
         let req = req.into_inner();
-        inside(&self.daemon.root, &req.source)?;
-        inside(&self.daemon.root, &req.destination)?;
         blocking(&self.daemon.root, move |r| r.transfer(&req.source, &req.destination, Transfer::Copy, req.overwrite))
             .await
             .map_err(status)?;
@@ -149,14 +137,12 @@ impl pb::files_server::Files for Files {
 
     async fn remove(&self, req: Request<pb::RemovePathRequest>) -> Result<Response<pb::RemovePathResponse>, Status> {
         let req = req.into_inner();
-        inside(&self.daemon.root, &req.path)?;
         blocking(&self.daemon.root, move |r| r.remove(&req.path, req.recursive)).await.map_err(status)?;
         Ok(Response::new(pb::RemovePathResponse {}))
     }
 
     async fn read(&self, req: Request<pb::ReadRequest>) -> Result<Response<Self::ReadStream>, Status> {
         let req = req.into_inner();
-        inside(&self.daemon.root, &req.path)?;
         let path = req.path.clone();
         let (mut file, entry) = match blocking(&self.daemon.root, move |r| r.open(&path)).await.map_err(status)? {
             Opened::File(f, e) => (f, e),
@@ -183,7 +169,6 @@ impl pb::files_server::Files for Files {
             Some(Err(e)) => return Err(e),
             _ => return Err(Status::invalid_argument("the first message must be a header")),
         };
-        inside(&self.daemon.root, &header.path)?;
         let mode = fileio::mode_or(header.mode, 0o644);
         let path = header.path.clone();
         let write_mode = pb::WriteMode::try_from(header.write_mode)
@@ -209,7 +194,6 @@ impl pb::files_server::Files for Files {
 
     async fn watch(&self, req: Request<pb::WatchRequest>) -> Result<Response<Self::WatchStream>, Status> {
         let req = req.into_inner();
-        inside(&self.daemon.root, &req.path)?;
         let (watcher, slot) = self.daemon.watches.open(&self.daemon.root, req.path, req.recursive, status).await?;
         let event = |e| pb::WatchEvent { event: Some(e) };
         let started = event(pb::watch_event::Event::Started(pb::watch_event::Started {}));

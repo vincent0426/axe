@@ -294,6 +294,88 @@ async fn sandboxd_start_disconnect_kills_the_process_tree() {
     assert_process_gone(String::from_utf8_lossy(&line).trim().parse().unwrap()).await;
 }
 
+/// Starts `script` over the sandboxd API and returns its integer id and
+/// event stream.
+async fn sandboxd_start(
+    process: &mut ProcessServiceClient<Channel>,
+    script: &str,
+) -> (i32, tonic::Streaming<ppb::StartResponse>) {
+    let config = ppb::ProcessConfig { command: vec!["sh".into(), "-c".into(), script.into()], ..Default::default() };
+    let mut stream = process.start(ppb::StartRequest { config: Some(config), pty: None }).await.unwrap().into_inner();
+    match stream.next().await.unwrap().unwrap().event {
+        Some(ppb::start_response::Event::Init(i)) => (i.process_id, stream),
+        e => panic!("expected init, got {e:?}"),
+    }
+}
+
+#[tokio::test]
+async fn sandboxd_numbers_its_own_processes_and_finds_them_by_number() {
+    let d = start(&[]).await;
+    let mut process = ProcessServiceClient::new(d.channel.clone());
+    let mut procs = ProcessesClient::new(d.channel.clone());
+    let (first, mut first_events) = sandboxd_start(&mut process, "read line; echo got $line").await;
+    // Native processes and unary executions take no numbers.
+    procs.start(pb::StartRequest { spec: Some(spec("sleep 30")), ..Default::default() }).await.unwrap();
+    let exec =
+        ppb::ExecuteRequest { config: Some(ppb::ProcessConfig { command: vec!["true".into()], ..Default::default() }) };
+    process.execute(exec).await.unwrap();
+    let (second, _second_events) = sandboxd_start(&mut process, "sleep 30").await;
+    assert!(first > 0);
+    assert_eq!(second, first + 1);
+
+    let input = ppb::WriteStdinRequest {
+        process_id: first,
+        payload: Some(ppb::write_stdin_request::Payload::Input(b"hello\n".to_vec().into())),
+    };
+    process.write_stdin(input).await.unwrap();
+    let mut out = Vec::new();
+    let mut code = None;
+    while let Some(ev) = first_events.next().await {
+        match ev.unwrap().event {
+            Some(ppb::start_response::Event::Stdout(b)) => out.extend_from_slice(&b),
+            Some(ppb::start_response::Event::Exit(e)) => code = Some(e.exit_code),
+            _ => {}
+        }
+    }
+    assert_eq!(out, b"got hello\n");
+    assert_eq!(code, Some(0));
+
+    let signal = |id| ppb::SendSignalRequest { process_id: id, signal: ppb::Signal::Sigterm as i32 };
+    process.send_signal(signal(second)).await.unwrap();
+    for unknown in [second + 1, -1, 0] {
+        let err = process.send_signal(signal(unknown)).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound, "{unknown}: {err:?}");
+    }
+    let resize = ppb::ResizeTtyRequest { process_id: second + 1, cols: 80, rows: 24 };
+    assert_eq!(process.resize_tty(resize).await.unwrap_err().code(), tonic::Code::NotFound);
+    settle_async("a finished sandboxd process is forgotten", || {
+        let mut process = process.clone();
+        async move { process.send_signal(signal(first)).await.is_err_and(|e| e.code() == tonic::Code::NotFound) }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn sandboxd_working_directories_are_taken_relative_to_the_root() {
+    let d = start(&[]).await;
+    std::fs::create_dir_all(d.root.path().join("ws/etc")).unwrap();
+    let mut process = ProcessServiceClient::new(d.channel.clone());
+    let config = ppb::ProcessConfig { command: vec!["pwd".into()], cwd: Some("/etc".into()), ..Default::default() };
+    let r = process.execute(ppb::ExecuteRequest { config: Some(config) }).await.unwrap().into_inner();
+    let ws = std::fs::canonicalize(d.root.path().join("ws/etc")).unwrap();
+    assert_eq!(String::from_utf8_lossy(&r.stdout).trim(), ws.display().to_string());
+}
+
+async fn settle_async<F: std::future::Future<Output = bool>>(what: &str, mut done: impl FnMut() -> F) {
+    for _ in 0..200 {
+        if done().await {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("{what}");
+}
+
 async fn settle(what: &str, mut done: impl FnMut() -> bool) {
     for _ in 0..200 {
         if done() {

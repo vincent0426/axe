@@ -2,22 +2,58 @@
 //!
 //! A thin translation onto the engine. Semantics follow sandboxd: a `Start`
 //! stream owns its process, and the process tree is killed if the client
-//! goes away before it exits. Process ids are the engine's small integer
-//! handles, which is what this protocol carries.
+//! goes away before it exits. This protocol carries small integer process
+//! ids, which the adapter assigns and maps to the engine's.
 
+use std::collections::HashMap;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use axe::output::{Item, Stream as OutStream};
-use axe::{Command, Limits, Process, ProcessId, SpawnOptions, WinSize};
+use axe::output::{Delivery, Item, Stream as OutStream};
+use axe::{
+    CaptureLimits, Command, Limits, Owned, Process, ProcessId, Replay, SignalTarget, SpawnOptions, Supervisor, WinSize,
+};
 use axe_proto::process::v1 as pb;
 use futures::Stream;
 use tonic::{Request, Response, Status};
 
 use crate::Daemon;
 use crate::errors::status;
-use crate::exec::{self, KillOnDrop, async_stream};
+use crate::exec::{self, async_stream};
+
+/// The integer ids this protocol addresses processes by. Each process
+/// started through `Start` gets the next unused number, which then names it
+/// for as long as the engine tracks it.
+#[derive(Debug, Default)]
+pub struct Numbers(Mutex<NumberTable>);
+
+#[derive(Debug, Default)]
+struct NumberTable {
+    last: i32,
+    ids: HashMap<i32, ProcessId>,
+}
+
+impl Numbers {
+    /// Numbers `id`. Numbers of processes the engine has forgotten are
+    /// dropped first, so the table never outgrows the engine's.
+    pub fn assign(&self, supervisor: &Supervisor, id: ProcessId) -> i32 {
+        let mut t = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        t.ids.retain(|_, id| supervisor.get(*id).is_some());
+        loop {
+            t.last = t.last.checked_add(1).unwrap_or(1);
+            let n = t.last;
+            if let std::collections::hash_map::Entry::Vacant(slot) = t.ids.entry(n) {
+                slot.insert(id);
+                return n;
+            }
+        }
+    }
+
+    pub fn get(&self, number: i32) -> Option<ProcessId> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).ids.get(&number).copied()
+    }
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct ExecutionPolicy {
@@ -114,13 +150,19 @@ impl ProcessService {
 pub fn command(daemon: &Daemon, config: Option<&pb::ProcessConfig>) -> Result<Command, Status> {
     let config =
         config.filter(|c| !c.command.is_empty()).ok_or_else(|| Status::invalid_argument("command is required"))?;
-    let mut cmd = Command::new(config.command.iter().cloned(), exec::cwd(daemon, config.cwd.as_deref().unwrap_or(""))?);
+    let cwd = exec::cwd(&daemon.agent_sandbox.root, config.cwd.as_deref().unwrap_or(""))?;
+    let mut cmd = Command::new(config.command.iter().cloned(), cwd);
     cmd.env = config.env_vars.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
     Ok(cmd)
 }
 
 pub fn lookup(daemon: &Daemon, id: i32) -> Result<Arc<Process>, Status> {
-    daemon.supervisor.get(ProcessId(id)).ok_or_else(|| Status::not_found(format!("process {id} not found")))
+    daemon
+        .agent_sandbox
+        .processes
+        .get(id)
+        .and_then(|p| daemon.supervisor.get(p))
+        .ok_or_else(|| Status::not_found(format!("process {id} not found")))
 }
 
 type StartStream = Pin<Box<dyn Stream<Item = Result<pb::StartResponse, Status>> + Send>>;
@@ -140,23 +182,25 @@ impl pb::process_service_server::ProcessService for ProcessService {
         let (process, reader) = self
             .daemon
             .supervisor
-            .spawn(cmd, SpawnOptions { attach: Some(true), ..SpawnOptions::default() })
+            .spawn(cmd, SpawnOptions { attach: Some(Delivery::Lossless), ..SpawnOptions::default() })
             .map_err(status)?;
-        let mut reader = reader.expect("attached spawn returns a reader");
-        let guard = KillOnDrop(Arc::clone(&process));
+        let process_id = self.daemon.agent_sandbox.processes.assign(&self.daemon.supervisor, process.id());
+        let events = process.events(reader.expect("attached spawn returns a reader"), Replay::Follow);
+        let owner = Owned::new(process);
         let stream = async_stream(move |tx| async move {
-            let _guard = guard;
-            tx.send(event(pb::start_response::Event::Init(pb::InitEvent { process_id: process.id().0 }))).await?;
-            while let Some(item) = tx.until(reader.next()).await? {
-                let Item::Chunk(c) = item else { continue };
-                let e = match c.stream {
+            let _owner = owner;
+            tx.send(event(pb::start_response::Event::Init(pb::InitEvent { process_id }))).await?;
+            let emit = |item| {
+                let Item::Chunk(c) = item else { return None };
+                Some(event(match c.stream {
                     OutStream::Stdout => pb::start_response::Event::Stdout(c.data),
                     OutStream::Stderr => pb::start_response::Event::Stderr(c.data),
-                };
-                tx.send(event(e)).await?;
-            }
-            let exit = tx.until(process.wait()).await?;
-            tx.send(event(pb::start_response::Event::Exit(pb::ExitEvent { exit_code: exit.status.code() }))).await
+                }))
+            };
+            let exited = |exit: axe::Exit| async move {
+                event(pb::start_response::Event::Exit(pb::ExitEvent { exit_code: exit.status.code() }))
+            };
+            exec::replay(&tx, events, emit, exited).await
         });
         Ok(Response::new(stream))
     }
@@ -214,7 +258,7 @@ impl pb::process_service_server::ProcessService for ProcessService {
             Ok(pb::Signal::Sigkill) => libc::SIGKILL,
             _ => return Err(Status::invalid_argument(format!("unsupported or unspecified signal: {}", req.signal))),
         };
-        process.signal(signal, false).map_err(status)?;
+        process.signal(signal, SignalTarget::Group).map_err(status)?;
         Ok(Response::new(pb::SendSignalResponse {}))
     }
 
@@ -236,7 +280,8 @@ impl ProcessService {
     ) -> Result<pb::ExecuteWithLimitsResponse, Status> {
         let mut cmd = command(&self.daemon, config.as_ref())?;
         cmd.limits = Limits { timeout: limits.time, ..Limits::default() };
-        let r = exec::execute(&self.daemon, cmd, limits.stdout, limits.stderr).await?;
+        let capture = CaptureLimits { stdout_bytes: limits.stdout, stderr_bytes: limits.stderr };
+        let r = self.daemon.supervisor.capture(cmd, capture).await.map_err(status)?;
         let reason = if r.exit.timed_out {
             pb::ExecuteTerminationReason::TimeLimitExceeded
         } else {
@@ -248,8 +293,8 @@ impl ProcessService {
             elapsed_duration: prost_types::Duration::try_from(r.elapsed).ok(),
             stdout_truncated: r.stdout.truncated,
             stderr_truncated: r.stderr.truncated,
-            stdout: r.stdout.into_bytes(),
-            stderr: r.stderr.into_bytes(),
+            stdout: r.stdout.data,
+            stderr: r.stderr.data,
         })
     }
 }

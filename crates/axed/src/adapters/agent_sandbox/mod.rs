@@ -8,8 +8,13 @@ pub mod rest;
 mod sendfile;
 pub mod watcher;
 
-/// Daemon settings only this protocol uses.
+/// Daemon settings and state only this protocol uses.
 pub struct Settings {
+    /// The sandbox root in the lenient mode sandboxd uses: an absolute path
+    /// outside the root is taken relative to it.
+    pub root: std::sync::Arc<axe::fs::Root>,
+    /// This protocol's integer process ids.
+    pub processes: process::Numbers,
     pub policy: process::ExecutionPolicy,
     /// Only environment variables with this prefix appear on /v1/metadata.
     pub metadata_env_prefix: String,

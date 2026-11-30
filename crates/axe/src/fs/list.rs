@@ -51,10 +51,12 @@ impl Root {
             };
             let Ok(st) = rustix::fs::statat(walk.dir(), &name, AtFlags::SYMLINK_NOFOLLOW) else { continue };
             let (st, symlink) = match FileType::from_raw_mode(st.st_mode) {
-                FileType::Symlink => match self.stat_path(&format!("{base}/{rel}")) {
-                    Some(target) => (target, true),
-                    None => continue,
-                },
+                FileType::Symlink => {
+                    match self.stat_path(&if base.is_empty() { rel.clone() } else { format!("{base}/{rel}") }) {
+                        Some(target) => (target, true),
+                        None => continue,
+                    }
+                }
                 _ => (st, false),
             };
             if out.len() >= max_entries {

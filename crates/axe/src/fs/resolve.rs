@@ -29,25 +29,38 @@ pub(super) enum Final {
 
 impl Root {
     /// Opens (creating if needed) the directory every path is confined to.
+    /// The root is strict: an absolute path outside it fails with
+    /// `PermissionDenied`.
     pub fn new(path: impl AsRef<Path>) -> Result<Self> {
         let lexical = std::path::absolute(path.as_ref()).map_err(|e| Error::io("root path", e))?;
         std::fs::create_dir_all(&lexical).map_err(|e| Error::io(format!("create root {}", lexical.display()), e))?;
         let path = std::fs::canonicalize(&lexical).map_err(|e| Error::io("canonicalize root", e))?;
         let fd = rustix::fs::open(&path, OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())
             .map_err(|e| errno("open root", e))?;
-        Ok(Root { fd, path, lexical: clean(&lexical) })
+        Ok(Root { fd, path, lexical: clean(&lexical), lenient: false })
+    }
+
+    /// The same directory, taking an absolute path outside the root as
+    /// relative to it: `/etc/passwd` names `etc/passwd` under the root. This
+    /// is the Agent Sandbox convention. Confinement is the same either way.
+    pub fn lenient(&self) -> Result<Root> {
+        Ok(Root { fd: self.dup_fd()?, path: self.path.clone(), lexical: self.lexical.clone(), lenient: true })
     }
 
     pub fn path(&self) -> &Path {
         &self.path
     }
 
-    /// Rejects an absolute path that does not lie under the root. Resolution
-    /// itself takes such a path relative to the root (the Agent Sandbox
-    /// convention); protocols that treat it as a mistake call this first.
-    pub fn reject_outside(&self, request: &str) -> Result<()> {
+    /// The part of an absolute path below the root, if it lies under it.
+    fn below<'a>(&self, p: &'a Path) -> Option<&'a Path> {
+        [&self.path, &self.lexical].into_iter().find_map(|r| p.strip_prefix(r).ok())
+    }
+
+    /// Refuses an absolute path outside a strict root, before anything
+    /// touches the filesystem.
+    pub(super) fn reject_outside(&self, request: &str) -> Result<()> {
         let p = clean(Path::new(request));
-        if p.is_absolute() && !p.starts_with(&self.path) && !p.starts_with(&self.lexical) {
+        if !self.lenient && p.is_absolute() && self.below(&p).is_none() {
             return Err(escape());
         }
         Ok(())
@@ -55,15 +68,10 @@ impl Root {
 
     /// Splits a request path into components below the root.
     fn components(&self, request: &str) -> Result<VecDeque<OsString>> {
+        self.reject_outside(request)?;
         let p = clean(Path::new(request));
-        let rel: &Path = if p.is_absolute() {
-            [&self.path, &self.lexical]
-                .into_iter()
-                .find_map(|r| p.strip_prefix(r).ok())
-                .unwrap_or_else(|| p.strip_prefix("/").expect("absolute"))
-        } else {
-            &p
-        };
+        let rel: &Path =
+            if p.is_absolute() { self.below(&p).unwrap_or_else(|| p.strip_prefix("/").expect("absolute")) } else { &p };
         let mut out = VecDeque::new();
         for c in rel.components() {
             match c {
@@ -136,10 +144,7 @@ impl Root {
                     let target = rustix::fs::readlinkat(&fd, "", Vec::new()).map_err(|e| errno("readlink", e))?;
                     let target = PathBuf::from(OsString::from_vec(target.into_bytes()));
                     if target.is_absolute() {
-                        let rel = [&self.path, &self.lexical]
-                            .into_iter()
-                            .find_map(|r| target.strip_prefix(r).ok())
-                            .ok_or_else(escape)?;
+                        let rel = self.below(&target).ok_or_else(escape)?;
                         stack.truncate(1);
                         prepend(&mut queue, rel);
                     } else {

@@ -4,10 +4,12 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
+use tokio::sync::Semaphore;
+
 use crate::cgroup::Cgroups;
 use crate::error::{Error, Result};
-use crate::output::Reader;
-use crate::process::{self, Command, LaunchConfig, Process, ProcessId, Status};
+use crate::output::{Delivery, Reader};
+use crate::process::{self, Command, LaunchConfig, Process, ProcessId, SignalTarget, Status};
 use crate::reaper::Reaper;
 
 #[derive(Debug, Clone)]
@@ -30,6 +32,10 @@ pub struct Config {
     /// How long to wait for output descriptors held open by descendants
     /// after the leader exits.
     pub drain_grace: Duration,
+    /// Ceiling on the output every concurrent [`Supervisor::capture`] keeps
+    /// at once. Separate from `output_budget_bytes`, which reserves whole
+    /// retention windows up front, while captures grow with actual output.
+    pub capture_budget_bytes: usize,
 }
 
 impl Default for Config {
@@ -42,24 +48,38 @@ impl Default for Config {
             max_processes: 1024,
             chunk_size: 64 << 10,
             drain_grace: Duration::from_secs(5),
+            capture_budget_bytes: 256 << 20,
         }
     }
 }
 
-/// How a spawn relates to its caller.
-#[derive(Debug, Clone, Copy, Default)]
+/// How the supervisor tracks a spawn, and how it relates to its caller.
+#[derive(Debug, Clone, Default)]
 pub struct SpawnOptions {
     /// Bytes of output to retain; 0 selects the default.
     pub retain_bytes: usize,
     /// Keep the record after exit so clients can reattach and read the exit.
     /// Records that are not kept vanish as soon as the process finishes.
     pub keep: bool,
-    /// Return a reader positioned at the first byte of output. `Some(true)`
-    /// makes it lossless: the process blocks on output the reader has not
-    /// taken, as with a terminal. `Some(false)` never slows the process, and
-    /// the reader gets [`Item::Gap`](crate::output::Item::Gap) for output
-    /// evicted before it read it. `None` returns no reader.
-    pub attach: Option<bool>,
+    /// Return a reader positioned at the first byte of output, with this
+    /// delivery. `None` returns no reader.
+    pub attach: Option<Delivery>,
+    /// Unique among running processes; after exit it still finds the most
+    /// recent process kept under it.
+    pub name: Option<String>,
+    /// Idempotency key: spawning again with the same key returns the
+    /// process the first spawn created.
+    pub request_id: Option<String>,
+    pub labels: BTreeMap<String, String>,
+}
+
+/// What [`Supervisor::remove`] does with a process that is still running.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IfRunning {
+    /// Refuse with `FailedPrecondition`.
+    Fail,
+    /// Kill the tree and forget the process once it exits.
+    Kill,
 }
 
 #[derive(Debug)]
@@ -68,14 +88,15 @@ pub struct Supervisor {
     launch: LaunchConfig,
     cgroups: Option<Cgroups>,
     registry: Mutex<Registry>,
+    pub(crate) capture_budget: Arc<Semaphore>,
     this: Weak<Supervisor>,
 }
 
 #[derive(Debug, Default)]
 struct Registry {
-    next_id: i32,
-    processes: BTreeMap<ProcessId, Entry>,
-    by_handle: HashMap<String, ProcessId>,
+    /// Spawn order, so listings come out oldest first.
+    next_seq: u64,
+    processes: HashMap<ProcessId, Entry>,
     /// Names of running processes only: a name is free again once its
     /// process exits.
     by_name: HashMap<String, ProcessId>,
@@ -92,25 +113,25 @@ impl Registry {
         index.get(key).and_then(|id| self.processes.get(id)).map(|e| Arc::clone(&e.process))
     }
 
-    fn insert(&mut self, entry: Entry) {
+    fn insert(&mut self, mut entry: Entry) {
         let p = &entry.process;
         let id = p.id();
-        self.by_handle.insert(p.handle().to_string(), id);
-        if let Some(n) = &p.command().name {
-            self.by_name.insert(n.clone(), id);
+        if let Some(n) = p.name() {
+            self.by_name.insert(n.to_string(), id);
         }
-        if let Some(r) = &p.command().request_id {
-            self.by_request.insert(r.clone(), id);
+        if let Some(r) = p.request_id() {
+            self.by_request.insert(r.to_string(), id);
         }
+        self.next_seq += 1;
+        entry.seq = self.next_seq;
         self.processes.insert(id, entry);
     }
 
     /// Forgets a record entirely and returns its reservation.
     fn forget(&mut self, id: ProcessId) -> Option<Entry> {
         let e = self.processes.remove(&id)?;
-        self.by_handle.remove(e.process.handle());
         self.unname(&e.process);
-        if let Some(r) = &e.process.command().request_id {
+        if let Some(r) = e.process.request_id() {
             self.by_request.remove(r);
         }
         self.release(e.retain);
@@ -118,7 +139,7 @@ impl Registry {
     }
 
     fn unname(&mut self, p: &Process) {
-        if let Some(n) = &p.command().name
+        if let Some(n) = p.name()
             && self.by_name.get(n) == Some(&p.id())
         {
             self.by_name.remove(n);
@@ -166,6 +187,7 @@ fn bury(mut leftovers: Vec<Leftover>) {
 #[derive(Debug)]
 struct Entry {
     process: Arc<Process>,
+    seq: u64,
     keep: bool,
     retired: bool,
     retain: usize,
@@ -193,6 +215,7 @@ impl Supervisor {
                 drain_grace: config.drain_grace,
                 lifecycle: crate::lifecycle::Lifecycle::start(),
             },
+            capture_budget: Arc::new(Semaphore::new(config.capture_budget_bytes.min(Semaphore::MAX_PERMITS))),
             config,
             cgroups,
             registry: Mutex::default(),
@@ -219,13 +242,14 @@ impl Supervisor {
     /// Starts `command`. Returns the process and, when `opts.attach` is set,
     /// a reader from its first byte of output. The process keeps running
     /// whether or not anyone reads it; [`Process::reader`] opens more readers
-    /// later, from any retained offset.
+    /// later, from any retained offset. To tie the process to its caller,
+    /// wrap it in [`Owned`](crate::Owned).
     pub fn spawn(&self, command: Command, opts: SpawnOptions) -> Result<(Arc<Process>, Option<Reader>)> {
         let retain = match opts.retain_bytes {
             0 => self.config.default_retain_bytes,
             n if n > self.config.max_retain_bytes => {
                 return Err(Error::InvalidArgument(format!(
-                    "retain_bytes {n} exceeds the daemon maximum {}",
+                    "retain_bytes {n} exceeds the maximum {}",
                     self.config.max_retain_bytes
                 )));
             }
@@ -241,15 +265,15 @@ impl Supervisor {
             if reg.closed {
                 return Err(Error::FailedPrecondition("supervisor is shutting down".into()));
             }
-            if let Some(existing) = command.request_id.as_ref().and_then(|r| reg.process_for(&reg.by_request, r)) {
-                let reader = opts.attach.map(|lossless| existing.reader(Some(0), lossless)).transpose()?;
+            if let Some(existing) = opts.request_id.as_ref().and_then(|r| reg.process_for(&reg.by_request, r)) {
+                let reader = opts.attach.map(|delivery| existing.reader(Some(0), delivery)).transpose()?;
                 return Ok((existing, reader));
             }
-            if let Some(owner) = command.name.as_ref().and_then(|n| reg.process_for(&reg.by_name, n)) {
+            if let Some(owner) = opts.name.as_ref().and_then(|n| reg.process_for(&reg.by_name, n)) {
                 return Err(Error::Conflict(format!(
                     "name {:?} belongs to running process {}",
-                    command.name.as_deref().unwrap_or_default(),
-                    owner.handle()
+                    opts.name.as_deref().unwrap_or_default(),
+                    owner.id()
                 )));
             }
             while reg.reserved_bytes + retain > self.config.output_budget_bytes
@@ -271,17 +295,18 @@ impl Supervisor {
             reg.reserved_bytes += retain;
             reg.reserved_slots += 1;
             loop {
-                reg.next_id = reg.next_id.checked_add(1).unwrap_or(1);
-                let id = ProcessId(reg.next_id);
+                let id = ProcessId::random();
                 if !reg.processes.contains_key(&id) {
                     break id;
                 }
             }
         };
         bury(evicted);
+        let keep = opts.keep;
+        let opts = SpawnOptions { retain_bytes: retain, ..opts };
         let launched = self.cgroups.as_ref().map(|c| c.create(id, &command.limits)).transpose().and_then(|cgroup| {
             let this = self.this.clone();
-            process::launch(id, command, retain, opts.attach, cgroup, &self.launch, move |id| {
+            process::launch(id, command, opts, cgroup, &self.launch, move |id| {
                 if let Some(sup) = this.upgrade() {
                     sup.finished(id);
                 }
@@ -297,14 +322,14 @@ impl Supervisor {
 
         let mut reg = self.lock();
         let finished_early = !matches!(process.status(), Status::Running);
-        if finished_early && !opts.keep {
+        if finished_early && !keep {
             reg.release(retain);
             drop(reg);
             process.kill_leftover_group();
             bury(vec![Leftover(Arc::clone(&process))]);
             return Ok((process, reader));
         }
-        reg.insert(Entry { process: Arc::clone(&process), keep: opts.keep, retired: false, retain });
+        reg.insert(Entry { process: Arc::clone(&process), seq: 0, keep, retired: false, retain });
         let leftovers = if finished_early { self.retire(&mut reg, id) } else { Vec::new() };
         drop(reg);
         bury(leftovers);
@@ -348,11 +373,6 @@ impl Supervisor {
         self.lock().processes.get(&id).map(|e| Arc::clone(&e.process))
     }
 
-    pub fn get_by_handle(&self, handle: &str) -> Option<Arc<Process>> {
-        let reg = self.lock();
-        reg.process_for(&reg.by_handle, handle)
-    }
-
     /// The running process with this name, or else the most recently
     /// finished one still kept.
     pub fn get_by_name(&self, name: &str) -> Option<Arc<Process>> {
@@ -362,7 +382,7 @@ impl Supervisor {
                 .iter()
                 .rev()
                 .filter_map(|id| reg.processes.get(id))
-                .find(|e| e.process.command().name.as_deref() == Some(name))
+                .find(|e| e.process.name() == Some(name))
                 .map(|e| Arc::clone(&e.process))
         })
     }
@@ -387,16 +407,20 @@ impl Supervisor {
         }
     }
 
+    /// Every tracked process, running or finished, oldest first.
     pub fn list(&self) -> Vec<Arc<Process>> {
-        self.lock().processes.values().map(|e| Arc::clone(&e.process)).collect()
+        let reg = self.lock();
+        let mut entries: Vec<_> = reg.processes.values().collect();
+        entries.sort_unstable_by_key(|e| e.seq);
+        entries.into_iter().map(|e| Arc::clone(&e.process)).collect()
     }
 
-    /// Forgets a finished process. With `kill`, a running one is killed and
-    /// forgotten once it exits.
-    pub async fn remove(&self, id: ProcessId, kill: bool) -> Result<()> {
+    /// Forgets a finished process; `if_running` says what to do with one
+    /// that is still running.
+    pub async fn remove(&self, id: ProcessId, if_running: IfRunning) -> Result<()> {
         let process = self.get(id).ok_or_else(|| Error::NotFound("process not found".into()))?;
         if matches!(process.status(), Status::Running) {
-            if !kill {
+            if if_running == IfRunning::Fail {
                 return Err(Error::FailedPrecondition("the process is still running".into()));
             }
             process.kill_tree();
@@ -427,7 +451,7 @@ impl Supervisor {
                 .collect()
         };
         for p in &running {
-            let _ = p.signal(libc::SIGTERM, false);
+            let _ = p.signal(libc::SIGTERM, SignalTarget::Group);
         }
         let all_exited = wait_all(running.iter().map(|p| p.wait()));
         if tokio::time::timeout(grace, all_exited).await.is_err() {

@@ -6,12 +6,13 @@
 //! root's path are honoured), but resolution can never leave it, and nothing
 //! is re-resolved by path after the check, so swapping a component for a
 //! symlink mid-request cannot redirect an operation outside the root. This
-//! matters when the daemon is more privileged than the code in the sandbox.
+//! matters when the engine is more privileged than the code in the sandbox.
 //!
-//! Request paths follow the Agent Sandbox convention: they are cleaned
-//! lexically, an absolute path under the root has the root prefix stripped,
-//! any other absolute path is taken relative to the root, and a relative
-//! path that climbs above the root is rejected.
+//! Request paths are cleaned lexically, an absolute path under the root has
+//! the root prefix stripped, and a relative path that climbs above the root
+//! is rejected. Any other absolute path fails with `PermissionDenied`, unless
+//! the root is [lenient](Root::lenient), which takes it relative to the root
+//! as the Agent Sandbox protocol does.
 
 use std::fs::File;
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -94,6 +95,8 @@ pub struct Root {
     fd: OwnedFd,
     path: PathBuf,
     lexical: PathBuf,
+    /// Absolute paths outside the root are taken relative to it.
+    lenient: bool,
 }
 
 fn escape() -> Error {

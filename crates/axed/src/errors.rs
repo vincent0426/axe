@@ -53,6 +53,7 @@ fn classify(e: &Error) -> Class {
             }
             _ => class(Code::Internal, 500, "INTERNAL", None),
         },
+        _ => class(Code::Internal, 500, "INTERNAL", None),
     }
 }
 

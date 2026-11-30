@@ -40,24 +40,28 @@ The engine reaps every child of your program from one thread with `wait4(-1)`. I
 | --- | --- | --- |
 | `Supervisor` | `axe` | The registry of processes. Spawns, looks up, removes, freezes, and shuts down. Created with `Supervisor::new(Config, Option<Cgroups>)`, returns `Arc<Supervisor>`. |
 | `Config` | `axe` | Retention, budgets and table sizes. `Config::default()` matches `axed`'s defaults. |
-| `Command` | `axe` | What to run: `argv`, `env`, `cwd`, `stdio`, `limits`, `labels`, `user`, `name`, `request_id`. Build it with `Command::new(argv, cwd)` and set fields directly. |
-| `SpawnOptions` | `axe` | How a spawn relates to you: `retain_bytes`, `keep`, `attach`. |
-| `Process` | `axe` | One supervised process, shared as `Arc<Process>`. Read its state, open readers, write stdin, signal, resize, wait. |
+| `Command` | `axe` | What to run: `argv`, `env`, `cwd`, `stdio`, `limits`, `user`. Build it with `Command::new(argv, cwd)` and set fields directly. |
+| `WorkDir` | `axe` | A working directory inside a `Root`, from `root.dir(path)`. Only a `Root` can make one, so a `Command` always starts inside the workspace. |
+| `SpawnOptions` | `axe` | How the supervisor tracks a spawn: `retain_bytes`, `keep`, `attach`, `name`, `request_id`, `labels`. |
+| `Process`, `ProcessId` | `axe` | One supervised process, shared as `Arc<Process>`, and its identity: 128 random bits, printed as 32 hex digits. Read its state, open readers, write stdin, signal, resize, wait. |
+| `Owned` | `axe` | A process tied to its caller: dropping it kills the tree if the process is still running. |
+| `Events`, `Event`, `Replay` | `axe` | A process's output followed by its exit, from `process.events(reader, replay)`. |
+| `Captured`, `CaptureLimits` | `axe` | A run to completion with its output kept, from `supervisor.capture(command, limits)`. |
 | `Exit`, `ExitStatus`, `Usage` | `axe` | How a process ended: status, CPU and memory usage, time, `timed_out`, `oom_killed`. |
-| `Reader`, `Item`, `Chunk` | `axe::output` | A cursor into a process's output log. `Item::Chunk` carries bytes with their offset and stream; `Item::Gap` reports bytes evicted before you read them. |
+| `Reader`, `Item`, `Chunk`, `Delivery` | `axe::output` | A cursor into a process's output log. `Item::Chunk` carries bytes with their offset and stream; `Item::Gap` reports bytes evicted before you read them. `Delivery::Lossless` or `Delivery::Lossy` picks whether a reader may hold the process back. |
 | `Root` | `axe::fs` | A directory every path is confined to. Opens, lists, creates, moves and removes files without letting a path or symlink leave it. |
 | `PendingWrite` | `axe::fs` | A file being written that appears at its path only when you call `commit()`. |
 | `Watcher` | `axe::watch` | Change notifications for a directory under a `Root`, over inotify. |
 | `Lifecycle` | `axe::lifecycle` | Instance id, resume detection and running-time clock. Reach it with `supervisor.lifecycle()`. |
 | `Cgroups` | `axe::cgroup` | A delegated cgroup v2 subtree, from `Cgroups::setup`. Gives whole-tree kill, memory, CPU and task limits, OOM detection and freezing. |
-| `Error`, `Result` | `axe` | Every fallible call returns `axe::Result<T>`. See [Errors](/reference/errors). |
+| `Error`, `Result` | `axe` | Every fallible call returns `axe::Result<T>`. `Error` is `#[non_exhaustive]`, so a `match` needs a fallback arm. See [Errors](/reference/errors). |
 
 ### How they fit
 
-1. Open a `Root` for the workspace. Resolve working directories with `root.dir_path(path)` so a client-supplied `cwd` cannot leave it. `Command::cwd` is used as given.
+1. Open a `Root` for the workspace. Resolve working directories with `root.dir(path)`, which is the only way to get the `WorkDir` a `Command` needs.
 2. Create one `Supervisor`, with or without `Cgroups`.
-3. Build a `Command` and call `supervisor.spawn(command, options)`. It returns `(Arc<Process>, Option<Reader>)` once the process is running.
-4. Read output through a `Reader`, from the spawn or later from `process.reader(from, lossless)?`.
+3. Build a `Command` and call `supervisor.spawn(command, options)`. It returns `(Arc<Process>, Option<Reader>)` once the process is running. Or call `supervisor.capture(command, limits).await` to run it to completion and keep its output.
+4. Read output through a `Reader`, from the spawn or later from `process.reader(from, delivery)?`, or through `process.events(reader, replay)` to get the exit at the end.
 5. Call `process.wait().await` for the `Exit`.
 6. Call `supervisor.shutdown(grace).await` before your program exits.
 
@@ -67,7 +71,10 @@ The engine reaps every child of your program from one thread with `wait4(-1)`. I
 | --- | --- | --- |
 | `retain_bytes` | `usize` | Output kept for replay. `0` selects `Config::default_retain_bytes`. Values above `Config::max_retain_bytes` fail with `Error::InvalidArgument`. Values below `Config::chunk_size` are raised to it. |
 | `keep` | `bool` | Keep the record after exit, so you can look it up, reattach and read the exit. Records that are not kept vanish when the process finishes, and anything left in its process group is killed. |
-| `attach` | `Option<bool>` | `Some(true)` returns a lossless reader at offset 0: the process blocks when you stop reading and its retention is full, like a terminal. `Some(false)` returns a lossy reader that never slows the process and gets `Item::Gap` for evicted bytes. `None` returns no reader. |
+| `attach` | `Option<Delivery>` | `Some(Delivery::Lossless)` returns a lossless reader at offset 0: the process blocks when you stop reading and its retention is full, like a terminal. `Some(Delivery::Lossy)` returns a lossy reader that never slows the process and gets `Item::Gap` for evicted bytes. `None` returns no reader. |
+| `name` | `Option<String>` | Unique among running processes. Spawning a second running process with the same name fails with `Error::Conflict`. The name frees when the process exits, and still finds the most recent kept process with it. |
+| `request_id` | `Option<String>` | Idempotency key. Spawning again with the same key returns the process the first spawn created, while its record exists. |
+| `labels` | `BTreeMap<String, String>` | Free-form labels, read back with `process.labels()`. |
 
 ### `Config`
 
@@ -80,6 +87,7 @@ The engine reaps every child of your program from one thread with `wait4(-1)`. I
 | `max_processes` | 1024 | Most processes tracked at once, running or finished. |
 | `chunk_size` | 64 KiB | Largest single read from a process's output. |
 | `drain_grace` | 5 s | How long to wait for output pipes that descendants keep open after the leader exits. |
+| `capture_budget_bytes` | 256 MiB | Ceiling on output all concurrent `capture` calls keep at once. Separate from `output_budget_bytes`. |
 
 `Supervisor::new` raises `default_retain_bytes` to at least `chunk_size`, `max_retain_bytes` to at least `default_retain_bytes` and `chunk_size`, and `output_budget_bytes` to at least the `max_retain_bytes` you passed.
 
@@ -89,13 +97,10 @@ The engine reaps every child of your program from one thread with `wait4(-1)`. I
 | --- | --- | --- |
 | `argv` | `Vec<String>` | Program and arguments. Empty fails with `Error::InvalidArgument`. |
 | `env` | `Vec<(String, String)>` | Added on top of your program's environment. |
-| `cwd` | `PathBuf` | Working directory, used as given. |
+| `cwd` | `WorkDir` | Working directory, from `root.dir(path)`. |
 | `stdio` | `Stdio` | `Stdio::Pipes { stdin }` (the default, with `stdin: false`, which gives `/dev/null`) or `Stdio::Pty(Option<WinSize>)`. A PTY reports all output as stdout, and gets `TERM=xterm-256color` when neither your environment nor `env` sets `TERM`. |
 | `limits` | `Limits` | `memory_bytes`, `cpu_millis`, `max_tasks`, `open_files`, `timeout`. See below. |
-| `labels` | `BTreeMap<String, String>` | Free-form labels. |
 | `user` | `Option<User>` | Run as `User { uid, gid }` instead of your program's user. |
-| `name` | `Option<String>` | Unique among running processes. Spawning a second running process with the same name fails with `Error::Conflict`. The name frees when the process exits. |
-| `request_id` | `Option<String>` | Idempotency key. Spawning again with the same key returns the process the first spawn created, while its record exists. |
 
 `Limits` fields:
 
@@ -107,6 +112,8 @@ The engine reaps every child of your program from one thread with `wait4(-1)`. I
 | `open_files` | `RLIMIT_NOFILE` | `RLIMIT_NOFILE` |
 | `timeout` | Kills the tree after this much running time. Time the sandbox spends suspended does not count. `Exit::timed_out` is set. | Same |
 
+A `WorkDir` holds the directory's host path as `Root` resolved it, and the kernel resolves that path again when the process starts. Resolution cannot leave the root, but a path component swapped for a symlink between the two lookups can still redirect the starting directory. This keeps spawns on the cheap `posix_spawn` path; starting by descriptor (`fchdir`) would force a fork for every spawn. The race grants the process nothing it could not do itself with `chdir`.
+
 ## Stream output as it arrives
 
 This program runs a command, prints each chunk with its stream and offset, and reports the exit.
@@ -116,8 +123,8 @@ use std::io::Write;
 use std::time::Duration;
 
 use axe::fs::Root;
-use axe::output::{Item, Stream};
-use axe::{Command, Config, Limits, SpawnOptions, Supervisor};
+use axe::output::{Delivery, Item, Stream};
+use axe::{Command, Config, Event, Limits, Replay, SpawnOptions, Supervisor};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -125,28 +132,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let supervisor = Supervisor::new(Config::default(), None);
 
     let script = "for i in 1 2 3; do echo line $i; sleep 1; done; echo done >&2; exit 3";
-    let mut command = Command::new(["sh", "-c", script], root.dir_path(".")?);
+    let mut command = Command::new(["sh", "-c", script], root.dir(".")?);
     command.env.push(("GREETING".into(), "hello".into()));
     command.limits = Limits { timeout: Some(Duration::from_secs(30)), ..Limits::default() };
 
-    // attach: Some(true) returns a lossless reader from offset 0.
-    let options = SpawnOptions { attach: Some(true), keep: true, ..SpawnOptions::default() };
+    // A lossless reader from offset 0, created before any output exists.
+    let options = SpawnOptions { attach: Some(Delivery::Lossless), keep: true, ..SpawnOptions::default() };
     let (process, reader) = supervisor.spawn(command, options)?;
-    let mut reader = reader.expect("attach returns a reader");
+    let mut events = process.events(reader.expect("attach returns a reader"), Replay::Follow);
 
-    while let Some(item) = reader.next().await {
-        match item {
-            Item::Chunk(chunk) => {
+    while let Some(event) = events.next().await {
+        match event {
+            Event::Output(Item::Chunk(chunk)) => {
                 let name = if chunk.stream == Stream::Stdout { "stdout" } else { "stderr" };
                 print!("[{name} @{}] {}", chunk.offset, String::from_utf8_lossy(&chunk.data));
                 std::io::stdout().flush()?;
             }
-            Item::Gap { from, to } => eprintln!("bytes {from}..{to} were evicted"),
+            Event::Output(Item::Gap { from, to }) => eprintln!("bytes {from}..{to} were evicted"),
+            Event::Exited(exit) => println!("exit code {}, timed out {}", exit.status.code(), exit.timed_out),
         }
     }
-
-    let exit = process.wait().await;
-    println!("exit code {}, timed out {}", exit.status.code(), exit.timed_out);
 
     supervisor.shutdown(Duration::from_secs(5)).await;
     Ok(())
@@ -163,7 +168,71 @@ It prints:
 exit code 3, timed out false
 ```
 
-Offsets count bytes in one log that combines stdout and stderr, so the interleaving survives replay. `Chunk::stream_offset` gives the position within the chunk's own stream, for protocols that address the two separately. `reader.next()` returns `None` once the process has exited and you have read everything.
+Offsets count bytes in one log that combines stdout and stderr, so the interleaving survives replay. `Chunk::stream_offset` gives the position within the chunk's own stream, for protocols that address the two separately.
+
+`process.events(reader, replay)` turns any reader into output followed by the exit. `Replay::Follow` waits for output until the log ends, then yields `Event::Exited`. `Replay::Snapshot` yields only what is retained now, and ends with `Event::Exited` only if the process has already exited. Gaps appear only if the reader is lossy. `events.next()` is cancel-safe, so it can sit in a `tokio::select!`.
+
+## Run a command to completion
+
+`supervisor.capture(command, limits).await` runs a command, keeps a prefix of each stream, and returns `Captured { exit, stdout, stderr, elapsed }`. Each stream is a `Capture { data, truncated }`.
+
+```rust examples/capture.rs
+use axe::fs::Root;
+use axe::{CaptureLimits, Command, Config, Supervisor};
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let root = Root::new("/tmp/agent-workspace")?;
+    let supervisor = Supervisor::new(Config::default(), None);
+
+    let command = Command::new(["sh", "-c", "seq 1 100000; echo oops >&2"], root.dir(".")?);
+    let limits = CaptureLimits { stdout_bytes: 1024, stderr_bytes: 0 };
+    let run = supervisor.capture(command, limits).await?;
+
+    println!("exit {} after {:?}", run.exit.status.code(), run.elapsed);
+    println!("stdout: {} bytes, truncated {}", run.stdout.data.len(), run.stdout.truncated);
+    println!("stderr: {:?}", String::from_utf8_lossy(&run.stderr.data));
+    Ok(())
+}
+```
+
+- A limit of `0`, or anything above `axe::MAX_CAPTURE_BYTES` (256 MiB), keeps up to 256 MiB of that stream.
+- Kept bytes count against `Config::capture_budget_bytes`, shared by every capture, until you drop `data` (and every clone of it). A capture never waits for memory: output past its limit or past what the budget has left is dropped and reported as `truncated`, and the kept bytes are always a prefix of the stream.
+- The process belongs to the future. Dropping it before the process exits kills the tree. The record is not kept after exit.
+
+## Tie a process to its caller
+
+`Owned::new(process)` wraps an `Arc<Process>`. When the `Owned` is dropped while the process is still running, it kills the tree with `kill_tree`. Use it to give a process the lifetime of a request or a connection: hold the `Owned` in the task serving the client, and the process dies when the client goes away. `Owned` dereferences to `Process`, and `owned.process()` gives the `Arc` back.
+
+```rust examples/owned.rs
+use std::sync::Arc;
+use std::time::Duration;
+
+use axe::fs::Root;
+use axe::{Command, Config, ExitStatus, Owned, SpawnOptions, Supervisor};
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let root = Root::new("/tmp/agent-workspace")?;
+    let supervisor = Supervisor::new(Config::default(), None);
+
+    let command = Command::new(["sleep", "600"], root.dir(".")?);
+    let (process, _) = supervisor.spawn(command, SpawnOptions { keep: true, ..SpawnOptions::default() })?;
+
+    // The task serving a client holds the owner. Here the client "goes away"
+    // after 100 ms: the timeout cancels the task, which drops the owner.
+    let owner = Owned::new(Arc::clone(&process));
+    let serve = async move {
+        let exit = owner.wait().await; // stream output to the client here
+        println!("finished with {}", exit.status.code());
+    };
+    let _ = tokio::time::timeout(Duration::from_millis(100), serve).await;
+
+    assert_eq!(process.wait().await.status, ExitStatus::Signaled(libc::SIGKILL));
+    supervisor.shutdown(Duration::from_secs(5)).await;
+    Ok(())
+}
+```
 
 ## Run a detached process and reattach
 
@@ -173,34 +242,36 @@ A detached process has no reader at spawn. Its output goes to a bounded log that
 use std::time::Duration;
 
 use axe::fs::Root;
-use axe::output::Item;
-use axe::{Command, Config, SpawnOptions, Supervisor};
+use axe::output::{Delivery, Item};
+use axe::{Command, Config, IfRunning, ProcessId, SignalTarget, SpawnOptions, Supervisor};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let root = Root::new("/tmp/agent-workspace")?;
     let supervisor = Supervisor::new(Config::default(), None);
 
-    let mut command = Command::new(
+    let command = Command::new(
         ["sh", "-c", "trap 'echo got TERM; exit 0' TERM; while true; do date; sleep 1; done"],
-        root.dir_path(".")?,
+        root.dir(".")?,
     );
-    command.name = Some("ticker".into());
 
     // attach: None starts the process without a reader. keep: true keeps
     // the record, its output and its exit after the process finishes.
-    let options = SpawnOptions { keep: true, ..SpawnOptions::default() };
+    let options = SpawnOptions { keep: true, name: Some("ticker".into()), ..SpawnOptions::default() };
     let (process, _) = supervisor.spawn(command, options)?;
-    println!("started {} (pid {})", process.handle(), process.pid());
+    let id: String = process.id().to_string();
+    println!("started {id} (pid {})", process.pid());
 
     tokio::time::sleep(Duration::from_secs(3)).await;
 
-    // Later, possibly from another task: look the process up again.
+    // Later, possibly from another task: look the process up again, by
+    // name or by the id string a client sent back.
     let process = supervisor.get_by_name("ticker").expect("still tracked");
+    assert!(supervisor.get(id.parse::<ProcessId>()?).is_some());
 
     // Replay everything retained from offset 0. A lossy reader never slows
     // the process; try_next returns None once it has caught up.
-    let mut reader = process.reader(Some(0), false)?;
+    let mut reader = process.reader(Some(0), Delivery::Lossy)?;
     let mut next = 0;
     while let Some(item) = reader.try_next() {
         match item {
@@ -217,7 +288,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("caught up at offset {next}");
 
     // SIGTERM to the whole process group.
-    process.signal(libc::SIGTERM, false)?;
+    process.signal(libc::SIGTERM, SignalTarget::Group)?;
     let exit = process.wait().await;
 
     println!("code      {}", exit.status.code());
@@ -230,7 +301,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Output stays readable after exit, until the record is removed.
     let window = process.output().window();
     println!("retained output {}..{}", window.start, window.end);
-    supervisor.remove(process.id(), false).await?;
+    supervisor.remove(process.id(), IfRunning::Fail).await?;
 
     supervisor.shutdown(Duration::from_secs(5)).await;
     Ok(())
@@ -239,13 +310,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 Things to know about readers:
 
-- `process.reader(Some(offset), lossless)` starts at `offset`, clamped to the end of the log. `process.reader(None, lossless)` starts at the oldest retained byte. It returns `axe::Result<Reader>`: a process allows at most 64 lossless readers at once (`axe::output::MAX_LOSSLESS_READERS`), and one more fails with `Error::ResourceExhausted`. Lossy readers are not limited.
+- `process.reader(Some(offset), delivery)` starts at `offset`, clamped to the end of the log. `process.reader(None, delivery)` starts at the oldest retained byte. It returns `axe::Result<Reader>`: a process allows at most 64 lossless readers at once (`axe::output::MAX_LOSSLESS_READERS`), and one more fails with `Error::ResourceExhausted`. Lossy readers are not limited.
 - If `offset` was already evicted, the reader first returns `Item::Gap { from, to }` and continues at the oldest retained byte. A lossy reader also gets a gap whenever it falls behind the retained window later.
 - `reader.try_next()` returns what is available now and `None` when caught up. `reader.next().await` waits for more and returns `None` after the process exits and the log is drained.
 - To resume later without replaying, keep the offset after the last byte you read: `chunk.offset + chunk.data.len()` for a chunk, or `to` for a gap. Pass it as `Some(offset)` to a new reader.
 - A lossless reader holds the process back once retention is full. Drop it when you stop reading.
 
-To find a process again, use `supervisor.get_by_handle(handle)` with the 32-hex-digit string from `process.handle()`, `supervisor.get_by_name(name)` (the running process with that name, or else the most recently finished kept one), `supervisor.get(process_id)`, or `supervisor.list()`.
+To find a process again, use `supervisor.get(id)`, `supervisor.get_by_name(name)` (the running process with that name, or else the most recently finished kept one), or `supervisor.list()` (oldest first). A `ProcessId` prints as 32 lowercase hex digits and parses back from exactly that with `str::parse`; anything else fails with `Error::InvalidArgument`.
+
+The output log behind `process.output()` is read-only to you: only the engine writes to it or ends it. Use it for `window()` and `is_closed()`, and open readers through `process.reader`.
 
 ### `Exit` fields
 
@@ -265,24 +338,27 @@ Pick the call by what you want to happen.
 
 | Call | Sends | Reaches | Waits | Forgets the record |
 | --- | --- | --- | --- | --- |
-| `process.signal(sig, false)` | Any signal | The process group, or the leader alone if the group is gone | No | No |
-| `process.signal(sig, true)` | Any signal | The leader only, through its pidfd when available | No | No |
+| `process.signal(sig, SignalTarget::Group)` | Any signal | The process group, or the leader alone if the group is gone | No | No |
+| `process.signal(sig, SignalTarget::Leader)` | Any signal | The leader only, through its pidfd when available | No | No |
 | `process.kill_tree()` | `SIGKILL` | The whole cgroup with `cgroup.kill`, or without cgroups the process group plus every descendant reachable through `/proc`. Once the leader has exited, only what is left in its process group. | No | No |
-| `supervisor.remove(id, false).await` | Nothing | Nothing | No | Yes, if finished. A running process fails with `Error::FailedPrecondition`. |
-| `supervisor.remove(id, true).await` | `SIGKILL` through `kill_tree` | The whole tree | Yes, until exit | Yes, and removes its cgroup |
+| `supervisor.remove(id, IfRunning::Fail).await` | Nothing | Nothing | No | Yes, if finished. A running process fails with `Error::FailedPrecondition`. |
+| `supervisor.remove(id, IfRunning::Kill).await` | `SIGKILL` through `kill_tree` | The whole tree | Yes, until exit | Yes, and removes its cgroup |
+| Dropping an `Owned` | `SIGKILL` through `kill_tree`, if still running | The whole tree | No | No |
 | `supervisor.shutdown(grace).await` | `SIGTERM` to every running process group, then `kill_tree` after `grace` | Every process | Yes | No. It also stops new spawns. |
 
-Use `signal` with `SIGTERM` or `SIGINT` to ask a process to stop and let it clean up, then `wait`. Use `kill_tree` when you need the process and everything it started gone now; follow it with `wait` if you need the exit. Use `remove` to free a finished record's retention and table slot, with `kill: true` to stop and forget in one step.
+Use `signal` with `SIGTERM` or `SIGINT` to ask a process to stop and let it clean up, then `wait`. Use `kill_tree` when you need the process and everything it started gone now; follow it with `wait` if you need the exit. Use `remove` to free a finished record's retention and table slot, with `IfRunning::Kill` to stop and forget in one step.
 
 `signal` is a no-op once the leader has exited, even while its output is still draining, so a signal never reaches a process that has since reused its pid. It returns `Error::InvalidArgument` for an invalid signal number and `Error::PermissionDenied` when the kernel refuses.
 
 <Note>
-  Processes in a pipeline or a shell often ignore `SIGTERM` sent only to the leader. The default (`leader_only: false`) signals the whole group, which is what a terminal does.
+  Processes in a pipeline or a shell often ignore `SIGTERM` sent only to the leader. `SignalTarget::Group` signals the whole group, which is what a terminal does.
 </Note>
 
 ## Work with files
 
-`Root` resolves every path one component at a time against directory descriptors it holds, so neither `..` nor a symlink, even one swapped in mid-request, can lead outside it. Absolute paths under the root have the root stripped. Other absolute paths are taken relative to the root. Call `root.reject_outside(path)` first if you want absolute paths outside the root refused instead.
+`Root` resolves every path one component at a time against directory descriptors it holds, so neither `..` nor a symlink, even one swapped in mid-request, can lead outside it. Absolute paths under the root have the root stripped. Other absolute paths fail with `Error::PermissionDenied`.
+
+`root.lenient()?` returns a second handle on the same directory that takes an absolute path outside the root as relative to it, so `/etc/passwd` names `etc/passwd` inside the root. That is the Kubernetes Agent Sandbox convention, and axed uses it for that protocol only. Confinement is the same in both modes: `..` and symlinks still cannot leave the root.
 
 ```rust examples/files.rs
 use std::io::{Read, Write};
@@ -318,8 +394,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    // `..` above the root is refused with Error::PermissionDenied.
+    // `..` above the root, and absolute paths outside it, are refused.
     assert!(matches!(root.open("../etc/passwd"), Err(axe::Error::PermissionDenied(_))));
+    assert!(matches!(root.open("/etc/passwd"), Err(axe::Error::PermissionDenied(_))));
+    // A lenient handle reads /etc/passwd as etc/passwd under the root.
+    assert!(matches!(root.lenient()?.open("/etc/passwd"), Err(axe::Error::NotFound(_))));
     Ok(())
 }
 ```
@@ -328,11 +407,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 | Method | Does |
 | --- | --- |
-| `Root::new(path)` | Opens the root, creating it if missing. |
+| `Root::new(path)` | Opens the root, creating it if missing. The root is strict. |
+| `lenient()` | The same directory, taking absolute paths outside it as relative to it. |
 | `stat(path)` | Metadata, following symlinks. Returns an `Entry` (`name`, `kind`, `size`, `modified`, `mode`). |
 | `open(path)` | `Opened::File(File, Entry)` for a regular file, `Opened::Directory(Entry)` for a directory. Other file types fail with `Error::InvalidArgument`. |
 | `list(path, max_depth, max_entries)` | Entries in lexical order, each directory before its contents. `max_depth` `Some(1)` lists direct children, `None` is unlimited. Listings of any depth fail with `Error::InvalidArgument` past `max_entries`. Symlinks report their target and are never descended into. |
-| `dir_path(path)` | The host path of a directory, for `Command::cwd`. |
+| `dir(path)` | A `WorkDir` for `Command::cwd`. Fails with `Error::InvalidArgument` if the path is not a directory. |
 | `create(path, mode, write_mode)` | A `PendingWrite`. Write through `file()`, then `commit()`. `WriteMode::Replace` replaces atomically; `WriteMode::CreateOnly` fails with `Error::FailedPrecondition` if the path exists at commit. Missing parents are created. The mode is applied exactly, ignoring the umask. |
 | `append(path, mode)` | A `File` opened for appending, created with `mode` if absent. Not atomic. |
 | `open_write(path, mode)` | A `File` for writing in place, created if absent. Existing content is kept. |
@@ -345,7 +425,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Cgroups and the lifecycle
 
-Pass `Some(Cgroups)` to `Supervisor::new` to place each process in its own cgroup. `Cgroups::setup(Path::new("/sys/fs/cgroup"))` takes over the cgroup your program runs in: it moves your program into an `axed` leaf, removes per-process cgroups left by an earlier run (killing anything still in them), and enables the `cpu`, `memory` and `pids` controllers for per-process children. It fails with `Error::FailedPrecondition` when cgroup v2 is not mounted in unified mode, or when other processes share the cgroup and your program is not PID 1.
+Pass `Some(Cgroups)` to `Supervisor::new` to place each process in its own cgroup, named `p` plus its process id. `Cgroups::setup(Path::new("/sys/fs/cgroup"), leaf)` takes over the cgroup your program runs in: it moves your program into a child cgroup named `leaf` (axed passes `axed`), removes per-process cgroups left by an earlier run (killing anything still in them), and enables the `cpu`, `memory` and `pids` controllers for per-process children. It fails with `Error::FailedPrecondition` when cgroup v2 is not mounted in unified mode, or when other processes share the cgroup and your program is not PID 1.
 
 ```rust examples/cgroups.rs
 use std::path::Path;
@@ -360,7 +440,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let root = Root::new("/tmp/agent-workspace")?;
 
     // Take over the cgroup this program runs in, or run without one.
-    let cgroups = match Cgroups::setup(Path::new("/sys/fs/cgroup")) {
+    let cgroups = match Cgroups::setup(Path::new("/sys/fs/cgroup"), "agent") {
         Ok(cg) => Some(cg),
         Err(e) => {
             eprintln!("cgroups unavailable: {e}");
@@ -373,7 +453,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let life = supervisor.lifecycle();
     println!("instance {} generation {}", life.instance(), life.generation());
 
-    let mut command = Command::new(["sh", "-c", "echo limited"], root.dir_path(".")?);
+    let mut command = Command::new(["sh", "-c", "echo limited"], root.dir(".")?);
     command.limits = Limits { memory_bytes: Some(256 << 20), max_tasks: Some(64), ..Limits::default() };
     let (process, _) = supervisor.spawn(command, SpawnOptions { keep: true, ..SpawnOptions::default() })?;
     let exit = process.wait().await;

@@ -3,7 +3,7 @@
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::os::fd::{AsRawFd, OwnedFd};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -15,6 +15,7 @@ use super::{
     entry, errno, not_found, open_dir, open_subdir, read_dir_names_upto, stat_located,
 };
 use crate::error::{Error, Result};
+use crate::process::WorkDir;
 
 impl Root {
     /// Metadata for whatever `request` resolves to, following symlinks.
@@ -52,10 +53,13 @@ impl Root {
         }
     }
 
-    /// The host path of a directory, for use as a working directory.
-    pub fn dir_path(&self, request: &str) -> Result<PathBuf> {
+    /// The directory at `request`, as a working directory for a
+    /// [`Command`](crate::Command).
+    pub fn dir(&self, request: &str) -> Result<WorkDir> {
         let dir = self.open_directory(request)?;
-        std::fs::read_link(format!("/proc/self/fd/{}", dir.as_raw_fd())).map_err(|e| Error::io("resolve directory", e))
+        let path = std::fs::read_link(format!("/proc/self/fd/{}", dir.as_raw_fd()))
+            .map_err(|e| Error::io("resolve directory", e))?;
+        Ok(WorkDir::new(path))
     }
 
     /// Opens the directory at `request` for reading.

@@ -8,15 +8,15 @@
 //!
 //! # Quickstart
 //!
-//! Run a command, stream its output as it arrives, and use a confined
-//! workspace. `examples/embed.rs` is the same program, runnable with
-//! `cargo run -p axe --example embed`.
+//! Run a command, stream its output as it arrives, capture another command
+//! whole, and use a confined workspace. `examples/embed.rs` is a longer
+//! version, runnable with `cargo run -p axe --example embed`.
 //!
 //! ```no_run
 //! use std::io::{Read, Write};
 //! use axe::fs::{Opened, Root, WriteMode};
-//! use axe::output::Item;
-//! use axe::{Command, Config, SpawnOptions, Supervisor};
+//! use axe::output::{Delivery, Item};
+//! use axe::{CaptureLimits, Command, Config, Event, Replay, SpawnOptions, Supervisor};
 //!
 //! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
 //! // Every path a client names resolves inside this directory.
@@ -25,18 +25,24 @@
 //! // whole-tree kill, memory and CPU limits.
 //! let supervisor = Supervisor::new(Config::default(), None);
 //!
-//! let command = Command::new(["sh", "-c", "echo hello; exit 3"], root.dir_path(".")?);
-//! let options = SpawnOptions { attach: Some(true), keep: true, ..SpawnOptions::default() };
+//! // Working directories come from the root, so they lie inside it.
+//! let command = Command::new(["sh", "-c", "echo hello; exit 3"], root.dir(".")?);
+//! let options = SpawnOptions { attach: Some(Delivery::Lossless), keep: true, ..SpawnOptions::default() };
 //! let (process, reader) = supervisor.spawn(command, options)?;
-//! let mut reader = reader.expect("attach returns a reader");
-//! while let Some(item) = reader.next().await {
-//!     if let Item::Chunk(chunk) = item {
-//!         print!("{}", String::from_utf8_lossy(&chunk.data));
+//! let mut events = process.events(reader.expect("attach returns a reader"), Replay::Follow);
+//! while let Some(event) = events.next().await {
+//!     match event {
+//!         Event::Output(Item::Chunk(chunk)) => print!("{}", String::from_utf8_lossy(&chunk.data)),
+//!         Event::Output(Item::Gap { .. }) => {} // only lossy readers see gaps
+//!         Event::Exited(exit) => println!("exit code {}", exit.status.code()),
 //!     }
 //! }
-//! println!("exit code {}", process.wait().await.status.code());
 //!
-//! // Files appear only when committed; `..` cannot leave the root.
+//! // Or run to completion and keep the output, within bounds.
+//! let run = supervisor.capture(Command::new(["uname", "-a"], root.dir(".")?), CaptureLimits::default()).await?;
+//! print!("{}", String::from_utf8_lossy(&run.stdout.data));
+//!
+//! // Files appear only when committed; nothing resolves outside the root.
 //! let mut upload = root.create("notes/hello.txt", 0o644, WriteMode::Replace)?;
 //! upload.file().write_all(b"hello")?;
 //! upload.commit()?;
@@ -45,6 +51,7 @@
 //!     file.read_to_string(&mut text)?;
 //! }
 //! assert!(root.open("../etc/passwd").is_err());
+//! assert!(root.open("/etc/passwd").is_err());
 //!
 //! supervisor.shutdown(std::time::Duration::from_secs(5)).await;
 //! # Ok(())
@@ -62,6 +69,7 @@
 #[cfg(not(target_os = "linux"))]
 compile_error!("axe targets Linux");
 
+mod capture;
 pub mod cgroup;
 mod error;
 pub mod fs;
@@ -72,7 +80,11 @@ pub mod reaper;
 pub mod supervisor;
 pub mod watch;
 
+pub use capture::{Capture, CaptureLimits, Captured, MAX_CAPTURE_BYTES};
 pub use error::{Error, Result};
-pub use process::{Command, Exit, Limits, Process, ProcessId, Status, Stdio, User, WinSize};
+pub use process::{
+    Command, Event, Events, Exit, Limits, Owned, Process, ProcessId, Replay, SignalTarget, Status, Stdio, User,
+    WinSize, WorkDir,
+};
 pub use reaper::{ExitStatus, Usage};
-pub use supervisor::{Config, SpawnOptions, Supervisor};
+pub use supervisor::{Config, IfRunning, SpawnOptions, Supervisor};
