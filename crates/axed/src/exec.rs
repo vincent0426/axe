@@ -30,26 +30,11 @@ pub fn user(spec: &str) -> Result<Option<User>, Status> {
     if spec.is_empty() {
         return Ok(None);
     }
-    let numeric = |s: &str| s.parse::<u32>().ok();
-    if let Some((u, g)) = spec.split_once(':') {
-        return match (numeric(u), numeric(g)) {
-            (Some(uid), Some(gid)) => Ok(Some(User { uid, gid })),
-            _ => Err(Status::invalid_argument(format!("user {spec:?} must be a name, uid, or uid:gid"))),
-        };
-    }
-    let passwd = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
-    let entry = passwd
-        .lines()
-        .map(|l| l.split(':').collect::<Vec<_>>())
-        .find(|f| f.len() >= 4 && (f[0] == spec || numeric(spec).is_some_and(|uid| f[2].parse() == Ok(uid))));
-    match (entry, numeric(spec)) {
-        (Some(f), _) => match (numeric(f[2]), numeric(f[3])) {
-            (Some(uid), Some(gid)) => Ok(Some(User { uid, gid })),
-            _ => Err(Status::internal(format!("malformed /etc/passwd entry for {spec:?}"))),
-        },
-        (None, Some(uid)) => Ok(Some(User { uid, gid: uid })),
-        (None, None) => Err(Status::not_found(format!("no such user {spec:?}"))),
-    }
+    User::resolve(spec).map(Some).map_err(|e| match e {
+        axe::Error::InvalidArgument(m) => Status::invalid_argument(m),
+        axe::Error::NotFound(m) => Status::not_found(m),
+        e => Status::internal(e.to_string()),
+    })
 }
 
 /// Pipes, or a terminal of `cols` x `rows` (the default size if either is 0).

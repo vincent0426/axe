@@ -78,6 +78,7 @@ pub mod output;
 pub mod process;
 pub mod reaper;
 pub mod supervisor;
+mod user;
 pub mod watch;
 
 pub use capture::{Capture, CaptureLimits, Captured, MAX_CAPTURE_BYTES};
