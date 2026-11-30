@@ -518,7 +518,7 @@ Freezes or thaws every running process tree through its cgroup, as a quiesce poi
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `frozen` | bool | `true` freezes, `false` thaws. |
-| `timeout` | Duration | How long to wait for every tree to change state. `0` means 5 seconds. |
+| `timeout` | Duration | How long to wait for every tree to change state. `0` means 5 seconds. A negative timeout fails with `INVALID_ARGUMENT`. |
 
 | Response field | Type | Meaning |
 | --- | --- | --- |

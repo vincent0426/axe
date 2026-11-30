@@ -94,11 +94,11 @@ impl pb::system_server::System for System {
 
     async fn freeze(&self, req: Request<pb::FreezeRequest>) -> Result<Response<pb::FreezeResponse>, Status> {
         let req = req.into_inner();
-        let timeout = req.timeout.and_then(|d| Duration::try_from(d).ok()).filter(|d| !d.is_zero());
+        let timeout = req.timeout.map(|d| crate::exec::duration(d, "timeout")).transpose()?.unwrap_or_default();
+        let timeout = if timeout.is_zero() { Duration::from_secs(5) } else { timeout };
         let sup = &self.daemon.supervisor;
         let total = sup.list().iter().filter(|p| matches!(p.status(), axe::Status::Running)).count() as u32;
-        let changed =
-            sup.set_frozen(req.frozen, timeout.unwrap_or(Duration::from_secs(5))).await.map_err(status)? as u32;
+        let changed = sup.set_frozen(req.frozen, timeout).await.map_err(status)? as u32;
         Ok(Response::new(pb::FreezeResponse { changed, total }))
     }
 }

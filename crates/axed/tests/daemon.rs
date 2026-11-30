@@ -987,3 +987,27 @@ async fn configure_checks_everything_before_recording_the_resume() {
     assert_eq!(r.generation, 1);
     assert_eq!(r.entropy_added, has_capability(CAP_SYS_ADMIN));
 }
+
+#[tokio::test]
+async fn negative_freeze_timeouts_are_refused() {
+    let d = start(&[]).await;
+    let req = pb::FreezeRequest { frozen: true, timeout: Some(prost_types::Duration { seconds: -1, nanos: 0 }) };
+    let err = SystemClient::new(d.channel.clone()).freeze(req).await.unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument, "{err:?}");
+}
+
+#[tokio::test]
+async fn negative_substrate_timeouts_are_refused() {
+    use axe_proto::ateenv::v1alpha as apb;
+    let d = start(&["--agent-substrate"]).await;
+    let mut procs = apb::process_service_client::ProcessServiceClient::new(d.channel.clone());
+    let err = procs
+        .start_process(apb::StartProcessRequest {
+            command: vec!["true".into()],
+            timeout: Some(prost_types::Duration { seconds: -1, nanos: 0 }),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument, "{err:?}");
+}

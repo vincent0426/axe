@@ -503,7 +503,8 @@ message ConfigureResponse {
 message FreezeRequest {
   // True freezes, false thaws.
   bool frozen = 1;
-  // How long to wait for every tree to change state. 0 means 5 seconds.
+  // How long to wait for every tree to change state. 0 means 5 seconds;
+  // negative is INVALID_ARGUMENT.
   google.protobuf.Duration timeout = 2;
 }
 

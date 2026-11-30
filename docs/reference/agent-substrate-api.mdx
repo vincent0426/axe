@@ -60,7 +60,7 @@ Launches a process in the background and returns its `Process` once it is runnin
 | `cwd` | Working directory inside `--root-dir`. Empty means the root. An absolute path under the root is accepted; an absolute path outside it, or a path that climbs above it, fails with `PERMISSION_DENIED`, as in `FileSystemService`. A missing directory fails with `NOT_FOUND`, a non-directory with `INVALID_ARGUMENT`. |
 | `env` | Added to the daemon's environment. |
 | `stdin` | Open a stdin pipe for `WriteProcessInput`. Without it stdin is `/dev/null`. |
-| `timeout` | Kill the process tree with `SIGKILL` after this much running time. Time the sandbox spends suspended does not count, unlike the wall-clock timeout the proto describes. Unset or zero means no timeout. |
+| `timeout` | Kill the process tree with `SIGKILL` after this much running time. Time the sandbox spends suspended does not count, unlike the wall-clock timeout the proto describes. Unset or zero means no timeout; a negative timeout fails with `INVALID_ARGUMENT`. |
 
 Processes run on pipes; the API has no terminal option. Each keeps `--retain` bytes of output and stays queryable after it exits, until `--max-finished` newer processes have finished or the output budget needs the space.
 

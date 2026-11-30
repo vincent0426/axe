@@ -8,7 +8,6 @@
 
 use std::io::{Seek, SeekFrom};
 use std::sync::Arc;
-use std::time::Duration;
 
 use axe::fs::{Opened, WriteMode};
 use axe::output::{Delivery, Item, Stream as OutStream};
@@ -78,7 +77,7 @@ impl pb::process_service_server::ProcessService for ProcessService {
         let mut cmd = Command::new(req.command, exec::cwd(&self.daemon.root, &req.cwd)?);
         cmd.env = req.env.into_iter().collect();
         cmd.stdio = Stdio::Pipes { stdin: req.stdin };
-        let timeout = req.timeout.and_then(|d| Duration::try_from(d).ok()).filter(|d| !d.is_zero());
+        let timeout = req.timeout.map(|d| exec::duration(d, "timeout")).transpose()?.filter(|d| !d.is_zero());
         cmd.limits = Limits { timeout, ..Limits::default() };
         let (process, _) = self
             .daemon

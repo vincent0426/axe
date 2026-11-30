@@ -25,6 +25,11 @@ pub fn cwd(root: &Root, cwd: &str) -> Result<WorkDir, Status> {
     })
 }
 
+/// A wire duration, refusing negative ones, which no API gives a meaning.
+pub fn duration(d: prost_types::Duration, name: &str) -> Result<std::time::Duration, Status> {
+    std::time::Duration::try_from(d).map_err(|_| Status::invalid_argument(format!("{name} must not be negative")))
+}
+
 /// Resolves "name", "uid" or "uid:gid" against /etc/passwd.
 pub fn user(spec: &str) -> Result<Option<User>, Status> {
     if spec.is_empty() {
