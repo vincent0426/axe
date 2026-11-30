@@ -20,6 +20,8 @@ The protos in [`proto/process`](https://github.com/vincent0426/axe/tree/main/pro
 | `--stream-chunk-size` | Default 4096 bytes | Default `0`, which selects 64 KiB. The value is a ceiling on one read from the process; chunks are whatever one read returns, up to it | Fewer messages for bulk output. Clients never depend on chunk boundaries |
 | `TERM` for PTY processes | Inherited only | Set to `xterm-256color` when neither the request nor the daemon environment sets it | Interactive programs misbehave without `TERM` |
 | `oom_score_adj` of processes | Inherited from the daemon | Each process raises its own to `--child-oom-score-adj` (default `500`) before it execs, and axed lowers its own to `-900` when it has `CAP_SYS_RESOURCE` | The kernel's OOM killer must pick a runaway command, not the daemon that is often PID 1 |
+| Request messages over 4 MiB, such as a huge environment | `RESOURCE_EXHAUSTED` from grpc-go | `OUT_OF_RANGE` from tonic | Both gRPC libraries refuse the message before the service sees it, each with its own code |
+| Malformed commands | A NUL byte in an argument or variable fails with `INTERNAL` or `NOT_FOUND`; an empty program name with `INTERNAL` `exec: no command` | A NUL byte fails with `INVALID_ARGUMENT` before anything starts; an empty program name with `PERMISSION_DENIED`, as `execvp` reports it | axed checks the command before it starts the process and reports what the kernel said |
 | Errors on the adapter's gRPC services | A code and message | The same code and message; the errors listed in [Reasons](/reference/errors#reasons) also carry a `google.rpc.ErrorInfo` detail | One mapping for every API. Clients that ignore details see no difference |
 
 ## Filesystem REST API
@@ -27,6 +29,9 @@ The protos in [`proto/process`](https://github.com/vincent0426/axe/tree/main/pro
 | Behavior | sandboxd | axed | Why |
 | --- | --- | --- | --- |
 | `EACCES` while resolving a path | 500 `INTERNAL` | 403 `PERMISSION_DENIED` | A permission error is not a server fault, and SDKs retry 500s |
+| A symlink loop while resolving a path | 500 `INTERNAL` | 400 `INVALID_ARGUMENT` `too many levels of symbolic links` | The path is at fault, not the server, and SDKs retry 500s |
+| Paths that are not valid UTF-8 once percent-decoded | Used as raw bytes | 400 `INVALID_ARGUMENT` `path is not valid UTF-8` | Listings and watch events report such names with U+FFFD in both daemons, so no client can name them anyway; a recursive `DELETE` of the parent removes them |
+| Paths longer than `PATH_MAX` (4096 bytes) | 400 `INVALID_ARGUMENT`, also when extracting an archive | Accepted when each component fits in 255 bytes and a request path is at most 256 directories deep; archive entries may be deeper | Resolution opens one component at a time, so the kernel limits only components |
 | Literal `.` or `..` segments in the URL | 301 redirect from Go's router | Cleaned lexically, then the normal rules apply (`../` above the root is 403) | No redirect for clients that refuse redirects |
 | Temporary files during upload | `.sandboxd-tmp-*` visible in the target directory, and seen by watchers | Unnamed `O_TMPFILE`, invisible until commit. Falls back to `.axe-tmp-*` on filesystems without `O_TMPFILE`; watchers do not report either | Partial uploads stay invisible and crashes leave no temporary files |
 | `DELETE` with an invalid `recursive` value on a missing path | 404 | 400 | axed validates parameters before it touches the filesystem |
