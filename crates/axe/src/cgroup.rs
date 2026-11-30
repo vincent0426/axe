@@ -273,7 +273,7 @@ impl Cgroup {
         })
     }
 
-    fn remove(&self) -> rustix::io::Result<()> {
+    pub(crate) fn remove(&self) -> rustix::io::Result<()> {
         if self.removed.load(Ordering::Relaxed) {
             return Ok(());
         }

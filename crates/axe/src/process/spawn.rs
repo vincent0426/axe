@@ -98,9 +98,12 @@ pub(crate) fn launch(
     let child = match clone::spawn(&child, cgroup.as_ref()) {
         Ok(child) => child,
         Err(failed) => {
-            // A child that failed may not have left its cgroup yet where
-            // the kernel cannot wait on its pidfd.
-            if let Some(cg) = cgroup {
+            // The failed child has exited, so its cgroup is empty, except
+            // where the kernel cannot wait on its pidfd: there it may not
+            // have left yet, and a blocking thread retries.
+            if let Some(cg) = cgroup
+                && cg.remove().is_err()
+            {
                 tokio::task::spawn_blocking(move || cg.destroy());
             }
             return Err(spawn_error(program, &command.cwd, failed));

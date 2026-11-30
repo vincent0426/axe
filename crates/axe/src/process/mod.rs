@@ -179,7 +179,7 @@ pub enum ExitReason {
     /// [`Supervisor::shutdown`](crate::Supervisor::shutdown) stopped it.
     Shutdown,
     /// The leader was reaped but its status was lost, so how it ended is
-    /// not known. See [`ExitStatus::Unknown`](crate::ExitStatus::Unknown).
+    /// not known. See [`ExitStatus::Unknown`].
     Unknown,
 }
 

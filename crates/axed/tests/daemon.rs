@@ -424,7 +424,7 @@ async fn failed_launches_leave_no_cgroup_behind() {
         let err = procs.start(pb::StartRequest { spec: Some(spec), ..Default::default() }).await.unwrap_err();
         assert_eq!(err.code(), tonic::Code::NotFound);
     }
-    assert_eq!(cg.process_cgroups(), Vec::<String>::new());
+    settle("failed launches left cgroups behind", || cg.process_cgroups().is_empty()).await;
 }
 
 #[tokio::test]
