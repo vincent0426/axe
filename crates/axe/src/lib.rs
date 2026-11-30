@@ -23,7 +23,7 @@
 //! let root = Root::new("/workspace")?;
 //! // `None`: no cgroups. Pass `axe::cgroup::Cgroups::setup(..)` to get
 //! // whole-tree kill, memory and CPU limits.
-//! let supervisor = Supervisor::new(Config::default(), None);
+//! let supervisor = Supervisor::new(Config::default(), None)?;
 //!
 //! // Working directories come from the root, so they lie inside it.
 //! let command = Command::new(["sh", "-c", "echo hello; exit 3"], root.dir(".")?);
@@ -33,7 +33,8 @@
 //! while let Some(event) = events.next().await {
 //!     match event {
 //!         Event::Output(Item::Chunk(chunk)) => print!("{}", String::from_utf8_lossy(&chunk.data)),
-//!         Event::Output(Item::Gap { .. }) => {} // only lossy readers see gaps
+//!         // A lossy reader, or one opened at an evicted offset, gets gaps.
+//!         Event::Output(Item::Gap { .. }) => {}
 //!         Event::Exited(exit) => println!("exit code {}", exit.status.code()),
 //!     }
 //! }

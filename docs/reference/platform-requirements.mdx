@@ -32,7 +32,7 @@ With `--cgroups auto` (the default), `axed` uses cgroups only when it owns a wri
 
 | Capability | With cgroups | Without cgroups |
 | --- | --- | --- |
-| Kill a whole tree | `cgroup.kill` reaches every descendant, including ones that left the process group | `SIGKILL` to the process group plus every descendant found through `/proc/<pid>/task/*/children` |
+| Kill a whole tree | `cgroup.kill` reaches every descendant, including ones that left the process group (before Linux 5.14, freezing the cgroup and killing each task in it) | `SIGKILL` to the process group plus every descendant found through `/proc/<pid>/task/*/children` |
 | Memory limit | `memory.max` for the tree, `memory.oom.group`, and `memory.swap.max` set to 0 when swap accounting exists | `RLIMIT_AS` per process |
 | Task limit | `pids.max` for the tree | `RLIMIT_NPROC`, which counts every process of the user |
 | CPU limit | `cpu.max` | Refused with `FAILED_PRECONDITION` |

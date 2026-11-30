@@ -127,7 +127,16 @@ impl Buffer {
     }
 
     fn finish(self) -> Capture {
-        Capture { data: Bytes::from_owner(Held { data: self.data, _permit: self.permit }), truncated: self.truncated }
+        let truncated = self.truncated;
+        Capture { data: Bytes::from_owner(self.held()), truncated }
+    }
+
+    /// The kept bytes in an exact allocation: growth by doubling would
+    /// otherwise hold up to twice what the budget granted.
+    fn held(self) -> Held {
+        let mut data = self.data;
+        data.shrink_to_fit();
+        Held { data, _permit: self.permit }
     }
 }
 
@@ -148,5 +157,16 @@ mod tests {
         assert_eq!(budget.available_permits(), 0);
         drop(c);
         assert_eq!(budget.available_permits(), 10, "dropping the bytes returns the budget");
+    }
+
+    #[test]
+    fn a_finished_capture_holds_no_spare_capacity() {
+        let mut c = Buffer::new(0, Arc::new(Semaphore::new(1 << 20)));
+        for _ in 0..1000 {
+            c.push(b"0123456789abc");
+        }
+        let held = c.held();
+        assert_eq!(held.data.len(), 13_000);
+        assert_eq!(held.data.capacity(), held.data.len());
     }
 }

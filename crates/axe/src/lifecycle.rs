@@ -178,25 +178,13 @@ impl Lifecycle {
         let mut s = self.lock();
         let now = Sample::now();
         let last = std::mem::replace(&mut s.last, now);
-        let mono = now.monotonic.saturating_sub(last.monotonic);
-        let boot = now.boottime.saturating_sub(last.boottime);
-        let real = now.realtime.abs_diff(last.realtime);
-
-        // gVisor: suspended time shows in BOOTTIME but not MONOTONIC, so
-        // timers are unaffected and nothing joins `frozen`.
-        let hidden = boot.saturating_sub(mono);
-        // VMMs that catch the guest up advance MONOTONIC too: the sampler
-        // appears to have slept through the freeze.
-        let overslept = mono.saturating_sub(TICK);
-        let gap = if hidden > FREEZE_THRESHOLD {
-            hidden
-        } else if overslept > FREEZE_THRESHOLD {
-            s.frozen += overslept;
-            overslept
-        } else if real.abs_diff(mono) > REALTIME_STEP {
-            real.abs_diff(mono)
-        } else {
-            return None;
+        let gap = match classify(&last, &now)? {
+            // Monotonic time ran through the freeze, so timers must not count it.
+            Jump::Overslept(gap) => {
+                s.frozen += gap;
+                gap
+            }
+            Jump::Hidden(gap) | Jump::Stepped(gap) => gap,
         };
         Some(s.record(gap))
     }
@@ -247,6 +235,44 @@ impl Lifecycle {
     }
 }
 
+/// How the clocks moved between two samples, when that means the sandbox
+/// was suspended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Jump {
+    /// gVisor: suspended time shows in `CLOCK_BOOTTIME` but not
+    /// `CLOCK_MONOTONIC`, so timers are unaffected.
+    Hidden(Duration),
+    /// A VMM that catches the guest up advances `CLOCK_MONOTONIC` too: the
+    /// sampler appears to have slept through the freeze.
+    Overslept(Duration),
+    /// The wall clock moved with no matching monotonic time: it was
+    /// repaired after a restore (an NTP slew never moves it this far).
+    Stepped(Duration),
+}
+
+/// Classifies the clock movement from `last` to `now`, a [`TICK`] apart
+/// if nothing interfered.
+fn classify(last: &Sample, now: &Sample) -> Option<Jump> {
+    let mono = now.monotonic.saturating_sub(last.monotonic);
+    let boot = now.boottime.saturating_sub(last.boottime);
+    let hidden = boot.saturating_sub(mono);
+    let overslept = mono.saturating_sub(TICK);
+    // How far the wall clock strayed from monotonic time, in either direction.
+    let stepped = match now.realtime.checked_sub(last.realtime) {
+        Some(forward) => forward.abs_diff(mono),
+        None => last.realtime - now.realtime + mono,
+    };
+    if hidden > FREEZE_THRESHOLD {
+        Some(Jump::Hidden(hidden))
+    } else if overslept > FREEZE_THRESHOLD {
+        Some(Jump::Overslept(overslept))
+    } else if stepped > REALTIME_STEP {
+        Some(Jump::Stepped(stepped))
+    } else {
+        None
+    }
+}
+
 impl State {
     fn record(&mut self, gap: Duration) -> Resume {
         self.generation += 1;
@@ -263,4 +289,92 @@ impl State {
 /// 128 random bits as lowercase hex.
 fn random_id() -> String {
     crate::process::ProcessId::random().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NS: Duration = Duration::from_nanos(1);
+
+    fn at(monotonic: Duration, boottime: Duration, realtime: Duration) -> Sample {
+        Sample { monotonic, boottime, realtime }
+    }
+
+    /// A sample `last` advanced by the given amounts.
+    fn after(last: &Sample, mono: Duration, boot: Duration, real: Duration) -> Sample {
+        at(last.monotonic + mono, last.boottime + boot, last.realtime + real)
+    }
+
+    fn base() -> Sample {
+        at(Duration::from_secs(100), Duration::from_secs(200), Duration::from_secs(1_700_000_000))
+    }
+
+    #[test]
+    fn an_ordinary_tick_or_a_short_stall_is_not_a_resume() {
+        let last = base();
+        assert_eq!(classify(&last, &after(&last, TICK, TICK, TICK)), None);
+        let stall = TICK + FREEZE_THRESHOLD;
+        assert_eq!(classify(&last, &after(&last, stall, stall, stall)), None, "exactly the threshold");
+    }
+
+    #[test]
+    fn boottime_running_ahead_of_monotonic_is_a_hidden_freeze() {
+        let last = base();
+        let edge = after(&last, TICK, TICK + FREEZE_THRESHOLD, TICK + FREEZE_THRESHOLD);
+        assert_eq!(classify(&last, &edge), None, "exactly the threshold");
+        let past = after(&last, TICK, TICK + FREEZE_THRESHOLD + NS, TICK + FREEZE_THRESHOLD + NS);
+        assert_eq!(classify(&last, &past), Some(Jump::Hidden(FREEZE_THRESHOLD + NS)));
+    }
+
+    #[test]
+    fn monotonic_running_long_past_the_tick_is_an_overslept_freeze() {
+        let last = base();
+        let long = TICK + FREEZE_THRESHOLD + NS;
+        assert_eq!(classify(&last, &after(&last, long, long, long)), Some(Jump::Overslept(FREEZE_THRESHOLD + NS)));
+    }
+
+    #[test]
+    fn a_hidden_freeze_wins_over_an_overslept_one() {
+        let last = base();
+        let mono = TICK + Duration::from_secs(10);
+        let boot = mono + Duration::from_secs(20);
+        assert_eq!(classify(&last, &after(&last, mono, boot, boot)), Some(Jump::Hidden(Duration::from_secs(20))));
+    }
+
+    #[test]
+    fn a_wall_clock_step_without_monotonic_time_is_a_resume_either_way() {
+        let last = base();
+        let edge = after(&last, TICK, TICK, TICK + REALTIME_STEP);
+        assert_eq!(classify(&last, &edge), None, "exactly the threshold");
+        let forward = after(&last, TICK, TICK, TICK + REALTIME_STEP + NS);
+        assert_eq!(classify(&last, &forward), Some(Jump::Stepped(REALTIME_STEP + NS)));
+        let mut backward = after(&last, TICK, TICK, Duration::ZERO);
+        backward.realtime = last.realtime - REALTIME_STEP;
+        assert_eq!(classify(&last, &backward), Some(Jump::Stepped(REALTIME_STEP + TICK)));
+    }
+
+    #[test]
+    fn clocks_that_appear_to_run_backward_are_not_a_resume() {
+        let last = base();
+        let now = at(last.monotonic - TICK, last.boottime - TICK, last.realtime);
+        assert_eq!(classify(&last, &now), None);
+    }
+
+    #[test]
+    fn only_an_overslept_freeze_is_subtracted_from_running_time() {
+        let lifecycle = Lifecycle {
+            instance: random_id(),
+            state: Mutex::new(State { last: base(), generation: 0, frozen: Duration::ZERO, resumes: VecDeque::new() }),
+        };
+        let since = lifecycle.run_now();
+        // Pretend the last sample was taken long ago on the monotonic clock.
+        lifecycle.lock().last.monotonic = clock(ClockId::Monotonic).saturating_sub(Duration::from_secs(60));
+        lifecycle.lock().last.boottime = clock(ClockId::Boottime).saturating_sub(Duration::from_secs(60));
+        lifecycle.lock().last.realtime = clock(ClockId::Realtime).saturating_sub(Duration::from_secs(60));
+        let resume = lifecycle.observe().expect("a resume");
+        assert!(resume.gap >= Duration::from_secs(58), "{resume:?}");
+        assert_eq!(lifecycle.generation(), 1);
+        assert!(lifecycle.ran_since(since) < Duration::from_secs(2), "the freeze does not count as running time");
+    }
 }

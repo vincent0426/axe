@@ -38,7 +38,7 @@ The engine reaps every child of your program from one thread with `wait4(-1)`. I
 
 | Type | Module | What it is |
 | --- | --- | --- |
-| `Supervisor` | `axe` | The registry of processes. Spawns, looks up, removes, freezes, and shuts down. Created with `Supervisor::new(Config, Option<Cgroups>)`, returns `Arc<Supervisor>`. |
+| `Supervisor` | `axe` | The registry of processes. Spawns, looks up, removes, freezes, and shuts down. Created with `Supervisor::new(Config, Option<Cgroups>)`, which returns `Result<Arc<Supervisor>>`. |
 | `Config` | `axe` | Retention, budgets and table sizes. `Config::default()` matches `axed`'s defaults. |
 | `Command` | `axe` | What to run: `argv`, `env`, `cwd`, `stdio`, `limits`, `user`. Build it with `Command::new(argv, cwd)` and set fields directly. |
 | `WorkDir` | `axe` | A working directory inside a `Root`, from `root.dir(path)`. Only a `Root` can make one, so a `Command` always starts inside the workspace. |
@@ -86,10 +86,10 @@ The engine reaps every child of your program from one thread with `wait4(-1)`. I
 | `output_budget_bytes` | 256 MiB | Ceiling on retention reserved by all tracked processes. A spawn evicts the oldest finished records to fit, and fails with `Error::ResourceExhausted` when running processes fill it. |
 | `max_processes` | 1024 | Most processes tracked at once, running or finished. |
 | `chunk_size` | 64 KiB | Largest single read from a process's output. |
-| `drain_grace` | 5 s | How long to wait for output pipes that descendants keep open after the leader exits. |
+| `drain_grace` | 5 s | How long to wait for output pipes that descendants keep open after the leader exits. Only time spent waiting for output counts: while a lossless reader holds the output back, the exit waits for it instead of dropping output. |
 | `capture_budget_bytes` | 256 MiB | Ceiling on output all concurrent `capture` calls keep at once. Separate from `output_budget_bytes`. |
 
-`Supervisor::new` raises `default_retain_bytes` to at least `chunk_size`, `max_retain_bytes` to at least `default_retain_bytes` and `chunk_size`, and `output_budget_bytes` to at least the `max_retain_bytes` you passed.
+`Supervisor::new` fails with `Error::InvalidArgument` when `chunk_size` or `max_processes` is 0, or when `default_retain_bytes` exceeds `max_retain_bytes`. Otherwise it raises `default_retain_bytes` to at least `chunk_size`, `max_retain_bytes` to at least that, and `output_budget_bytes` to at least the raised `max_retain_bytes`.
 
 ### `Command`
 
@@ -129,7 +129,7 @@ use axe::{Command, Config, Event, Limits, Replay, SpawnOptions, Supervisor};
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let root = Root::new("/tmp/agent-workspace")?;
-    let supervisor = Supervisor::new(Config::default(), None);
+    let supervisor = Supervisor::new(Config::default(), None)?;
 
     let script = "for i in 1 2 3; do echo line $i; sleep 1; done; echo done >&2; exit 3";
     let mut command = Command::new(["sh", "-c", script], root.dir(".")?);
@@ -170,7 +170,7 @@ exit code 3, timed out false
 
 Offsets count bytes in one log that combines stdout and stderr, so the interleaving survives replay. `Chunk::stream_offset` gives the position within the chunk's own stream, for protocols that address the two separately.
 
-`process.events(reader, replay)` turns any reader into output followed by the exit. `Replay::Follow` waits for output until the log ends, then yields `Event::Exited`. `Replay::Snapshot` yields only what is retained now, and ends with `Event::Exited` only if the process has already exited. Gaps appear only if the reader is lossy. `events.next()` is cancel-safe, so it can sit in a `tokio::select!`.
+`process.events(reader, replay)` turns any reader into output followed by the exit. `Replay::Follow` waits for output until the log ends, then yields `Event::Exited`. `Replay::Snapshot` yields only what is retained now, and ends with `Event::Exited` only if the process has already exited. Gaps appear if the reader is lossy, or once at the start if it was opened at an offset already evicted. `events.next()` is cancel-safe, so it can sit in a `tokio::select!`.
 
 ## Run a command to completion
 
@@ -183,7 +183,7 @@ use axe::{CaptureLimits, Command, Config, Supervisor};
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let root = Root::new("/tmp/agent-workspace")?;
-    let supervisor = Supervisor::new(Config::default(), None);
+    let supervisor = Supervisor::new(Config::default(), None)?;
 
     let command = Command::new(["sh", "-c", "seq 1 100000; echo oops >&2"], root.dir(".")?);
     let limits = CaptureLimits { stdout_bytes: 1024, stderr_bytes: 0 };
@@ -214,7 +214,7 @@ use axe::{Command, Config, ExitStatus, Owned, SpawnOptions, Supervisor};
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let root = Root::new("/tmp/agent-workspace")?;
-    let supervisor = Supervisor::new(Config::default(), None);
+    let supervisor = Supervisor::new(Config::default(), None)?;
 
     let command = Command::new(["sleep", "600"], root.dir(".")?);
     let (process, _) = supervisor.spawn(command, SpawnOptions { keep: true, ..SpawnOptions::default() })?;
@@ -248,7 +248,7 @@ use axe::{Command, Config, IfRunning, ProcessId, SignalTarget, SpawnOptions, Sup
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let root = Root::new("/tmp/agent-workspace")?;
-    let supervisor = Supervisor::new(Config::default(), None);
+    let supervisor = Supervisor::new(Config::default(), None)?;
 
     let command = Command::new(
         ["sh", "-c", "trap 'echo got TERM; exit 0' TERM; while true; do date; sleep 1; done"],
@@ -448,7 +448,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
     let config = Config { default_retain_bytes: 4 << 20, max_processes: 64, ..Config::default() };
-    let supervisor = Supervisor::new(config, cgroups);
+    let supervisor = Supervisor::new(config, cgroups)?;
 
     let life = supervisor.lifecycle();
     println!("instance {} generation {}", life.instance(), life.generation());

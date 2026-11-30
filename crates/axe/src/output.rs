@@ -14,6 +14,13 @@
 //!
 //! With no lossless readers the log is a ring and a detached process never
 //! blocks on output.
+//!
+//! Capacity bounds memory, not just payload: small writes to one stream
+//! share a chunk, and the log keeps at most one chunk per
+//! [`CHUNK_OVERHEAD`] bytes of capacity, evicting the oldest beyond that.
+//! Output chopped into tiny writes on alternating streams therefore keeps
+//! less than `capacity` bytes, and the log never holds much more than
+//! twice its capacity in memory.
 
 use std::collections::{HashMap, VecDeque};
 use std::pin::pin;
@@ -27,6 +34,14 @@ use crate::error::{Error, Result};
 /// Lossless readers one log tracks at once. Each can hold back the process,
 /// and each costs the writer a scan.
 pub const MAX_LOSSLESS_READERS: usize = 64;
+
+/// Roughly what a retained chunk costs beyond its payload: its entry here,
+/// the payload's allocation, and the header a shared slice adds.
+pub const CHUNK_OVERHEAD: usize = 128;
+
+/// Writes shorter than this join the newest chunk when it holds the same
+/// stream and stays under this size.
+const COALESCE_BYTES: usize = 4096;
 
 /// How a reader treats output it has not read yet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,12 +92,66 @@ pub struct Window {
     pub end: u64,
 }
 
+/// A chunk as the log keeps it.
+#[derive(Debug)]
+struct Stored {
+    offset: u64,
+    stream: Stream,
+    stream_offset: u64,
+    data: Data,
+}
+
+#[derive(Debug)]
+enum Data {
+    Shared(Bytes),
+    /// The newest chunk while small writes can still join it. Readers get
+    /// copies of its bytes.
+    Open(Vec<u8>),
+}
+
+impl Stored {
+    fn len(&self) -> usize {
+        match &self.data {
+            Data::Shared(b) => b.len(),
+            Data::Open(v) => v.len(),
+        }
+    }
+
+    fn end(&self) -> u64 {
+        self.offset + self.len() as u64
+    }
+
+    fn bytes_from(&self, skip: usize) -> Bytes {
+        match &self.data {
+            Data::Shared(b) => b.slice(skip..),
+            Data::Open(v) => Bytes::copy_from_slice(&v[skip..]),
+        }
+    }
+
+    fn advance(&mut self, n: usize) {
+        match &mut self.data {
+            Data::Shared(b) => *b = b.slice(n..),
+            Data::Open(v) => drop(v.drain(..n)),
+        }
+        self.offset += n as u64;
+        self.stream_offset += n as u64;
+    }
+
+    /// Takes the chunk out of coalescing, into an exactly sized buffer.
+    fn freeze(&mut self) {
+        if let Data::Open(v) = &self.data {
+            self.data = Data::Shared(Bytes::copy_from_slice(v));
+        }
+    }
+}
+
 #[derive(Debug)]
 struct State {
-    chunks: VecDeque<Chunk>,
+    chunks: VecDeque<Stored>,
     start: u64,
     end: u64,
     capacity: usize,
+    max_chunks: usize,
     closed: bool,
     next_reader: u64,
     lossless: HashMap<u64, u64>,
@@ -99,29 +168,66 @@ impl State {
         self.lossless.values().copied().min()
     }
 
-    /// Whether `len` more bytes fit without evicting anything a lossless
-    /// reader has not read yet.
-    fn admits(&self, len: usize) -> bool {
+    /// Whether `len` bytes of `stream` would start a chunk rather than join
+    /// the newest one.
+    fn starts_chunk(&self, stream: Stream, len: usize) -> bool {
+        !matches!(
+            self.chunks.back(),
+            Some(Stored { stream: s, data: Data::Open(v), .. })
+                if *s == stream && len < COALESCE_BYTES && v.len() + len <= COALESCE_BYTES
+        )
+    }
+
+    /// Whether the write fits without evicting anything a lossless reader
+    /// has not read yet.
+    fn admits(&self, stream: Stream, len: usize) -> bool {
         let Some(min) = self.min_lossless() else {
             return true;
         };
-        let new_start = (self.end + len as u64).saturating_sub(self.capacity as u64);
+        let mut new_start = (self.end + len as u64).saturating_sub(self.capacity as u64);
+        let chunks = self.chunks.len() + usize::from(self.starts_chunk(stream, len));
+        if chunks > self.max_chunks {
+            new_start = new_start.max(self.chunks[chunks - self.max_chunks - 1].end());
+        }
         new_start <= min
     }
 
-    fn evict_to_capacity(&mut self) {
+    fn append(&mut self, stream: Stream, data: Bytes) {
+        let offset = self.end;
+        self.end += data.len() as u64;
+        let total = match stream {
+            Stream::Stdout => &mut self.stdout_total,
+            Stream::Stderr => &mut self.stderr_total,
+        };
+        let stream_offset = *total;
+        *total += data.len() as u64;
+        if self.starts_chunk(stream, data.len()) {
+            if let Some(last) = self.chunks.back_mut() {
+                last.freeze();
+            }
+            let data = if data.len() < COALESCE_BYTES { Data::Open(data.to_vec()) } else { Data::Shared(data) };
+            self.chunks.push_back(Stored { offset, stream, stream_offset, data });
+        } else if let Some(Stored { data: Data::Open(v), .. }) = self.chunks.back_mut() {
+            v.extend_from_slice(&data);
+        }
+        self.evict();
+    }
+
+    fn evict(&mut self) {
+        while self.chunks.len() > self.max_chunks {
+            let front = self.chunks.pop_front().expect("more chunks than the maximum");
+            self.start = front.end();
+        }
         while self.retained() > self.capacity {
-            let excess = (self.retained() - self.capacity) as u64;
+            let excess = self.retained() - self.capacity;
             let front = self.chunks.front_mut().expect("retained bytes imply a chunk");
-            let len = front.data.len() as u64;
+            let len = front.len();
             if len <= excess {
-                self.start += len;
+                self.start += len as u64;
                 self.chunks.pop_front();
             } else {
-                front.data = front.data.slice(excess as usize..);
-                front.offset += excess;
-                front.stream_offset += excess;
-                self.start += excess;
+                front.advance(excess);
+                self.start += excess as u64;
             }
         }
     }
@@ -140,7 +246,7 @@ impl State {
             offset: cursor,
             stream: chunk.stream,
             stream_offset: chunk.stream_offset + skip as u64,
-            data: chunk.data.slice(skip..),
+            data: chunk.bytes_from(skip),
         }))
     }
 }
@@ -159,12 +265,14 @@ pub struct OutputLog {
 impl OutputLog {
     /// `capacity` is clamped so that a single chunk always fits.
     pub(crate) fn new(capacity: usize) -> Arc<Self> {
+        let capacity = capacity.max(1);
         Arc::new(Self {
             state: Mutex::new(State {
                 chunks: VecDeque::new(),
                 start: 0,
                 end: 0,
-                capacity: capacity.max(1),
+                capacity,
+                max_chunks: (capacity / CHUNK_OVERHEAD).max(1),
                 closed: false,
                 next_reader: 0,
                 lossless: HashMap::new(),
@@ -208,17 +316,8 @@ impl OutputLog {
                 if s.closed {
                     return;
                 }
-                if s.admits(data.len()) {
-                    let offset = s.end;
-                    s.end += data.len() as u64;
-                    let total = match stream {
-                        Stream::Stdout => &mut s.stdout_total,
-                        Stream::Stderr => &mut s.stderr_total,
-                    };
-                    let stream_offset = *total;
-                    *total += data.len() as u64;
-                    s.chunks.push_back(Chunk { offset, stream, stream_offset, data });
-                    s.evict_to_capacity();
+                if s.admits(stream, data.len()) {
+                    s.append(stream, data);
                     drop(s);
                     self.appended.notify_waiters();
                     return;
@@ -356,8 +455,8 @@ mod tests {
 
         let mut late = log.reader(Some(0), Delivery::Lossy).unwrap();
         assert_eq!(late.try_next(), Some(Item::Gap { from: 0, to: 2 }));
-        assert_eq!(late.try_next(), Some(chunk(2, Stream::Stdout, b"cd")));
-        assert_eq!(late.try_next(), Some(chunk(4, Stream::Stdout, b"ef")));
+        assert_eq!(late.try_next(), Some(chunk(2, Stream::Stdout, b"cdef")));
+        assert_eq!(late.try_next(), None);
     }
 
     #[tokio::test]
@@ -367,8 +466,76 @@ mod tests {
         log.write(Stream::Stdout, Bytes::from_static(b"abcd")).await;
         log.write(Stream::Stdout, Bytes::from_static(b"ef")).await;
         assert_eq!(r.try_next(), Some(Item::Gap { from: 0, to: 2 }));
+        assert_eq!(r.try_next(), Some(chunk(2, Stream::Stdout, b"cdef")), "small writes share a chunk");
+    }
+
+    #[tokio::test]
+    async fn byte_at_a_time_output_coalesces_and_alternating_streams_hit_the_chunk_cap() {
+        let capacity = 64 << 10;
+        let log = OutputLog::new(capacity);
+        for _ in 0..200_000 {
+            log.write(Stream::Stdout, Bytes::from_static(b"x")).await;
+        }
+        assert_eq!(log.window(), Window { start: 200_000 - capacity as u64, end: 200_000 });
+        assert!(log.lock().chunks.len() <= capacity / COALESCE_BYTES + 1, "{} chunks", log.lock().chunks.len());
+
+        let log = OutputLog::new(capacity);
+        for i in 0..200_000 {
+            let stream = if i % 2 == 0 { Stream::Stdout } else { Stream::Stderr };
+            log.write(stream, Bytes::from_static(b"x")).await;
+        }
+        assert_eq!(log.lock().chunks.len(), capacity / CHUNK_OVERHEAD);
+        let w = log.window();
+        assert_eq!(w.end - w.start, (capacity / CHUNK_OVERHEAD) as u64, "tiny chunks keep fewer bytes");
+        let mut r = log.reader(None, Delivery::Lossy).unwrap();
+        assert_eq!(
+            r.try_next(),
+            Some(Item::Chunk(Chunk {
+                offset: w.start,
+                stream: Stream::Stdout,
+                stream_offset: w.start / 2,
+                data: Bytes::from_static(b"x"),
+            }))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_lossless_reader_holds_back_a_write_that_would_evict_by_chunk_count() {
+        let log = OutputLog::new(CHUNK_OVERHEAD * 2);
+        let mut r = log.reader(None, Delivery::Lossless).unwrap();
+        log.write(Stream::Stdout, Bytes::from_static(b"a")).await;
+        log.write(Stream::Stderr, Bytes::from_static(b"b")).await;
+        let writer = {
+            let log = Arc::clone(&log);
+            tokio::spawn(async move { log.write(Stream::Stdout, Bytes::from_static(b"c")).await })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!writer.is_finished(), "a third chunk would evict the unread first one");
+        assert_eq!(r.try_next(), Some(chunk(0, Stream::Stdout, b"a")));
+        writer.await.unwrap();
+        assert_eq!(log.window(), Window { start: 1, end: 3 });
+    }
+
+    #[tokio::test]
+    async fn readers_see_an_open_chunk_grow_and_resume_inside_it() {
+        let log = OutputLog::new(1024);
+        let mut r = log.reader(None, Delivery::Lossy).unwrap();
+        log.write(Stream::Stdout, Bytes::from_static(b"ab")).await;
+        assert_eq!(r.try_next(), Some(chunk(0, Stream::Stdout, b"ab")));
+        log.write(Stream::Stdout, Bytes::from_static(b"cd")).await;
         assert_eq!(r.try_next(), Some(chunk(2, Stream::Stdout, b"cd")));
-        assert_eq!(r.try_next(), Some(chunk(4, Stream::Stdout, b"ef")));
+        log.write(Stream::Stderr, Bytes::from_static(b"e")).await;
+        let mut again = log.reader(Some(1), Delivery::Lossy).unwrap();
+        assert_eq!(again.try_next(), Some(chunk(1, Stream::Stdout, b"bcd")));
+        assert_eq!(
+            again.try_next(),
+            Some(Item::Chunk(Chunk {
+                offset: 4,
+                stream: Stream::Stderr,
+                stream_offset: 0,
+                data: Bytes::from_static(b"e")
+            }))
+        );
     }
 
     #[tokio::test]

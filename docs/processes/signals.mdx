@@ -53,7 +53,7 @@ A signal reaches only the process group. Descendants that left the group, or tha
 
 With a cgroup, the kill uses `cgroup.kill` and reaches every descendant. Without one, axed kills the process group and every descendant it can find through `/proc`. If the process you started has already exited, axed kills only what is left in its process group.
 
-When the process you started exits on its own, anything it left running in its group or cgroup keeps running while axed keeps its record. With a cgroup, axed kills those leftovers when it forgets the record. Without one, they keep running after axed forgets the record, because once the leader has exited axed cannot safely tell its group from an unrelated one. If leftovers matter, run with cgroups or stop the process before it exits. axed does not keep processes started with `Exec` or through the Agent Sandbox API, so it kills their leftovers as soon as they exit.
+When the process you started exits on its own, anything it left running in its group or cgroup keeps running while axed keeps its record. With a cgroup, axed kills those leftovers when it forgets the record. Without one, they keep running after axed forgets the record, because once the leader has exited axed cannot safely tell its group from an unrelated one. If leftovers matter, run with cgroups or stop the process before it exits. axed does not keep processes started with `Exec` or through the Agent Sandbox API, so it kills their leftovers when they exit. Without a cgroup, it kills what is left in the group the moment the leader is reaped, while the group can still be told apart, so output the leftovers write afterwards is lost. With a cgroup, it kills them once their output has drained.
 
 ## Wait for an exit
 

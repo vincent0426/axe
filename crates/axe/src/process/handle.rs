@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::SystemTime;
 
 use rustix::process::{Pid, Signal};
@@ -16,7 +16,7 @@ use tokio::sync::{Mutex as AsyncMutex, watch};
 use super::{Command, Exit, ProcessId, Status, WinSize};
 use crate::error::{Error, IoContext, Result};
 use crate::output::{Delivery, OutputLog, Reader};
-use crate::reaper::{ExitStatus, Usage};
+use crate::reaper::{ExitStatus, Reaper, Usage};
 
 #[derive(Debug)]
 pub(super) enum Stdin {
@@ -49,20 +49,21 @@ pub struct Process {
     pub(super) started_at: SystemTime,
     pub(super) output: Arc<OutputLog>,
     pub(super) stdin: AsyncMutex<StdinState>,
+    /// Bytes of stdin accepted so far. Written under the stdin lock and read
+    /// without it, so describing a process never waits behind a stalled write.
+    pub(super) stdin_offset: AtomicU64,
     pub(super) pty: std::sync::Mutex<Option<Arc<AsyncFd<OwnedFd>>>>,
     pub(super) terminal: bool,
     pub(super) status: watch::Receiver<Status>,
-    /// Set as soon as the reaper collects the leader, while its output may
+    /// Set by the reaper when it collects the leader, while its output may
     /// still be draining. From then on its pid may name another process.
-    pub(super) reaped: AtomicBool,
+    pub(super) reaped: Arc<AtomicBool>,
     pub(crate) cgroup: Option<crate::cgroup::Cgroup>,
 }
 
 #[derive(Debug)]
 pub(super) struct StdinState {
     pub(super) sink: Option<Stdin>,
-    /// Bytes accepted so far.
-    pub(super) offset: u64,
 }
 
 impl Process {
@@ -85,8 +86,8 @@ impl Process {
     }
 
     /// Bytes of stdin accepted so far.
-    pub async fn stdin_offset(&self) -> u64 {
-        self.stdin.lock().await.offset
+    pub fn stdin_offset(&self) -> u64 {
+        self.stdin_offset.load(Ordering::Acquire)
     }
 
     pub fn pid(&self) -> i32 {
@@ -156,21 +157,21 @@ impl Process {
     /// or is cut short by the process exiting.
     pub async fn write_stdin(&self, data: &[u8], expected: Option<u64>) -> Result<u64> {
         let mut stdin = self.stdin.lock().await;
+        let mut offset = self.stdin_offset();
         let mut data = data;
         if let Some(at) = expected {
             let end = at
                 .checked_add(data.len() as u64)
                 .ok_or_else(|| Error::InvalidArgument(format!("stdin offset {at} plus the write overflows")))?;
-            if at > stdin.offset {
+            if at > offset {
                 return Err(Error::FailedPrecondition(format!(
-                    "stdin offset {at} is past the {} bytes accepted so far",
-                    stdin.offset
+                    "stdin offset {at} is past the {offset} bytes accepted so far"
                 )));
             }
-            if end <= stdin.offset {
-                return Ok(stdin.offset);
+            if end <= offset {
+                return Ok(offset);
             }
-            data = &data[(stdin.offset - at) as usize..];
+            data = &data[(offset - at) as usize..];
         }
         let mut status = self.status.clone();
         while !data.is_empty() {
@@ -186,10 +187,38 @@ impl Process {
                 n = write_some(sink, data) => n,
             };
             let n = written.context(|| "write stdin".into())?;
-            stdin.offset += n as u64;
+            offset += n as u64;
+            self.stdin_offset.store(offset, Ordering::Release);
             data = &data[n..];
         }
-        Ok(stdin.offset)
+        Ok(offset)
+    }
+
+    /// Ends input. A pipe is closed. A terminal gets its end-of-file
+    /// character (`VEOF`, normally Ctrl-D), which ends input for a program
+    /// reading at the start of a line, and takes no stdin after it. The
+    /// character does not count toward the stdin offset, so retried writes
+    /// stay acknowledged. Ending input again, or after the process exited,
+    /// does nothing.
+    pub async fn end_input(&self) -> Result<()> {
+        let mut stdin = self.stdin.lock().await;
+        let eof = match &stdin.sink {
+            Some(Stdin::Pty(master)) => rustix::termios::tcgetattr(master.get_ref())
+                .map_or([0x04], |t| [t.special_codes[rustix::termios::SpecialCodeIndex::VEOF]]),
+            _ => [0],
+        };
+        if let Some(sink @ Stdin::Pty(_)) = stdin.sink.as_mut() {
+            let mut status = self.status.clone();
+            tokio::select! {
+                biased;
+                () = exited(&mut status) => {}
+                written = write_some(sink, &eof) => {
+                    written.context(|| "write end of input".into())?;
+                }
+            }
+        }
+        stdin.sink.take();
+        Ok(())
     }
 
     /// Closes the stdin pipe. A terminal has no EOF to send: the caller
@@ -224,38 +253,28 @@ impl Process {
         if self.reaped.load(Ordering::Acquire) || !matches!(self.status(), Status::Running) {
             return Ok(());
         }
+        let checked = |rc: i32| if rc == 0 { Ok(()) } else { Err(io::Error::last_os_error()) };
+        // SAFETY: plain kill syscalls on our own child and the group it leads.
+        let kill = |pid: i32| checked(unsafe { libc::kill(pid, signal) });
         let pidfd = self.pidfd.lock().unwrap_or_else(|e| e.into_inner());
-        // The pidfd names the leader even once its pid is free again; the
-        // raw pid is the fallback for kernels without pidfds.
-        let to_leader = |signal: i32| match pidfd.as_ref() {
-            Some(fd) => pidfd_send_signal(fd, signal),
-            // SAFETY: plain kill syscall on our own child.
-            None => unsafe { libc::kill(self.pid, signal) },
-        };
-        let rc = if target == SignalTarget::Leader {
-            to_leader(signal)
-        } else {
-            // The group id is the leader's pid: probe the leader first so a
-            // reaped leader's group id is never used.
-            match to_leader(0) {
-                // SAFETY: plain kill syscall on our own child's process group.
-                0 => match unsafe { libc::kill(-self.pid, signal) } {
-                    0 => 0,
-                    _ => to_leader(signal),
-                },
-                rc => rc,
+        // The pidfd names the leader even once its pid is free again. Raw
+        // pids, including the group id, are used only while the reaper is
+        // held off, so they cannot name a recycled process.
+        let sent = match (target, pidfd.as_ref()) {
+            (SignalTarget::Leader, Some(fd)) => checked(pidfd_send_signal(fd, signal)),
+            (SignalTarget::Leader, None) => self.unless_reaped(|| kill(self.pid)).unwrap_or(Ok(())),
+            // A leader that left its group has only itself to signal.
+            (SignalTarget::Group, _) => {
+                self.unless_reaped(|| kill(-self.pid).or_else(|_| kill(self.pid))).unwrap_or(Ok(()))
             }
         };
-        match rc {
-            0 => Ok(()),
-            _ => match io::Error::last_os_error() {
-                e if e.raw_os_error() == Some(libc::ESRCH) => Ok(()),
-                e if e.raw_os_error() == Some(libc::EINVAL) => {
-                    Err(Error::InvalidArgument(format!("invalid signal {signal}")))
-                }
-                e if e.raw_os_error() == Some(libc::EPERM) => Err(Error::PermissionDenied(e.to_string())),
-                e => Err(Error::io("send signal", e)),
-            },
+        match sent {
+            Err(e) if e.raw_os_error() == Some(libc::EINVAL) => {
+                Err(Error::InvalidArgument(format!("invalid signal {signal}")))
+            }
+            Err(e) if e.raw_os_error() == Some(libc::EPERM) => Err(Error::PermissionDenied(e.to_string())),
+            Err(e) if e.raw_os_error() != Some(libc::ESRCH) => Err(Error::io("send signal", e)),
+            _ => Ok(()),
         }
     }
 
@@ -269,33 +288,30 @@ impl Process {
         {
             return;
         }
-        if self.reaped.load(Ordering::Acquire) || !matches!(self.status(), Status::Running) {
+        let killed = self.unless_reaped(|| {
+            let mut tree = Vec::new();
+            collect_descendants(self.pid, &mut tree);
+            kill_group(self.pid);
+            for pid in tree {
+                kill_process(pid);
+            }
+            kill_process(self.pid);
+        });
+        if killed.is_none() {
             self.kill_leftover_group();
-            return;
         }
-        let mut tree = Vec::new();
-        collect_descendants(self.pid, &mut tree);
-        kill_group(self.pid);
-        for pid in tree {
-            kill_process(pid);
-        }
-        let _ = self.signal(libc::SIGKILL, SignalTarget::Leader);
+    }
+
+    fn unless_reaped<R>(&self, f: impl FnOnce() -> R) -> Option<R> {
+        Reaper::global().unless_reaped(&self.reaped, f)
     }
 
     /// Kills what an exited leader left in its process group. Call it right
     /// after the exit, before the leader's pid could name another group.
-    /// With a cgroup, [`Process::bury`] reaches those processes instead.
-    pub(crate) fn kill_leftover_group(&self) {
+    /// With a cgroup, destroying the cgroup reaches those processes instead.
+    pub(super) fn kill_leftover_group(&self) {
         if self.cgroup.is_none() {
             kill_group(self.pid);
-        }
-    }
-
-    /// Kills everything left in the cgroup and removes it. Blocks while the
-    /// killed tasks exit.
-    pub(crate) fn bury(&self) {
-        if let Some(cg) = &self.cgroup {
-            cg.destroy();
         }
     }
 }
