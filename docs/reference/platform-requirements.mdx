@@ -7,13 +7,15 @@ mode: "wide"
 
 This page lists what the engine and `axed` need from the Linux environment they run in, and how they fall back when a feature is missing. For how each platform was tested, see the deploy guides: [containers](/deploy/containers), [gVisor](/deploy/gvisor), [Firecracker](/deploy/firecracker), [Agent Sandbox](/deploy/agent-sandbox) and [Agent Substrate](/deploy/agent-substrate).
 
-AXE builds for Linux only. The `axe` crate refuses to compile for any other target.
+AXE builds for Linux on x86_64 and aarch64 only. The `axe` crate refuses to compile for any other operating system or architecture: it starts processes with raw `clone` system calls written for those two.
 
 ## What the engine needs from Linux
 
 | Feature | Used for | Without it |
 | --- | --- | --- |
 | `waitid(WNOWAIT)`, `wait4` | The single reaper thread | Required |
+| `clone3` with `CLONE_INTO_CGROUP` (Linux 5.7) | Starting a process directly in its cgroup | The child joins its cgroup itself. Where `clone3` is refused (before Linux 5.5, gVisor, seccomp profiles that block it), plain `clone` is used. |
+| `waitid` on a pidfd (Linux 5.4) | Telling a new child from an earlier process that had its pid, without holding up the reaper | Each process is started while holding the reaper's lock, so no exit is collected during a start |
 | `PR_SET_CHILD_SUBREAPER` | Collecting orphans when not PID 1 | Whoever is PID 1 reaps orphans |
 | `openat` with `O_PATH`, `O_NOFOLLOW` | Race-free path resolution | Required |
 | `O_TMPFILE` and `linkat` through `/proc/self/fd` | Invisible, crash-safe uploads | Falls back to a named `.axe-tmp-*` file |

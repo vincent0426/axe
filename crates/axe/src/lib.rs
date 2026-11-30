@@ -66,6 +66,11 @@
 //! come back to it. A program that embeds AXE must not wait for children
 //! itself: `std::process::Child::wait` and `tokio::process` would race with
 //! the reaper. Start every process through [`Supervisor::spawn`].
+//!
+//! # Platforms
+//!
+//! AXE builds for Linux on x86_64 and aarch64 only: it starts processes
+//! with raw `clone` system calls written for those two architectures.
 
 #[cfg(not(target_os = "linux"))]
 compile_error!("axe targets Linux");
