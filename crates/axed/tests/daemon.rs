@@ -100,8 +100,9 @@ async fn start_in(cgroup: Option<&TestCgroup>, extra: &[&str]) -> Daemon {
 /// The descriptor number axed finds its inherited gRPC socket at.
 const GRPC_FD: i32 = 3;
 
-/// Starts axed, optionally in `cgroup` and with a descriptor limit of `nofile`.
-async fn launch(cgroup: Option<&TestCgroup>, nofile: Option<u64>, extra: &[&str]) -> Daemon {
+/// Starts axed, optionally in `cgroup` and with descriptor limits `nofile`
+/// (soft, hard).
+async fn launch(cgroup: Option<&TestCgroup>, nofile: Option<(u64, u64)>, extra: &[&str]) -> Daemon {
     let root = tempfile::tempdir().unwrap();
     let socket = root.path().join("axed.sock");
     // The test binds the gRPC socket and hands it over (`fd://`), so
@@ -143,8 +144,8 @@ async fn launch(cgroup: Option<&TestCgroup>, nofile: Option<u64>, extra: &[&str]
             if !ok {
                 return Err(std::io::Error::last_os_error());
             }
-            if let Some(n) = nofile
-                && libc::setrlimit(libc::RLIMIT_NOFILE, &libc::rlimit { rlim_cur: n, rlim_max: n }) < 0
+            if let Some((soft, hard)) = nofile
+                && libc::setrlimit(libc::RLIMIT_NOFILE, &libc::rlimit { rlim_cur: soft, rlim_max: hard }) < 0
             {
                 return Err(std::io::Error::last_os_error());
             }
@@ -946,7 +947,7 @@ async fn rest_paths_stay_inside_the_root() {
 /// holding all of its slots must not lock out the Unix socket.
 #[tokio::test]
 async fn one_listener_cannot_take_another_listeners_connection_slots() {
-    let d = launch(None, Some(64), &[]).await;
+    let d = launch(None, Some((64, 64)), &[]).await;
     let addr = d.grpc_addr;
     let pid = d.child.id();
     let fds = || std::fs::read_dir(format!("/proc/{pid}/fd")).unwrap().count();
@@ -1066,24 +1067,6 @@ async fn negative_substrate_timeouts_are_refused() {
     assert_eq!(err.code(), tonic::Code::InvalidArgument, "{err:?}");
 }
 
-/// sandboxd caps only recursive listings; a flat one lists everything.
-#[tokio::test]
-async fn flat_listings_are_not_capped() {
-    let d = start(&[]).await;
-    let dir = d.root.path().join("ws/big");
-    std::fs::create_dir_all(&dir).unwrap();
-    for i in 0..10_001 {
-        std::fs::write(dir.join(i.to_string()), b"").unwrap();
-    }
-    let reply = http(d.rest_port, "GET /v1/files/big HTTP/1.1\r\n\r\n").await;
-    assert!(reply.starts_with("HTTP/1.1 200"), "{}", &reply[..reply.len().min(300)]);
-    let body = &reply[reply.find("\r\n\r\n").unwrap() + 4..];
-    let listing: serde_json::Value = serde_json::from_str(body).unwrap();
-    assert_eq!(listing["entries"].as_array().unwrap().len(), 10_001);
-    let recursive = http(d.rest_port, "GET /v1/files/big?recursive=true HTTP/1.1\r\n\r\n").await;
-    assert!(recursive.starts_with("HTTP/1.1 400"), "{}", &recursive[..recursive.len().min(300)]);
-}
-
 /// Writes HTTP/2's preface and an empty SETTINGS frame, then sends nothing
 /// but PINGs until the server closes the connection. Returns how long that
 /// took, or `None` if it stayed open for 15 seconds.
@@ -1189,6 +1172,24 @@ async fn stalled_multipart_uploads_close_their_connection() {
     assert!(!d.root.path().join("ws/up").exists());
 }
 
+/// sandboxd caps only recursive listings; a flat one lists everything.
+#[tokio::test]
+async fn flat_listings_are_not_capped() {
+    let d = start(&[]).await;
+    let dir = d.root.path().join("ws/big");
+    std::fs::create_dir_all(&dir).unwrap();
+    for i in 0..10_001 {
+        std::fs::write(dir.join(i.to_string()), b"").unwrap();
+    }
+    let reply = http(d.rest_port, "GET /v1/files/big HTTP/1.1\r\n\r\n").await;
+    assert!(reply.starts_with("HTTP/1.1 200"), "{}", &reply[..reply.len().min(300)]);
+    let body = &reply[reply.find("\r\n\r\n").unwrap() + 4..];
+    let listing: serde_json::Value = serde_json::from_str(body).unwrap();
+    assert_eq!(listing["entries"].as_array().unwrap().len(), 10_001);
+    let recursive = http(d.rest_port, "GET /v1/files/big?recursive=true HTTP/1.1\r\n\r\n").await;
+    assert!(recursive.starts_with("HTTP/1.1 400"), "{}", &recursive[..recursive.len().min(300)]);
+}
+
 /// A Unix listener without auth is the channel's trust boundary, so only
 /// its owner may connect.
 #[tokio::test]
@@ -1234,4 +1235,14 @@ async fn a_live_unix_socket_is_not_taken_over() {
         .await
         .expect("the first daemon's socket is gone");
     assert!(SystemClient::new(unix).health(pb::HealthRequest {}).await.unwrap().into_inner().ready);
+}
+
+/// Like Go, axed raises its soft descriptor limit to the hard limit.
+#[tokio::test]
+async fn the_open_file_limit_is_raised_to_its_maximum() {
+    let d = launch(None, Some((256, 1024)), &[]).await;
+    let limits = std::fs::read_to_string(format!("/proc/{}/limits", d.child.id())).unwrap();
+    let line = limits.lines().find(|l| l.starts_with("Max open files")).unwrap();
+    let fields: Vec<&str> = line.split_whitespace().collect();
+    assert_eq!(fields[3..5], ["1024", "1024"], "{line}");
 }

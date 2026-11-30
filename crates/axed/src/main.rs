@@ -148,6 +148,7 @@ pub struct Daemon {
 fn main() {
     let args = Args::parse_from(agent_sandbox::flags::normalize(std::env::args_os()));
     init_logging(&args);
+    raise_nofile();
     if let Err(e) = cloexec_inherited() {
         tracing::warn!(error = %e, "could not mark inherited descriptors close-on-exec; supervised processes may inherit them");
     }
@@ -395,6 +396,21 @@ fn grpc_router(
         .register_encoded_file_descriptor_set(axe_proto::FILE_DESCRIPTOR_SET)
         .build_v1()?;
     Ok(router.add_service(tonic::service::interceptor::InterceptedService::new(reflection, auth)))
+}
+
+/// Raises the soft descriptor limit to the hard limit, as Go programs such
+/// as sandboxd do at startup: axed holds a descriptor per connection,
+/// process pipe and open file, and the common default soft limit of 1024
+/// is far below what the hard limit allows.
+fn raise_nofile() {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+    let lim = getrlimit(Resource::Nofile);
+    if lim.current == lim.maximum {
+        return;
+    }
+    if let Err(e) = setrlimit(Resource::Nofile, Rlimit { current: lim.maximum, maximum: lim.maximum }) {
+        tracing::warn!(error = %e, "could not raise the open file limit to its maximum");
+    }
 }
 
 /// Marks every descriptor above stderr close-on-exec. Whatever started axed

@@ -17,6 +17,7 @@ The protos in [`proto/process`](https://github.com/vincent0426/axe/tree/main/pro
 | --- | --- | --- | --- |
 | `Execute` output with no configured limit | Buffered without bound | Capped at 256 MiB per stream; exceeding it returns `RESOURCE_EXHAUSTED`, the same code sandboxd uses for policy truncation | One command must not exhaust daemon memory |
 | `--stream-chunk-size` | Default 4096 bytes | Default `0`, which selects 64 KiB. The value is a ceiling on one read from the process; chunks are whatever one read returns, up to it | Fewer messages for bulk output. Clients never depend on chunk boundaries |
+| `RLIMIT_NOFILE` of started processes | Both raise their own soft limit to the hard limit at startup; Go restores the original soft limit in children | Children inherit the raised soft limit, unless the request sets `open_files` through the native API | The engine sets descriptor limits only as soft and hard together, which would also lower the children's hard limit |
 | `TERM` for PTY processes | Inherited only | Set to `xterm-256color` when neither the request nor the daemon environment sets it | Interactive programs misbehave without `TERM` |
 
 ## Filesystem REST API

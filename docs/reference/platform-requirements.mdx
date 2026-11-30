@@ -76,7 +76,7 @@ Without them, the call fails and the rest of the daemon is unaffected. `axectl r
 
 | Resource | Limit |
 | --- | --- |
-| Client connections | Half the soft `RLIMIT_NOFILE`, between 16 and 65,536, split evenly among the listeners and the REST port |
+| Client connections | Half of `RLIMIT_NOFILE` (axed raises its soft limit to the hard limit at startup), between 16 and 65,536, split evenly among the listeners and the REST port |
 | Concurrent directory watches, all APIs together | 64. Each holds an inotify instance, and the kernel's per-user inotify limits are shared with everything else in the sandbox. |
 | Path depth | 256 components |
 | Symlinks followed while resolving one path | 40 |
