@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 
 use axe::Error;
-use axe::fs::{ExtractLimits, Kind, Opened, Root, Transfer, WriteMode};
+use axe::fs::{ExtractLimits, Kind, ListLimits, Opened, Root, Transfer, WriteMode};
 use rustix::fs::{Mode, OFlags, mkdirat, openat};
 
 struct Sandbox {
@@ -48,6 +48,10 @@ impl Sandbox {
             Opened::Directory(_) => panic!("{rel} is a directory"),
         }
     }
+}
+
+fn entries(max_entries: usize) -> ListLimits {
+    ListLimits { max_entries, max_name_bytes: usize::MAX }
 }
 
 fn denied<T: std::fmt::Debug>(r: Result<T, Error>) {
@@ -199,7 +203,7 @@ fn listing_is_ordered_depth_limited_and_hides_escaping_links() {
     let expected: [(String, Kind); 3] =
         [("a.txt".into(), Kind::File), ("b".into(), Kind::Directory), ("c-link".into(), Kind::Directory)];
     let flat = |root: &Root, request| -> Vec<_> {
-        root.list(request, Some(1), 10).unwrap().into_iter().map(|e| (e.name, e.kind)).collect()
+        root.list(request, Some(1), entries(10)).unwrap().into_iter().map(|e| (e.name, e.kind)).collect()
     };
     assert_eq!(flat(&sb.root, ""), expected);
     assert_eq!(flat(&sb.root, "."), expected);
@@ -207,10 +211,10 @@ fn listing_is_ordered_depth_limited_and_hides_escaping_links() {
     assert_eq!(flat(&sb.root, &absolute), expected);
     assert_eq!(flat(&sb.root.lenient().unwrap(), "/"), expected);
 
-    let deep: Vec<_> = sb.root.list("", None, 10).unwrap().into_iter().map(|e| e.name).collect();
+    let deep: Vec<_> = sb.root.list("", None, entries(10)).unwrap().into_iter().map(|e| e.name).collect();
     assert_eq!(deep, ["a.txt", "b", "b/inner", "b/inner/deep.txt", "c-link"]);
-    assert!(matches!(sb.root.list("", None, 2), Err(Error::InvalidArgument(_))));
-    assert!(matches!(sb.root.list("a.txt", None, 10), Err(Error::Conflict(_))));
+    assert!(matches!(sb.root.list("", None, entries(2)), Err(Error::InvalidArgument(_))));
+    assert!(matches!(sb.root.list("a.txt", None, entries(10)), Err(Error::Conflict(_))));
 }
 
 #[test]
@@ -335,7 +339,7 @@ fn timestamps_before_the_epoch_and_after_year_9999_are_reported() {
         assert_eq!(sb.root.stat(name).unwrap().modified, stored);
         assert!(matches!(sb.root.open(name).unwrap(), Opened::File(_, e) if e.modified == stored));
     }
-    assert_eq!(sb.root.list("", Some(1), 10).unwrap().len(), 2);
+    assert_eq!(sb.root.list("", Some(1), entries(10)).unwrap().len(), 2);
 }
 
 /// Builds `depth` nested `d` directories under `base` with a file at the
@@ -355,12 +359,12 @@ fn deep_trees_are_listed_copied_and_removed() {
     let sb = Sandbox::new();
     deep_tree(sb.root.path(), DEPTH);
 
-    let listed = sb.root.list("", None, usize::MAX).unwrap();
+    let listed = sb.root.list("", None, entries(usize::MAX)).unwrap();
     assert_eq!(listed.len(), DEPTH + 1);
     assert_eq!(listed.last().unwrap().kind, Kind::File);
 
     sb.root.transfer("d", "copy", Transfer::Copy, false).unwrap();
-    assert_eq!(sb.root.list("copy", None, usize::MAX).unwrap().len(), DEPTH);
+    assert_eq!(sb.root.list("copy", None, entries(usize::MAX)).unwrap().len(), DEPTH);
 
     sb.root.remove("d", true).unwrap();
     sb.root.lenient().unwrap().remove("/", true).unwrap();
@@ -409,31 +413,58 @@ fn paths_nested_past_the_resolution_limit_are_refused() {
     assert_eq!(deepest, 256, "levels created before refusing");
 }
 
-#[test]
-fn extract_bounds_metadata_records_not_just_file_data() {
-    let sb = Sandbox::new();
-    let value = "x".repeat(4 << 20);
-    let body = format!(" comment={value}\n");
-    let mut len = body.len();
-    while format!("{len}{body}").len() != len {
-        len = format!("{len}{body}").len();
+fn pax_comment(len: usize) -> Vec<u8> {
+    let body = format!(" comment={}\n", "x".repeat(len));
+    let mut n = body.len();
+    while format!("{n}{body}").len() != n {
+        n = format!("{n}{body}").len();
     }
-    let record = format!("{len}{body}");
-    let archive = tar_with(|b| {
+    format!("{n}{body}").into_bytes()
+}
+
+fn tar_with_pax(record: &[u8]) -> Vec<u8> {
+    tar_with(|b| {
         let mut pax = tar::Header::new_ustar();
         pax.set_path("pax").unwrap();
         pax.set_size(record.len() as u64);
         pax.set_entry_type(tar::EntryType::XHeader);
         pax.set_cksum();
-        b.append(&pax, record.as_bytes()).unwrap();
+        b.append(&pax, record).unwrap();
         b.append(&file_header("small", 1), &b"x"[..]).unwrap();
-    });
+    })
+}
+
+#[test]
+fn extract_bounds_each_metadata_record() {
+    let sb = Sandbox::new();
+    // Far below max_bytes, but more metadata than one entry may have: the
+    // tar reader would hold it in memory whole.
+    let archive = tar_with_pax(&pax_comment(256 << 10));
     assert!(matches!(sb.root.extract_tar("out", 0o755, &archive[..], LIMITS), Err(Error::ResourceExhausted(_))));
     assert!(!sb.host("out/small").exists());
 
-    let roomy = ExtractLimits { max_entries: 100, max_bytes: 8 << 20 };
-    sb.root.extract_tar("roomy", 0o755, &archive[..], roomy).unwrap();
-    assert_eq!(sb.read("roomy/small"), b"x");
+    let archive = tar_with_pax(&pax_comment(4 << 10));
+    sb.root.extract_tar("ok", 0o755, &archive[..], LIMITS).unwrap();
+    assert_eq!(sb.read("ok/small"), b"x");
+}
+
+#[test]
+fn extract_allowances_do_not_accumulate_across_entries() {
+    let sb = Sandbox::new();
+    let record = pax_comment(256 << 10);
+    let archive = tar_with(|b| {
+        for i in 0..50 {
+            b.append(&file_header(&format!("f{i}"), 0), &b""[..]).unwrap();
+        }
+        let mut pax = tar::Header::new_ustar();
+        pax.set_path("pax").unwrap();
+        pax.set_size(record.len() as u64);
+        pax.set_entry_type(tar::EntryType::XHeader);
+        pax.set_cksum();
+        b.append(&pax, &record[..]).unwrap();
+        b.append(&file_header("small", 1), &b"x"[..]).unwrap();
+    });
+    assert!(matches!(sb.root.extract_tar("out", 0o755, &archive[..], LIMITS), Err(Error::ResourceExhausted(_))));
 }
 
 #[test]
@@ -469,8 +500,8 @@ fn listing_direct_children_is_capped_too() {
     for name in ["a", "b", "c"] {
         sb.put(name, b"");
     }
-    assert_eq!(sb.root.list("", Some(1), 3).unwrap().len(), 3);
-    assert!(matches!(sb.root.list("", Some(1), 2), Err(Error::InvalidArgument(_))));
+    assert_eq!(sb.root.list("", Some(1), entries(3)).unwrap().len(), 3);
+    assert!(matches!(sb.root.list("", Some(1), entries(2)), Err(Error::InvalidArgument(_))));
 }
 
 #[test]
@@ -497,4 +528,78 @@ fn a_refused_transfer_creates_no_destination_parents() {
 
     sb.root.transfer("src", "elsewhere/new/dst", Transfer::Copy, false).unwrap();
     assert!(sb.host("elsewhere/new/dst/f").exists());
+}
+
+#[test]
+fn uploads_and_new_directories_drop_setuid_and_setgid() {
+    let sb = Sandbox::new();
+    let mode = |rel: &str| std::fs::metadata(sb.host(rel)).unwrap().permissions().mode() & 0o7777;
+    let mut w = sb.root.create("upload", 0o4755, WriteMode::Replace).unwrap();
+    w.file().write_all(b"x").unwrap();
+    w.commit().unwrap();
+    assert_eq!(mode("upload"), 0o755);
+    sb.root.append("appended", 0o6755).unwrap();
+    assert_eq!(mode("appended"), 0o755);
+    sb.root.open_write("written", 0o2755).unwrap();
+    assert_eq!(mode("written"), 0o755);
+    sb.root.mkdir("dir", 0o3775, false).unwrap();
+    assert_eq!(mode("dir"), 0o1775, "the sticky bit is kept");
+}
+
+#[test]
+fn listing_a_deep_chain_is_bounded_by_name_bytes() {
+    let sb = Sandbox::new();
+    let name = "n".repeat(255);
+    let mut dir: OwnedFd = std::fs::File::open(sb.root.path()).unwrap().into();
+    for _ in 0..2000 {
+        mkdirat(&dir, name.as_str(), Mode::from_raw_mode(0o755)).unwrap();
+        dir = openat(&dir, name.as_str(), OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty()).unwrap();
+    }
+    // Only 2,000 entries, but each name is a path from the top, and together
+    // they add up to about 500 MB.
+    let limits = ListLimits { max_entries: 10_000, max_name_bytes: 1 << 20 };
+    assert!(matches!(sb.root.list("", None, limits), Err(Error::InvalidArgument(_))));
+    let shallow = sb.root.list("", Some(3), limits).unwrap();
+    assert_eq!(shallow.last().unwrap().name, [name.as_str(); 3].join("/"));
+}
+
+#[test]
+fn listed_symlinks_resolve_from_their_directory() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let sb = Sandbox::new();
+    let odd = sb.root.path().join(OsStr::from_bytes(b"dir-\xff"));
+    std::fs::create_dir_all(odd.join("sub")).unwrap();
+    std::fs::write(odd.join("target"), "four").unwrap();
+    symlink("target", odd.join("link")).unwrap();
+    symlink("../target", odd.join("sub/up")).unwrap();
+    symlink("../../../outside/secret", odd.join("sub/escape")).unwrap();
+    let listed: Vec<_> = sb.root.list("", None, entries(100)).unwrap().into_iter().map(|e| (e.name, e.size)).collect();
+    let size = |suffix: &str| listed.iter().find(|(n, _)| n.ends_with(suffix)).map(|(_, s)| *s);
+    assert_eq!(size("/link"), Some(4), "{listed:?}");
+    assert_eq!(size("/sub/up"), Some(4), "{listed:?}");
+    assert_eq!(size("/sub/escape"), None, "{listed:?}");
+}
+
+#[test]
+fn listing_a_subdirectory_resolves_symlinks_that_climb_out_of_it() {
+    let sb = Sandbox::new();
+    sb.put("top", b"abc");
+    std::fs::create_dir_all(sb.host("a/b")).unwrap();
+    symlink("../../top", sb.host("a/b/up")).unwrap();
+    symlink("../../../outside/secret", sb.host("a/b/escape")).unwrap();
+    let listed: Vec<_> =
+        sb.root.list("a/b", None, entries(10)).unwrap().into_iter().map(|e| (e.name, e.size)).collect();
+    assert_eq!(listed, [("up".to_string(), 3)]);
+}
+
+#[test]
+fn the_root_working_directory_follows_a_renamed_root() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let root = Root::new(base.join("before")).unwrap();
+    assert_eq!(root.dir("").unwrap().path(), base.join("before"));
+    std::fs::rename(base.join("before"), base.join("after")).unwrap();
+    assert_eq!(root.dir("").unwrap().path(), base.join("after"));
+    assert_eq!(root.dir(".").unwrap().path(), base.join("after"));
 }

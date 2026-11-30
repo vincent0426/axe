@@ -12,7 +12,7 @@ use rustix::io::Errno;
 
 use super::{
     Entry, Final, Kind, MAX_DIR_ENTRIES, Opened, Root, TEMP_PREFIX, Walk, WriteMode, chmod_path_fd, display_name,
-    entry, errno, not_found, open_dir, open_subdir, read_dir_names_upto, stat_located,
+    entry, errno, not_found, open_dir, open_subdir, read_dir_names_upto, safe_mode, stat_located,
 };
 use crate::error::{Error, Result};
 use crate::process::WorkDir;
@@ -56,6 +56,11 @@ impl Root {
     /// The directory at `request`, as a working directory for a
     /// [`Command`](crate::Command).
     pub fn dir(&self, request: &str) -> Result<WorkDir> {
+        // The common case, cheaply: the root's own path still names it.
+        if matches!(request, "" | ".") && rustix::fs::stat(&self.path).is_ok_and(|st| (st.st_dev, st.st_ino) == self.id)
+        {
+            return Ok(WorkDir::new(self.path.clone()));
+        }
         let dir = self.open_directory(request)?;
         let path = std::fs::read_link(format!("/proc/self/fd/{}", dir.as_raw_fd()))
             .map_err(|e| Error::io("resolve directory", e))?;
@@ -108,10 +113,9 @@ impl Root {
     fn open_writable(&self, request: &str, mode: u32, extra: OFlags) -> Result<File> {
         let (dir, name) = self.write_target(request, WriteMode::Replace)?;
         let flags = OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK | extra;
-        let fd = match rustix::fs::openat(&dir, &name, flags | OFlags::CREATE | OFlags::EXCL, Mode::from_raw_mode(mode))
-        {
+        let fd = match rustix::fs::openat(&dir, &name, flags | OFlags::CREATE | OFlags::EXCL, safe_mode(mode)) {
             Ok(fd) => {
-                rustix::fs::fchmod(&fd, Mode::from_raw_mode(mode)).map_err(|e| errno("chmod", e))?;
+                rustix::fs::fchmod(&fd, safe_mode(mode)).map_err(|e| errno("chmod", e))?;
                 fd
             }
             Err(Errno::EXIST) => rustix::fs::openat(&dir, &name, flags, Mode::empty()).map_err(|e| match e {
@@ -157,7 +161,7 @@ impl Root {
             r => r?,
         };
         let Some(name) = loc.name else { return Ok(()) };
-        match rustix::fs::mkdirat(&loc.dir, &name, Mode::from_raw_mode(mode)) {
+        match rustix::fs::mkdirat(&loc.dir, &name, safe_mode(mode)) {
             Ok(()) => {
                 let fd = rustix::fs::openat(
                     &loc.dir,
@@ -241,7 +245,7 @@ impl PendingWrite {
 
     /// Consumes `self` on failure so that `Drop` removes a named temp.
     fn chmod(mut self, mode: u32) -> Result<Self> {
-        rustix::fs::fchmod(self.file(), Mode::from_raw_mode(mode)).map_err(|e| errno("chmod", e))?;
+        rustix::fs::fchmod(self.file(), safe_mode(mode)).map_err(|e| errno("chmod", e))?;
         Ok(self)
     }
 

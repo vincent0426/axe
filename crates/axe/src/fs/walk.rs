@@ -44,6 +44,12 @@ impl<T> Walk<T> {
         self.stack.len()
     }
 
+    /// The identities of the directories above the current one, up to
+    /// the starting directory, nearest first.
+    pub(crate) fn ancestors(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.stack.iter().rev().skip(1).map(|l| l.id)
+    }
+
     pub(crate) fn data(&self) -> &T {
         &self.top().data
     }

@@ -328,7 +328,7 @@ Streams the entries of a directory in lexical order, each directory before its c
 | `path` | string | The directory. |
 | `depth` | uint32 | `1` lists direct children; `0` means unlimited. |
 
-axed reports symlinks with their target's metadata and never descends into them. It leaves out broken symlinks and symlinks that point outside the root. A listing of any depth, direct children included, fails with `INVALID_ARGUMENT` once it passes 100,000 entries. axed reads the whole listing before it sends the first entry.
+Symlinks are reported with their target's metadata and never descended into. Broken symlinks and symlinks that point outside the root are left out. A listing of any depth, direct children included, fails with `INVALID_ARGUMENT` once it passes 100,000 entries, or once the names it returns, each a path from the listed directory, add up to more than 32 MiB. The whole listing is read before the first entry is sent.
 
 ### MakeDir
 
@@ -341,7 +341,7 @@ Creates a directory and returns its metadata.
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `path` | string | The directory. |
-| `mode` | uint32 | Permission bits, applied exactly. `0` means `0755`. |
+| `mode` | uint32 | Permission bits, applied exactly except that setuid and setgid are dropped. `0` means `0755`. |
 | `parents` | bool | Create missing parents. Without it, a missing parent fails with `NOT_FOUND`. |
 
 An existing directory succeeds unchanged. An existing non-directory fails with `ALREADY_EXISTS`.
@@ -406,8 +406,8 @@ Writes a file from a stream of `WriteChunk` messages: one `header`, any number o
 
 | Message | Field | Meaning |
 | --- | --- | --- |
-| `header` | `path` | The file. axed creates missing parent directories. |
-| | `mode` | Permission bits, applied exactly. `0` means `0644`. |
+| `header` | `path` | The file. Missing parent directories are created. |
+| | `mode` | Permission bits, applied exactly except that setuid and setgid are dropped. `0` means `0644`. |
 | | `write_mode` | `WRITE_MODE_REPLACE` (default): atomically replace whatever is there. `WRITE_MODE_CREATE_ONLY`: fail with `FAILED_PRECONDITION` if the path exists. `WRITE_MODE_APPEND`: append, creating the file if needed. Any other value fails with `INVALID_ARGUMENT`. |
 | `data` | | Bytes to write. |
 | `commit` | `size` | Optional. When set, the commit fails with `FAILED_PRECONDITION` unless exactly this many bytes arrived. |
