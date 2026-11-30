@@ -1271,3 +1271,25 @@ async fn children_get_the_original_soft_open_file_limit() {
     let r = process.execute(ppb::ExecuteRequest { config: Some(config) }).await.unwrap().into_inner();
     assert_eq!(String::from_utf8_lossy(&r.stdout).trim(), "256 1024");
 }
+
+/// Agent Substrate refuses to signal a process that has exited, as upstream
+/// does, and answers a signal with the state it decided on.
+#[tokio::test]
+async fn substrate_signals_to_exited_processes_are_refused() {
+    use axe_proto::ateenv::v1alpha as apb;
+    let d = start(&["--agent-substrate"]).await;
+    let mut procs = apb::process_service_client::ProcessServiceClient::new(d.channel.clone());
+    let req = apb::StartProcessRequest { command: vec!["sleep".into(), "60".into()], ..Default::default() };
+    let p = procs.start_process(req).await.unwrap().into_inner();
+    let signal = apb::SignalProcessRequest { process_id: p.process_id.clone(), signal: apb::Signal::Term as i32 };
+    let answer = procs.signal_process(signal.clone()).await.unwrap().into_inner();
+    assert_eq!(answer.state, apb::ProcessState::Running as i32);
+    let get = apb::GetProcessRequest { process_id: p.process_id.clone() };
+    settle_async("the signalled process exits", || {
+        let (mut c, get) = (procs.clone(), get.clone());
+        async move { c.get_process(get).await.unwrap().into_inner().state == apb::ProcessState::Exited as i32 }
+    })
+    .await;
+    let err = procs.signal_process(signal).await.unwrap_err();
+    assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err:?}");
+}

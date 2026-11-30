@@ -156,11 +156,15 @@ impl pb::process_service_server::ProcessService for ProcessService {
         if req.signal <= 0 {
             return Err(Status::invalid_argument("signal is required"));
         }
-        if !matches!(process.status(), ProcStatus::Running) {
+        // One snapshot decides and answers, so a reply never contradicts the
+        // refusal. A process that exits after it is like a zombie: the engine
+        // ignores the signal, as kill(2) does, and the call succeeds.
+        let snapshot = describe(&process);
+        if snapshot.state != pb::ProcessState::Running as i32 {
             return Err(Status::failed_precondition(format!("process {} has exited", req.process_id)));
         }
         process.signal(req.signal, SignalTarget::Group).map_err(status)?;
-        Ok(Response::new(describe(&process)))
+        Ok(Response::new(snapshot))
     }
 }
 
