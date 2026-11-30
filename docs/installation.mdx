@@ -47,6 +47,19 @@ docker run --rm -p 8080:8080 -p 9090:9090 axe --log-format text
 
 To add tools for your agent, build your own image `FROM` this one, switching to root for the install and back to user 1000.
 
+User 1000 has no entry in `/etc/passwd`, as in sandboxd's image, so processes get `HOME=/`, which they cannot write. Tools that write to the home directory, such as `pip install --user`, `npm install` and `git config --global`, fail with permission errors. Give the user a home directory when you add tools:
+
+```dockerfile
+FROM axe
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends python3-pip nodejs npm git \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --uid 1000 --user-group --create-home agent
+USER 1000
+```
+
+Processes then get `HOME=/home/agent`. Without rebuilding, pass `HOME` in the request's environment instead, for example `HOME=/workspace`.
+
 ## The static binaries
 
 The `static` target holds only the two binaries, built for musl and statically linked, at `/axed` and `/axectl`:

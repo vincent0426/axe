@@ -223,3 +223,9 @@ too many levels of symbolic links
 ```
 
 Recursive list, copy, remove and watch are not bound by the depth limit.
+
+## Tools
+
+### pip, npm or git fails with "Permission denied" on /.local, /.npm or //.gitconfig
+
+The process has `HOME=/`. In the default image, user 1000 has no entry in `/etc/passwd`, so nothing sets a home directory, and `/` belongs to root. Create the user with a home directory in your image, or set `HOME` in the request's environment. [Installation](/installation#the-default-image) shows both.
