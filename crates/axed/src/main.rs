@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use axe::fs::Root;
-use axe::{Config, Supervisor};
+use axe::{Config, Limits, Supervisor};
 use axe_proto::axe::v1::files_server::FilesServer;
 use axe_proto::axe::v1::processes_server::ProcessesServer;
 use axe_proto::axe::v1::system_server::SystemServer;
@@ -143,13 +143,23 @@ pub struct Daemon {
     pub agent_sandbox: agent_sandbox::Settings,
     pub shutdown: watch::Receiver<bool>,
     pub watches: watching::WatchSlots,
+    /// The soft descriptor limit axed started with, if it raised it.
+    pub original_open_files: Option<u64>,
+}
+
+impl Daemon {
+    /// `limits` for a supervised process, which starts with the soft
+    /// descriptor limit axed started with unless the request sets one.
+    pub fn child_limits(&self, limits: Limits) -> Limits {
+        Limits { open_files_soft: self.original_open_files, ..limits }
+    }
 }
 
 #[allow(clippy::expect_used, reason = "startup invariants: the runtime builder and a select arm guarded by is_some")]
 fn main() {
     let args = Args::parse_from(agent_sandbox::flags::normalize(std::env::args_os()));
     init_logging(&args);
-    raise_nofile();
+    let original_open_files = raise_nofile();
     if let Err(e) = cloexec_inherited() {
         tracing::warn!(error = %e, "could not mark inherited descriptors close-on-exec; supervised processes may inherit them");
     }
@@ -158,7 +168,7 @@ fn main() {
         .thread_name("axed")
         .build()
         .expect("build tokio runtime");
-    let result = runtime.block_on(run(args));
+    let result = runtime.block_on(run(args, original_open_files));
     // Dropping the runtime would wait for every blocking task, such as a
     // copy of a huge tree, however long that takes.
     match result {
@@ -189,7 +199,7 @@ fn init_logging(args: &Args) {
 /// Serves until a shutdown signal, then shuts down gracefully. Returns the
 /// `--shutdown-timeout` deadline that the remaining work must meet.
 #[allow(clippy::expect_used, reason = "startup invariants: the runtime builder and a select arm guarded by is_some")]
-async fn run(args: Args) -> Result<Instant, Box<dyn std::error::Error>> {
+async fn run(args: Args, original_open_files: Option<u64>) -> Result<Instant, Box<dyn std::error::Error>> {
     let rest_port = args.sandboxd.rest_port;
     if args.listen.is_empty() && args.grpc_port == rest_port && rest_port != 0 {
         return Err(format!("--grpc-port and --rest-port must differ (both {})", args.grpc_port).into());
@@ -234,6 +244,7 @@ async fn run(args: Args) -> Result<Instant, Box<dyn std::error::Error>> {
         agent_sandbox: agent_sandbox_settings,
         shutdown: shutdown_rx.clone(),
         watches: watching::WatchSlots::new(64),
+        original_open_files,
     });
 
     let listens = if args.listen.is_empty() {
@@ -412,15 +423,20 @@ fn grpc_router(
 /// Raises the soft descriptor limit to the hard limit, as Go programs such
 /// as sandboxd do at startup: axed holds a descriptor per connection,
 /// process pipe and open file, and the common default soft limit of 1024
-/// is far below what the hard limit allows.
-fn raise_nofile() {
+/// is far below what the hard limit allows. Returns the original soft limit
+/// if it was raised, for supervised processes to get back.
+fn raise_nofile() -> Option<u64> {
     use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
     let lim = getrlimit(Resource::Nofile);
     if lim.current == lim.maximum {
-        return;
+        return None;
     }
-    if let Err(e) = setrlimit(Resource::Nofile, Rlimit { current: lim.maximum, maximum: lim.maximum }) {
-        tracing::warn!(error = %e, "could not raise the open file limit to its maximum");
+    match setrlimit(Resource::Nofile, Rlimit { current: lim.maximum, maximum: lim.maximum }) {
+        Ok(()) => lim.current,
+        Err(e) => {
+            tracing::warn!(error = %e, "could not raise the open file limit to its maximum");
+            None
+        }
     }
 }
 

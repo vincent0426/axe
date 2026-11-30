@@ -1248,3 +1248,148 @@ async fn the_open_file_limit_is_raised_to_its_maximum() {
     let fields: Vec<&str> = line.split_whitespace().collect();
     assert_eq!(fields[3..5], ["1024", "1024"], "{line}");
 }
+
+/// Children start with the soft descriptor limit axed started with, as Go's
+/// os/exec gives them, unless the request sets one.
+#[tokio::test]
+async fn children_get_the_original_soft_open_file_limit() {
+    let d = launch(None, Some((256, 1024)), &[]).await;
+    let script = "echo $(ulimit -Sn) $(ulimit -Hn)";
+    let mut procs = ProcessesClient::new(d.channel.clone());
+    let exec = |limits: Option<pb::Limits>| pb::ExecRequest {
+        spec: Some(pb::Spec { limits, ..spec(script) }),
+        ..Default::default()
+    };
+    let r = procs.exec(exec(None)).await.unwrap().into_inner();
+    assert_eq!(String::from_utf8_lossy(&r.stdout).trim(), "256 1024");
+    let set = pb::Limits { open_files: Some(512), ..Default::default() };
+    let r = procs.exec(exec(Some(set))).await.unwrap().into_inner();
+    assert_eq!(String::from_utf8_lossy(&r.stdout).trim(), "512 512");
+
+    let mut process = ProcessServiceClient::new(d.channel.clone());
+    let config = ppb::ProcessConfig { command: vec!["sh".into(), "-c".into(), script.into()], ..Default::default() };
+    let r = process.execute(ppb::ExecuteRequest { config: Some(config) }).await.unwrap().into_inner();
+    assert_eq!(String::from_utf8_lossy(&r.stdout).trim(), "256 1024");
+}
+
+fn terminal_spec(script: &str) -> pb::Spec {
+    pb::Spec { terminal: Some(pb::Terminal { cols: 80, rows: 24 }), ..spec(script) }
+}
+
+/// A retried write with `eof` is acknowledged whole: the terminal gets one
+/// end-of-file, which does not move the stdin offset.
+#[tokio::test]
+async fn a_retried_terminal_write_with_eof_ends_input_once() {
+    let d = start(&[]).await;
+    let mut procs = ProcessesClient::new(d.channel.clone());
+    let p = procs
+        .start(pb::StartRequest {
+            spec: Some(terminal_spec("cat >/dev/null; echo one; cat >/dev/null; echo two")),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let write = pb::WriteInputRequest { process: Some(by_id(&p.id)), data: "hi\n".into(), offset: Some(0), eof: true };
+    for _ in 0..2 {
+        let offset = procs.write_input(write.clone()).await.unwrap().into_inner().offset;
+        assert_eq!(offset, 3, "the end-of-file character is not input");
+    }
+    let snapshot = || async {
+        let mut events = ProcessesClient::new(d.channel.clone())
+            .attach(pb::AttachRequest { process: Some(by_id(&p.id)), no_follow: true, ..Default::default() })
+            .await
+            .unwrap()
+            .into_inner();
+        let mut seen = Vec::new();
+        while let Some(ev) = events.next().await {
+            if let Some((_, data)) = output(&ev.unwrap()) {
+                seen.extend(data);
+            }
+        }
+        String::from_utf8_lossy(&seen).into_owned()
+    };
+    settle_async("the first cat saw end of input", || async { snapshot().await.contains("one") }).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let now = procs.get(by_id(&p.id)).await.unwrap().into_inner();
+    assert_eq!(now.state, pb::State::Running as i32, "a second end-of-file reached the process");
+    assert_eq!(now.stdin_offset, 3);
+    assert!(!snapshot().await.contains("two"));
+    procs.remove(pb::RemoveRequest { process: Some(by_id(&p.id)), kill: true }).await.unwrap();
+}
+
+/// Agent Sandbox `eof` on a terminal fails as in sandboxd and leaves the
+/// process running; Ctrl-D ends its input.
+#[tokio::test]
+async fn sandboxd_eof_on_a_terminal_is_refused_as_in_sandboxd() {
+    let d = start(&[]).await;
+    let mut process = ProcessServiceClient::new(d.channel.clone());
+    let config = ppb::ProcessConfig {
+        command: vec!["sh".into(), "-c".into(), "cat >/dev/null; echo done".into()],
+        ..Default::default()
+    };
+    let req = ppb::StartRequest { config: Some(config), pty: Some(ppb::Pty { cols: 80, rows: 24 }) };
+    let mut stream = process.start(req).await.unwrap().into_inner();
+    let Some(ppb::start_response::Event::Init(init)) = stream.next().await.unwrap().unwrap().event else {
+        panic!("expected init");
+    };
+    let write = |payload| ppb::WriteStdinRequest { process_id: init.process_id, payload: Some(payload) };
+    let err = process.write_stdin(write(ppb::write_stdin_request::Payload::Eof(()))).await.unwrap_err();
+    assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err:?}");
+    process.write_stdin(write(ppb::write_stdin_request::Payload::Input("hi\n\x04".into()))).await.unwrap();
+    let mut exit = None;
+    while let Some(ev) = tokio::time::timeout(Duration::from_secs(10), stream.next()).await.expect("process exits") {
+        if let Some(ppb::start_response::Event::Exit(e)) = ev.unwrap().event {
+            exit = Some(e.exit_code);
+        }
+    }
+    assert_eq!(exit, Some(0));
+}
+
+/// Describing a process never waits behind a stdin write the process is not
+/// reading.
+#[tokio::test]
+async fn a_blocked_stdin_write_does_not_stall_list_or_get() {
+    let d = start(&[]).await;
+    let mut procs = ProcessesClient::new(d.channel.clone());
+    let p = procs
+        .start(pb::StartRequest { spec: Some(pb::Spec { stdin: true, ..spec("sleep 60") }), ..Default::default() })
+        .await
+        .unwrap()
+        .into_inner();
+    let mut writer = procs.clone();
+    let big =
+        pb::WriteInputRequest { process: Some(by_id(&p.id)), data: vec![b'x'; 1 << 20].into(), ..Default::default() };
+    let blocked = tokio::spawn(async move { writer.write_input(big).await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!blocked.is_finished(), "the write should be stuck on a full pipe");
+    let quick = Duration::from_secs(2);
+    let got = tokio::time::timeout(quick, procs.get(by_id(&p.id))).await.expect("Get stalled").unwrap().into_inner();
+    assert!(got.stdin_offset > 0 && got.stdin_offset < 1 << 20, "{}", got.stdin_offset);
+    let list = tokio::time::timeout(quick, procs.list(pb::ListRequest::default())).await.expect("List stalled");
+    assert!(list.unwrap().into_inner().processes.iter().any(|q| q.id == p.id));
+    procs.remove(pb::RemoveRequest { process: Some(by_id(&p.id)), kill: true }).await.unwrap();
+    let _ = blocked.await;
+}
+
+/// Agent Substrate refuses to signal a process that has exited, as upstream
+/// does, and answers a signal with the state it decided on.
+#[tokio::test]
+async fn substrate_signals_to_exited_processes_are_refused() {
+    use axe_proto::ateenv::v1alpha as apb;
+    let d = start(&["--agent-substrate"]).await;
+    let mut procs = apb::process_service_client::ProcessServiceClient::new(d.channel.clone());
+    let req = apb::StartProcessRequest { command: vec!["sleep".into(), "60".into()], ..Default::default() };
+    let p = procs.start_process(req).await.unwrap().into_inner();
+    let signal = apb::SignalProcessRequest { process_id: p.process_id.clone(), signal: apb::Signal::Term as i32 };
+    let answer = procs.signal_process(signal.clone()).await.unwrap().into_inner();
+    assert_eq!(answer.state, apb::ProcessState::Running as i32);
+    let get = apb::GetProcessRequest { process_id: p.process_id.clone() };
+    settle_async("the signalled process exits", || {
+        let (mut c, get) = (procs.clone(), get.clone());
+        async move { c.get_process(get).await.unwrap().into_inner().state == apb::ProcessState::Exited as i32 }
+    })
+    .await;
+    let err = procs.signal_process(signal).await.unwrap_err();
+    assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err:?}");
+}

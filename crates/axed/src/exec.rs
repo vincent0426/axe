@@ -28,12 +28,16 @@ pub fn duration(d: prost_types::Duration, name: &str) -> Result<std::time::Durat
     std::time::Duration::try_from(d).map_err(|_| Status::invalid_argument(format!("{name} must not be negative")))
 }
 
-/// Resolves "name", "uid" or "uid:gid" against /etc/passwd.
-pub fn user(spec: &str) -> Result<Option<User>, Status> {
+/// Resolves "name", "uid" or "uid:gid" against /etc/passwd, on the blocking
+/// pool since it reads a file.
+pub async fn user(spec: String) -> Result<Option<User>, Status> {
     if spec.is_empty() {
         return Ok(None);
     }
-    User::resolve(spec).map(Some).map_err(|e| match e {
+    let resolved = tokio::task::spawn_blocking(move || User::resolve(&spec))
+        .await
+        .map_err(|e| Status::internal(format!("user lookup: {e}")))?;
+    resolved.map(Some).map_err(|e| match e {
         axe::Error::InvalidArgument(m) => Status::invalid_argument(m),
         axe::Error::NotFound(m) => Status::not_found(m),
         e => Status::internal(e.to_string()),
@@ -70,15 +74,12 @@ where
 /// Sends `events`: each output item through `emit`, which may skip it with
 /// `None`, then the exit through `exited`. A snapshot of a running process
 /// ends without the exit message.
-pub async fn replay<T, F>(
+pub async fn replay<T>(
     tx: &Sender<T>,
     mut events: Events,
     mut emit: impl FnMut(Item) -> Option<T>,
-    exited: impl FnOnce(Exit) -> F,
-) -> Result<(), Gone>
-where
-    F: std::future::Future<Output = T>,
-{
+    exited: impl FnOnce(Exit) -> T,
+) -> Result<(), Gone> {
     while let Some(event) = tx.until(events.next()).await? {
         match event {
             Event::Output(item) => {
@@ -86,7 +87,7 @@ where
                     tx.send(message).await?;
                 }
             }
-            Event::Exited(exit) => return tx.send(exited(exit).await).await,
+            Event::Exited(exit) => return tx.send(exited(exit)).await,
         }
     }
     Ok(())

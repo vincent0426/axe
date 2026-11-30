@@ -99,7 +99,7 @@ The engine reaps every child of your program from one thread with `wait4(-1)`. I
 | `env` | `Vec<(String, String)>` | Added on top of your program's environment. |
 | `cwd` | `WorkDir` | Working directory, from `root.dir(path)`. |
 | `stdio` | `Stdio` | `Stdio::Pipes { stdin }` (the default, with `stdin: false`, which gives `/dev/null`) or `Stdio::Pty(Option<WinSize>)`. A PTY reports all output as stdout, and gets `TERM=xterm-256color` when neither your environment nor `env` sets `TERM`. |
-| `limits` | `Limits` | `memory_bytes`, `cpu_millis`, `max_tasks`, `open_files`, `timeout`. See below. |
+| `limits` | `Limits` | `memory_bytes`, `cpu_millis`, `max_tasks`, `open_files`, `open_files_soft`, `timeout`. See below. |
 | `user` | `Option<User>` | Run as `User { uid, gid }` instead of your program's user. `User::resolve(spec)` builds one from a name, a uid or `uid:gid` as axed does, reading `/etc/passwd`; it refuses anything but a regular file of at most 1 MiB, and blocks, so call it off the async runtime. |
 
 `Limits` fields:
@@ -109,7 +109,8 @@ The engine reaps every child of your program from one thread with `wait4(-1)`. I
 | `memory_bytes` | `memory.max` for the tree, with `memory.oom.group` and no swap | `RLIMIT_AS` per process |
 | `cpu_millis` | `cpu.max` (1000 = one CPU) | Refused with `Error::FailedPrecondition` |
 | `max_tasks` | `pids.max` | `RLIMIT_NPROC` |
-| `open_files` | `RLIMIT_NOFILE` | `RLIMIT_NOFILE` |
+| `open_files` | `RLIMIT_NOFILE`, soft and hard | Same |
+| `open_files_soft` | Soft `RLIMIT_NOFILE` only, keeping the inherited hard limit. For a program that raised its own soft limit and wants children to start with the original, as Go's `os/exec` does. Ignored when `open_files` is set. | Same |
 | `timeout` | Kills the tree after this much running time. Time the sandbox spends suspended does not count. `Exit::timed_out` is set. | Same |
 
 A `WorkDir` holds the directory's host path as `Root` resolved it, and the kernel resolves that path again when the process starts. Resolution cannot leave the root, but a path component swapped for a symlink between the two lookups can still redirect the starting directory. This keeps spawns on the cheap `posix_spawn` path; starting by descriptor (`fchdir`) would force a fork for every spawn. The race grants the process nothing it could not do itself with `chdir`.

@@ -161,6 +161,7 @@ pub fn command(daemon: &Daemon, config: Option<&pb::ProcessConfig>) -> Result<Co
     let cwd = exec::cwd(&daemon.agent_sandbox.root, config.cwd.as_deref().unwrap_or(""))?;
     let mut cmd = Command::new(config.command.iter().cloned(), cwd);
     cmd.env = config.env_vars.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    cmd.limits = daemon.child_limits(Limits::default());
     Ok(cmd)
 }
 
@@ -207,7 +208,7 @@ impl pb::process_service_server::ProcessService for ProcessService {
                     OutStream::Stderr => pb::start_response::Event::Stderr(c.data),
                 }))
             };
-            let exited = |exit: axe::Exit| async move {
+            let exited = |exit: axe::Exit| {
                 event(pb::start_response::Event::Exit(pb::ExitEvent { exit_code: exit.status.code() }))
             };
             exec::replay(&tx, events, emit, exited).await
@@ -247,7 +248,15 @@ impl pb::process_service_server::ProcessService for ProcessService {
         let req = req.into_inner();
         let process = lookup(&self.daemon, req.process_id)?;
         match req.payload {
-            Some(pb::write_stdin_request::Payload::Eof(())) => process.close_stdin().await.map_err(status)?,
+            // sandboxd refuses to end a terminal's input, and its clients
+            // and conformance suite expect that.
+            Some(pb::write_stdin_request::Payload::Eof(())) if process.has_pty() => {
+                return Err(Status::failed_precondition(format!(
+                    "process {} has a PTY; write 0x04 (Ctrl-D) at the start of a line to end input, or use SendSignal",
+                    req.process_id
+                )));
+            }
+            Some(pb::write_stdin_request::Payload::Eof(())) => process.end_input().await.map_err(status)?,
             Some(pb::write_stdin_request::Payload::Input(data)) if !data.is_empty() => {
                 process.write_stdin(&data, None).await.map(drop).map_err(status)?
             }
@@ -289,7 +298,7 @@ impl ProcessService {
         limits: ExecLimits,
     ) -> Result<pb::ExecuteWithLimitsResponse, Status> {
         let mut cmd = command(&self.daemon, config.as_ref())?;
-        cmd.limits = Limits { timeout: limits.time, ..Limits::default() };
+        cmd.limits.timeout = limits.time;
         let capture = CaptureLimits { stdout_bytes: limits.stdout, stderr_bytes: limits.stderr };
         let r = self.daemon.supervisor.capture(cmd, capture).await.map_err(status)?;
         let reason = if r.exit.timed_out {

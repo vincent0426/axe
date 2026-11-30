@@ -238,7 +238,7 @@ Writes to stdin. The response's `offset` is the total stdin bytes accepted so fa
 | `process` | ProcessRef | The process. |
 | `data` | bytes | Bytes to write. May be empty. |
 | `offset` | optional uint64 | The stdin offset `data` starts at. Makes retries safe. axed acknowledges bytes already accepted without writing them again, and writes only the new tail. An offset past what was accepted fails with `FAILED_PRECONDITION`. Unset appends. |
-| `eof` | bool | Close stdin after writing. On a terminal, sends end-of-file (`0x04`, Ctrl-D) instead. |
+| `eof` | bool | End input after writing: close stdin, or on a terminal send its end-of-file character (normally Ctrl-D) once, which does not count toward the offset. Ending input again does nothing. |
 
 Fails with `FAILED_PRECONDITION` when the process has no stdin (started without `stdin`), or its stdin was already closed. Writing to a process that has exited fails the same way. So does a write that is still blocked when the process exits, because the process stopped reading its input. An `offset` that overflows when the length of `data` is added fails with `INVALID_ARGUMENT`. Bytes the process accepted count toward the offset even when the write then fails or is cancelled.
 
@@ -254,7 +254,7 @@ Writes an ordered stream of stdin chunks. For clients that cannot stream, use `W
 | --- | --- | --- |
 | `process` | ProcessRef | Required on the first chunk; ignored after. |
 | `data` | bytes | Bytes to write. |
-| `eof` | bool | Close stdin (or send Ctrl-D on a terminal) after this chunk. |
+| `eof` | bool | End input after this chunk, as `WriteInput` does. |
 
 An empty stream fails with `INVALID_ARGUMENT`. The response's `offset` is the stdin offset after the last chunk.
 

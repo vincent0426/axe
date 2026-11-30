@@ -78,7 +78,7 @@ impl pb::process_service_server::ProcessService for ProcessService {
         cmd.env = req.env.into_iter().collect();
         cmd.stdio = Stdio::Pipes { stdin: req.stdin };
         let timeout = req.timeout.map(|d| exec::duration(d, "timeout")).transpose()?.filter(|d| !d.is_zero());
-        cmd.limits = Limits { timeout, ..Limits::default() };
+        cmd.limits = self.daemon.child_limits(Limits { timeout, ..Limits::default() });
         let (process, _) = self
             .daemon
             .supervisor
@@ -122,7 +122,7 @@ impl pb::process_service_server::ProcessService for ProcessService {
                     OutStream::Stderr => pb::process_output::Output::Stderr(data),
                 }))
             };
-            let exited = |_| async { output(pb::process_output::Output::Exit(describe(&process))) };
+            let exited = |_| output(pb::process_output::Output::Exit(describe(&process)));
             exec::replay(&tx, events, emit, exited).await
         })))
     }
@@ -142,7 +142,7 @@ impl pb::process_service_server::ProcessService for ProcessService {
                 written += m.data.len() as i64;
             }
             if m.close {
-                process.close_stdin().await.map_err(status)?;
+                process.end_input().await.map_err(status)?;
                 break;
             }
             msg = msgs.next().await.transpose()?;
@@ -156,11 +156,15 @@ impl pb::process_service_server::ProcessService for ProcessService {
         if req.signal <= 0 {
             return Err(Status::invalid_argument("signal is required"));
         }
-        if !matches!(process.status(), ProcStatus::Running) {
+        // One snapshot decides and answers, so a reply never contradicts the
+        // refusal. A process that exits after it is like a zombie: the engine
+        // ignores the signal, as kill(2) does, and the call succeeds.
+        let snapshot = describe(&process);
+        if snapshot.state != pb::ProcessState::Running as i32 {
             return Err(Status::failed_precondition(format!("process {} has exited", req.process_id)));
         }
         process.signal(req.signal, SignalTarget::Group).map_err(status)?;
-        Ok(Response::new(describe(&process)))
+        Ok(Response::new(snapshot))
     }
 }
 
@@ -201,7 +205,7 @@ impl pb::file_system_service_server::FileSystemService for FileSystemService {
         let Some(file) = opened else {
             return Ok(Response::new(async_stream(|_| async { Ok(()) })));
         };
-        let chunks = fileio::chunks(file, u64::MAX, CHUNK)
+        let chunks = fileio::read_at(Arc::new(file), 0, u64::MAX, CHUNK)
             .map(|r| r.map(|chunk| pb::ReadFileResponse { chunk }).map_err(|e| Status::internal(format!("read: {e}"))));
         Ok(Response::new(Box::pin(chunks)))
     }

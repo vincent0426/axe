@@ -1,8 +1,6 @@
 //! The Agent Sandbox filesystem and runtime REST API (`/v1/files`,
 //! `/v1/health`, `/v1/metadata`), wire-compatible with sandboxd.
 
-use std::io::{Seek, SeekFrom};
-use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime};
@@ -374,7 +372,7 @@ async fn get_file(d: Arc<Daemon>, req: Request) -> ApiResult {
 async fn serve_file(
     headers: &HeaderMap,
     regions: Option<sendfile::Regions>,
-    mut file: std::fs::File,
+    file: std::fs::File,
     entry: &Entry,
 ) -> ApiResult {
     let size = entry.size;
@@ -414,8 +412,9 @@ async fn serve_file(
     if let Some(regions) = regions {
         return Ok(base.body(sendfile::body(regions, file, start, len)).expect("valid response"));
     }
-    file.seek(SeekFrom::Start(start)).map_err(|e| Error::io("seek", e))?;
-    Ok(base.body(Body::from_stream(fileio::chunks(file, len, DOWNLOAD_CHUNK))).expect("valid response"))
+    Ok(base
+        .body(Body::from_stream(fileio::read_at(Arc::new(file), start, len, DOWNLOAD_CHUNK)))
+        .expect("valid response"))
 }
 
 #[allow(clippy::expect_used, reason = "response parts and validated values are constant or checked just above")]
@@ -464,7 +463,12 @@ fn multipart(base: axum::http::response::Builder, file: std::fs::File, ranges: &
         + tail.len() as u64;
     let file = Arc::new(file);
     let parts = heads.into_iter().zip(ranges.to_vec()).map(move |(head, r)| {
-        futures::stream::once(std::future::ready(Ok(head))).chain(read_at(Arc::clone(&file), r.start, r.length))
+        futures::stream::once(std::future::ready(Ok(head))).chain(fileio::read_at(
+            Arc::clone(&file),
+            r.start,
+            r.length,
+            DOWNLOAD_CHUNK,
+        ))
     });
     let body = futures::stream::iter(parts).flatten().chain(futures::stream::once(std::future::ready(Ok(tail))));
     base.status(StatusCode::PARTIAL_CONTENT)
@@ -472,25 +476,6 @@ fn multipart(base: axum::http::response::Builder, file: std::fs::File, ranges: &
         .header(header::CONTENT_LENGTH, len)
         .body(Body::from_stream(body))
         .expect("valid response")
-}
-
-/// `len` bytes of `file` from `start`, read without moving a shared offset.
-fn read_at(file: Arc<std::fs::File>, start: u64, len: u64) -> impl Stream<Item = std::io::Result<bytes::Bytes>> {
-    futures::stream::try_unfold((start, len), move |(at, left)| {
-        let file = Arc::clone(&file);
-        async move {
-            if left == 0 {
-                return Ok(None);
-            }
-            let n = left.min(DOWNLOAD_CHUNK as u64) as usize;
-            let read = tokio::task::spawn_blocking(move || {
-                let mut buf = vec![0; n];
-                file.read_exact_at(&mut buf, at).map(|()| buf)
-            });
-            let buf = read.await.map_err(std::io::Error::other)??;
-            Ok(Some((bytes::Bytes::from(buf), (at + n as u64, left - n as u64))))
-        }
-    })
 }
 
 /// What Go's `checkPreconditions` decides for a file with no ETag.
