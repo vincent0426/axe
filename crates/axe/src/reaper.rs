@@ -10,9 +10,10 @@
 
 use std::collections::HashMap;
 use std::io;
+use std::os::fd::OwnedFd;
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use tokio::sync::oneshot;
@@ -53,10 +54,34 @@ pub struct Reaped {
     pub usage: Usage,
 }
 
+/// How long the reaper sleeps with no children before looking again. As
+/// PID 1 it also inherits processes it never spawned (from `docker exec`,
+/// say), and nothing announces those.
+const IDLE_POLL: Duration = Duration::from_secs(1);
+
 #[derive(Debug, Default)]
 struct Waiters {
-    by_pid: HashMap<i32, oneshot::Sender<Reaped>>,
+    by_pid: HashMap<i32, Waiter>,
     spawned: u64,
+}
+
+#[derive(Debug)]
+struct Waiter {
+    exit: oneshot::Sender<Reaped>,
+    reaped: Arc<AtomicBool>,
+}
+
+/// A child [`Reaper::spawn`] started.
+#[derive(Debug)]
+pub(crate) struct Spawned {
+    pub pid: i32,
+    /// Opened before the child could be reaped, so it names this child even
+    /// if the child has already exited. `None` on kernels without pidfds.
+    pub pidfd: Option<OwnedFd>,
+    /// Set under the reaper's lock when the child is reaped, before its exit
+    /// is sent: from then on its pid may name another process.
+    pub reaped: Arc<AtomicBool>,
+    pub exit: oneshot::Receiver<Reaped>,
 }
 
 /// Process-wide reaper. A dedicated thread blocks in `waitid(WNOWAIT)` and
@@ -93,17 +118,28 @@ impl Reaper {
         self.orphans.load(Ordering::Relaxed)
     }
 
-    /// Spawns `cmd` and returns its pid with a receiver for its exit.
-    pub(crate) fn spawn(&self, cmd: &mut Command) -> io::Result<(i32, oneshot::Receiver<Reaped>)> {
+    /// Spawns `cmd` and registers it for reaping.
+    pub(crate) fn spawn(&self, cmd: &mut Command) -> io::Result<Spawned> {
         let mut waiters = self.lock();
         #[allow(clippy::zombie_processes, reason = "the reaper thread waits for every child")]
         let child = cmd.spawn()?;
         let pid = child.id() as i32;
-        let (tx, rx) = oneshot::channel();
-        waiters.by_pid.insert(pid, tx);
+        let pidfd = rustix::process::Pid::from_raw(pid)
+            .and_then(|p| rustix::process::pidfd_open(p, rustix::process::PidfdFlags::empty()).ok());
+        let (tx, exit) = oneshot::channel();
+        let reaped = Arc::new(AtomicBool::new(false));
+        waiters.by_pid.insert(pid, Waiter { exit: tx, reaped: Arc::clone(&reaped) });
         waiters.spawned += 1;
         self.child_spawned.notify_one();
-        Ok((pid, rx))
+        Ok(Spawned { pid, pidfd, reaped, exit })
+    }
+
+    /// Runs `f` unless the child that owns `reaped` has been reaped, holding
+    /// the lock reaping takes, so the child's pid cannot be freed and reused
+    /// while `f` runs.
+    pub(crate) fn unless_reaped<R>(&self, reaped: &AtomicBool, f: impl FnOnce() -> R) -> Option<R> {
+        let _waiters = self.lock();
+        (!reaped.load(Ordering::Acquire)).then(f)
     }
 
     fn lock(&self) -> MutexGuard<'_, Waiters> {
@@ -122,9 +158,9 @@ impl Reaper {
                     self.reap();
                 }
                 Err(e) if e.raw_os_error() == Some(libc::ECHILD) => {
-                    let mut waiters = self.lock();
-                    while waiters.spawned == seen {
-                        waiters = self.child_spawned.wait(waiters).unwrap_or_else(|e| e.into_inner());
+                    let waiters = self.lock();
+                    if waiters.spawned == seen {
+                        drop(self.child_spawned.wait_timeout(waiters, IDLE_POLL));
                     }
                 }
                 Err(e) if e.raw_os_error() == Some(libc::EINTR) => {}
@@ -165,8 +201,9 @@ impl Reaper {
                 peak_memory_bytes: (ru.ru_maxrss as u64).saturating_mul(1024),
             };
             match waiters.by_pid.remove(&pid) {
-                Some(tx) => {
-                    let _ = tx.send(Reaped { status, usage });
+                Some(w) => {
+                    w.reaped.store(true, Ordering::Release);
+                    let _ = w.exit.send(Reaped { status, usage });
                 }
                 None => {
                     self.orphans.fetch_add(1, Ordering::Relaxed);
@@ -189,4 +226,19 @@ fn timeval(tv: libc::timeval) -> Duration {
 fn set_child_subreaper() -> io::Result<()> {
     // The argument is a flag; rustix spells 1 as `Pid::INIT`.
     rustix::process::set_child_subreaper(Some(rustix::process::Pid::INIT)).map_err(io::Error::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_child_is_marked_reaped_before_its_exit_arrives() {
+        let spawned = Reaper::global().spawn(&mut Command::new("true")).unwrap();
+        assert!(spawned.pidfd.is_some(), "the pidfd is opened while the child cannot be reaped");
+        let exit = spawned.exit.blocking_recv().unwrap();
+        assert_eq!(exit.status, ExitStatus::Exited(0));
+        assert!(spawned.reaped.load(Ordering::Acquire), "the flag is set before the exit is sent");
+        assert_eq!(Reaper::global().unless_reaped(&spawned.reaped, || ()), None);
+    }
 }

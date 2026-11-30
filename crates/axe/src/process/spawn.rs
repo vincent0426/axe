@@ -5,11 +5,10 @@ use std::os::fd::OwnedFd;
 use std::os::unix::process::CommandExt;
 use std::process::Stdio as StdStdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::AtomicU64;
 use std::time::{Duration, SystemTime};
 
 use rustix::fs::{OFlags, fcntl_setfl};
-use rustix::process::{Pid, PidfdFlags};
 use tokio::io::unix::AsyncFd;
 use tokio::net::unix::pipe;
 use tokio::sync::{Mutex as AsyncMutex, watch};
@@ -98,11 +97,11 @@ pub(crate) fn launch(
         unsafe { install_hook(&mut cmd, pty, cgroup_procs, rlimits) };
     }
 
-    let (pid, exited) = Reaper::global().spawn(&mut cmd).map_err(|e| spawn_error(program, e))?;
+    let child = Reaper::global().spawn(&mut cmd).map_err(|e| spawn_error(program, e))?;
+    let pid = child.pid;
     // Closes the cgroup.procs descriptor the hook holds.
     drop(cmd);
     let started_at = SystemTime::now();
-    let pidfd = pidfd_open(pid);
 
     let attached = io.into_async().and_then(|(io, pty_master)| {
         let stdin = match (stdin, &pty_master) {
@@ -119,8 +118,10 @@ pub(crate) fn launch(
         Err(e) => {
             // The child just spawned leads its own process group; the
             // reaper collects it.
-            kill_group(pid);
-            kill_process(pid);
+            Reaper::global().unless_reaped(&child.reaped, || {
+                kill_group(pid);
+                kill_process(pid);
+            });
             if let Some(cg) = cgroup {
                 tokio::task::spawn_blocking(move || cg.destroy());
             }
@@ -135,7 +136,7 @@ pub(crate) fn launch(
         request_id: opts.request_id,
         labels: opts.labels,
         pid,
-        pidfd: std::sync::Mutex::new(pidfd),
+        pidfd: std::sync::Mutex::new(child.pidfd),
         command,
         started_at,
         output,
@@ -144,11 +145,11 @@ pub(crate) fn launch(
         terminal: pty_master.is_some(),
         pty: std::sync::Mutex::new(pty_master),
         status: status_rx,
-        reaped: AtomicBool::new(false),
+        reaped: child.reaped,
         cgroup,
     });
 
-    tokio::spawn(monitor(Arc::clone(&process), io, exited, status_tx, keep, config.clone(), on_exit));
+    tokio::spawn(monitor(Arc::clone(&process), io, child.exit, status_tx, keep, config.clone(), on_exit));
     Ok((process, reader))
 }
 
@@ -264,6 +265,3 @@ fn open_pty(size: Option<WinSize>) -> Result<(OwnedFd, OwnedFd)> {
     Ok((master, slave))
 }
 
-fn pidfd_open(pid: i32) -> Option<OwnedFd> {
-    rustix::process::pidfd_open(Pid::from_raw(pid)?, PidfdFlags::empty()).ok()
-}

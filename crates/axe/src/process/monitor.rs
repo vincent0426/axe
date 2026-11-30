@@ -4,7 +4,6 @@ use std::future::Future;
 use std::io;
 use std::os::fd::{AsFd, OwnedFd};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime};
 
 use tokio::io::unix::AsyncFd;
@@ -67,7 +66,6 @@ pub(super) async fn monitor(
         None => exited.await,
     }
     .expect("reaper outlives every child");
-    process.reaped.store(true, Ordering::Release);
     if !keep {
         // Now, while the leader's pid cannot yet name another group.
         process.kill_leftover_group();

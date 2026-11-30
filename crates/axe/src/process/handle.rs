@@ -16,7 +16,7 @@ use tokio::sync::{Mutex as AsyncMutex, watch};
 use super::{Command, Exit, ProcessId, Status, WinSize};
 use crate::error::{Error, IoContext, Result};
 use crate::output::{Delivery, OutputLog, Reader};
-use crate::reaper::{ExitStatus, Usage};
+use crate::reaper::{ExitStatus, Reaper, Usage};
 
 #[derive(Debug)]
 pub(super) enum Stdin {
@@ -55,9 +55,9 @@ pub struct Process {
     pub(super) pty: std::sync::Mutex<Option<Arc<AsyncFd<OwnedFd>>>>,
     pub(super) terminal: bool,
     pub(super) status: watch::Receiver<Status>,
-    /// Set as soon as the reaper collects the leader, while its output may
+    /// Set by the reaper when it collects the leader, while its output may
     /// still be draining. From then on its pid may name another process.
-    pub(super) reaped: AtomicBool,
+    pub(super) reaped: Arc<AtomicBool>,
     pub(crate) cgroup: Option<crate::cgroup::Cgroup>,
 }
 
@@ -226,38 +226,28 @@ impl Process {
         if self.reaped.load(Ordering::Acquire) || !matches!(self.status(), Status::Running) {
             return Ok(());
         }
+        let checked = |rc: i32| if rc == 0 { Ok(()) } else { Err(io::Error::last_os_error()) };
+        // SAFETY: plain kill syscalls on our own child and the group it leads.
+        let kill = |pid: i32| checked(unsafe { libc::kill(pid, signal) });
         let pidfd = self.pidfd.lock().unwrap_or_else(|e| e.into_inner());
-        // The pidfd names the leader even once its pid is free again; the
-        // raw pid is the fallback for kernels without pidfds.
-        let to_leader = |signal: i32| match pidfd.as_ref() {
-            Some(fd) => pidfd_send_signal(fd, signal),
-            // SAFETY: plain kill syscall on our own child.
-            None => unsafe { libc::kill(self.pid, signal) },
-        };
-        let rc = if target == SignalTarget::Leader {
-            to_leader(signal)
-        } else {
-            // The group id is the leader's pid: probe the leader first so a
-            // reaped leader's group id is never used.
-            match to_leader(0) {
-                // SAFETY: plain kill syscall on our own child's process group.
-                0 => match unsafe { libc::kill(-self.pid, signal) } {
-                    0 => 0,
-                    _ => to_leader(signal),
-                },
-                rc => rc,
+        // The pidfd names the leader even once its pid is free again. Raw
+        // pids, including the group id, are used only while the reaper is
+        // held off, so they cannot name a recycled process.
+        let sent = match (target, pidfd.as_ref()) {
+            (SignalTarget::Leader, Some(fd)) => checked(pidfd_send_signal(fd, signal)),
+            (SignalTarget::Leader, None) => self.unless_reaped(|| kill(self.pid)).unwrap_or(Ok(())),
+            // A leader that left its group has only itself to signal.
+            (SignalTarget::Group, _) => {
+                self.unless_reaped(|| kill(-self.pid).or_else(|_| kill(self.pid))).unwrap_or(Ok(()))
             }
         };
-        match rc {
-            0 => Ok(()),
-            _ => match io::Error::last_os_error() {
-                e if e.raw_os_error() == Some(libc::ESRCH) => Ok(()),
-                e if e.raw_os_error() == Some(libc::EINVAL) => {
-                    Err(Error::InvalidArgument(format!("invalid signal {signal}")))
-                }
-                e if e.raw_os_error() == Some(libc::EPERM) => Err(Error::PermissionDenied(e.to_string())),
-                e => Err(Error::io("send signal", e)),
-            },
+        match sent {
+            Err(e) if e.raw_os_error() == Some(libc::EINVAL) => {
+                Err(Error::InvalidArgument(format!("invalid signal {signal}")))
+            }
+            Err(e) if e.raw_os_error() == Some(libc::EPERM) => Err(Error::PermissionDenied(e.to_string())),
+            Err(e) if e.raw_os_error() != Some(libc::ESRCH) => Err(Error::io("send signal", e)),
+            _ => Ok(()),
         }
     }
 
@@ -271,17 +261,22 @@ impl Process {
         {
             return;
         }
-        if self.reaped.load(Ordering::Acquire) || !matches!(self.status(), Status::Running) {
+        let killed = self.unless_reaped(|| {
+            let mut tree = Vec::new();
+            collect_descendants(self.pid, &mut tree);
+            kill_group(self.pid);
+            for pid in tree {
+                kill_process(pid);
+            }
+            kill_process(self.pid);
+        });
+        if killed.is_none() {
             self.kill_leftover_group();
-            return;
         }
-        let mut tree = Vec::new();
-        collect_descendants(self.pid, &mut tree);
-        kill_group(self.pid);
-        for pid in tree {
-            kill_process(pid);
-        }
-        let _ = self.signal(libc::SIGKILL, SignalTarget::Leader);
+    }
+
+    fn unless_reaped<R>(&self, f: impl FnOnce() -> R) -> Option<R> {
+        Reaper::global().unless_reaped(&self.reaped, f)
     }
 
     /// Kills what an exited leader left in its process group. Call it right
