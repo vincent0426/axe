@@ -1,3 +1,31 @@
+/* Code colors: one palette for the site, no stock theme colors. */
+:root {
+  --shiki-foreground: #1f2328;
+  --shiki-background: #fafafa;
+  --shiki-token-keyword: #c2410c;
+  --shiki-token-function: #c2410c;
+  --shiki-token-string: #8a5a12;
+  --shiki-token-string-expression: #8a5a12;
+  --shiki-token-constant: #b4530a;
+  --shiki-token-parameter: #374151;
+  --shiki-token-punctuation: #6b7280;
+  --shiki-token-comment: #6b7280;
+  --shiki-token-link: #c2410c;
+}
+html.dark {
+  --shiki-foreground: #e7e2dd;
+  --shiki-background: #151112;
+  --shiki-token-keyword: #f0703a;
+  --shiki-token-function: #f0703a;
+  --shiki-token-string: #e3c29b;
+  --shiki-token-string-expression: #e3c29b;
+  --shiki-token-constant: #f2a77a;
+  --shiki-token-parameter: #d6d1cc;
+  --shiki-token-punctuation: #a8a29e;
+  --shiki-token-comment: #847a75;
+  --shiki-token-link: #f0703a;
+}
+
 /* Informational callouts in the brand color instead of stock blue and green. */
 [data-callout-type="tip"],
 [data-callout-type="note"],

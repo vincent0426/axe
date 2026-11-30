@@ -88,10 +88,7 @@
   },
   "styling": {
     "codeblocks": {
-      "theme": {
-        "light": "github-light-default",
-        "dark": "vesper"
-      }
+      "theme": "css-variables"
     }
   }
 }
