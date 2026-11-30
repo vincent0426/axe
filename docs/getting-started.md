@@ -38,21 +38,24 @@ It logs `cgroups unavailable; using process groups and rlimits`, which is expect
 
 ```sh
 curl localhost:8080/v1/health
-curl -X PUT --data-binary 'hello' localhost:8080/v1/files/notes/hello.txt   # upload
+curl -X PUT --data-binary 'hello' localhost:8080/v1/files/notes/hello.txt   # upload; 204 and no body on success
 curl localhost:8080/v1/files/notes/hello.txt                                # download
 curl localhost:8080/v1/files/notes                                          # list a directory
 curl 'localhost:8080/v1/files/notes/hello.txt?stat=true'                    # metadata
 curl -X DELETE localhost:8080/v1/files/notes/hello.txt
 ```
 
-Processes are on the gRPC port, 9090. axed serves gRPC reflection, so `grpcurl` needs no proto files:
+Processes are on the gRPC port, 9090. axed serves gRPC reflection, so `grpcurl` needs no proto files. Without `grpcurl` installed, run it from its image (`--network host` reaches the published port on Linux and Docker Desktop):
 
 ```sh
-grpcurl -plaintext -d '{"config": {"command": ["sh", "-c", "echo hi from $(pwd)"]}}' \
+docker run --rm --network host fullstorydev/grpcurl:v1.9.3 -plaintext \
+  -d '{"config": {"command": ["sh", "-c", "echo hi from $(pwd)"]}}' \
   localhost:9090 process.v1.ProcessService/Execute
 ```
 
-Output fields are base64, as gRPC's JSON mapping requires for bytes. To require a token, mount a file holding it and pass `--auth-token-file`; clients then send `Authorization: Bearer <token>`.
+It prints `{"stdout": "aGkgZnJvbSAvd29ya3NwYWNlCg=="}`: output fields are base64, as gRPC's JSON mapping requires for bytes, and fields equal to zero, such as an exit code of 0, are left out.
+
+The Agent Sandbox SDKs always find their sandbox through Kubernetes, so they need a cluster. `tests/run.sh kind` runs upstream's templates and the Go and TypeScript SDKs against this image on a local kind cluster. To require a token, mount a file holding it and pass `--auth-token-file`; clients then send `Authorization: Bearer <token>`.
 
 ### API at a glance
 
@@ -84,6 +87,8 @@ axectl() {
 }
 ```
 
+In a script or CI job with no terminal, use `-i` instead of `-it`.
+
 On Linux you can copy `axectl` out of the image (`docker cp`) and set `AXE_ADDR` and `AXE_TOKEN` yourself. `AXE_ADDR` is `host:port` for TCP, or `unix:///path` or `vsock://cid:port`. Port 8080 is the sandboxd-compatible REST API; `axectl` does not use it.
 
 Processes started with `run` keep running after the client exits:
@@ -92,10 +97,17 @@ Processes started with `run` keep running after the client exits:
 axectl run --name ticker -- sh -c 'while true; do date; sleep 1; done'
 axectl logs ticker            # everything retained so far
 axectl logs -f ticker         # then follow live; Ctrl-C stops following, not the process
-axectl ps                     # ids, names, status and bytes written
+axectl ps                     # ids, names, status, and bytes written in OUTPUT
 axectl kill ticker            # SIGTERM to the process group; --signal KILL to force
-axectl wait ticker            # exits with the process's exit code
+axectl wait ticker; echo $?   # 143: killed by signal 15 shows as 128 + 15
 axectl rm ticker              # forget a finished process
+```
+
+To pick up where you left off instead of replaying everything, note the OUTPUT byte count from `ps` and pass it back later:
+
+```sh
+axectl ps                             # OUTPUT 1180
+axectl logs --from 1180 -f ticker     # only what came after
 ```
 
 A name refers to the running process with that name, or after it exits, to the most recent one. Every command also takes the id that `run` prints.
@@ -103,11 +115,11 @@ A name refers to the running process with that name, or after it exits, to the m
 Interactive shells:
 
 ```sh
-axectl run -t -a -- bash      # a terminal; Ctrl-P Ctrl-Q detaches and leaves it running
-axectl attach -i <id>         # reattach
+axectl run -t -a --name shell -- bash   # a terminal; Ctrl-P Ctrl-Q detaches and leaves it running
+axectl attach -i shell                  # reattach with input
 ```
 
-Docker claims Ctrl-P Ctrl-Q for itself, which is why the `axectl` function above sets `--detach-keys`. Other commands:
+`-a` keeps stdin open; add `-i` to a detached `run` you mean to type into later. Docker claims Ctrl-P Ctrl-Q for itself, which is why the `axectl` function above sets `--detach-keys`. Run `axectl watch` in a second terminal to see a shell's file changes as they happen. Other commands:
 
 ```sh
 axectl exec -- ls -la         # attached run; stops if the client disconnects
@@ -117,7 +129,7 @@ axectl resumed                # after a snapshot restore: fix the clock and entr
 axectl info                   # daemon version, limits and capabilities
 ```
 
-`axectl` exits with the process's exit code where there is one, and with 125 when `axectl` itself fails. [configuration.md](configuration.md) lists every flag.
+`axectl` exits with the process's exit code where there is one, 130 when interrupted with Ctrl-C, and 125 when `axectl` itself fails. [configuration.md](configuration.md) lists every flag.
 
 ## Embed the engine
 

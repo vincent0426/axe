@@ -62,4 +62,4 @@ With `--agent-sandbox`, axed takes sandboxd's command line as Go parses it, sing
 | `resumed` | After a snapshot restore: send the host's time and fresh entropy. |
 | `info` | Daemon version, limits and capabilities. |
 
-`PROC` is an id, or a name: the running process with that name, or after it exits, the most recent one. `axectl` exits with the process's exit code where there is one, and with 125 when `axectl` itself fails. [Getting started](getting-started.md#run-the-daemon) shows a full session.
+`PROC` is an id, or a name: the running process with that name, or after it exits, the most recent one. `axectl` exits with the process's exit code where there is one (128 plus the signal number for a process killed by a signal), 130 when interrupted, and 125 when `axectl` itself fails. [Getting started](getting-started.md#run-the-daemon) shows a full session.
