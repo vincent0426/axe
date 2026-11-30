@@ -1,6 +1,5 @@
 //! `axe.v1.Files`.
 
-use std::io::{Seek, SeekFrom};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -144,18 +143,15 @@ impl pb::files_server::Files for Files {
     async fn read(&self, req: Request<pb::ReadRequest>) -> Result<Response<Self::ReadStream>, Status> {
         let req = req.into_inner();
         let path = req.path.clone();
-        let (mut file, entry) = match blocking(&self.daemon.root, move |r| r.open(&path)).await.map_err(status)? {
+        let (file, entry) = match blocking(&self.daemon.root, move |r| r.open(&path)).await.map_err(status)? {
             Opened::File(f, e) => (f, e),
             Opened::Directory(_) => return Err(Status::failed_precondition("path is a directory, not a file")),
         };
         let len = if req.length == 0 { entry.size.saturating_sub(req.offset) } else { req.length };
-        if req.offset > 0 {
-            file.seek(SeekFrom::Start(req.offset)).map_err(|e| Status::internal(format!("seek: {e}")))?;
-        }
         let head = futures::stream::once(async move {
             Ok(pb::FileChunk { chunk: Some(pb::file_chunk::Chunk::Info(info(entry))) })
         });
-        let data = fileio::chunks(file, len, CHUNK).map(|r| {
+        let data = fileio::read_at(Arc::new(file), req.offset, len, CHUNK).map(|r| {
             r.map(|b| pb::FileChunk { chunk: Some(pb::file_chunk::Chunk::Data(b)) })
                 .map_err(|e| Status::internal(format!("read: {e}")))
         });

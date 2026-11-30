@@ -201,7 +201,7 @@ impl pb::file_system_service_server::FileSystemService for FileSystemService {
         let Some(file) = opened else {
             return Ok(Response::new(async_stream(|_| async { Ok(()) })));
         };
-        let chunks = fileio::chunks(file, u64::MAX, CHUNK)
+        let chunks = fileio::read_at(Arc::new(file), 0, u64::MAX, CHUNK)
             .map(|r| r.map(|chunk| pb::ReadFileResponse { chunk }).map_err(|e| Status::internal(format!("read: {e}"))));
         Ok(Response::new(Box::pin(chunks)))
     }
