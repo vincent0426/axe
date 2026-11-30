@@ -1,0 +1,4 @@
+/* Code blocks: a subtle lift on the page background instead of the theme's own slab. */
+html.dark [data-component-part="code-block-root"] {
+  background-color: rgb(255 255 255 / 0.035) !important;
+}
