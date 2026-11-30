@@ -670,3 +670,36 @@ fn nonsense_configs_are_refused() {
     assert_eq!((c.default_retain_bytes, c.max_retain_bytes), (4 << 20, 4 << 20), "retention holds a chunk");
     assert_eq!(c.output_budget_bytes, 4 << 20, "the budget holds the raised maximum window");
 }
+
+#[tokio::test]
+async fn end_input_sends_a_terminal_eof_once_without_moving_the_stdin_offset() {
+    let sup = supervisor();
+    let mut cmd = Command::new(["cat"], slash());
+    cmd.stdio = Stdio::Pty(None);
+    let (p, reader) = sup.spawn(cmd, attached()).unwrap();
+    assert_eq!(p.write_stdin(b"hi\n", Some(0)).await.unwrap(), 3);
+    p.end_input().await.unwrap();
+    p.end_input().await.expect("ending input again does nothing");
+    assert_eq!(p.stdin_offset(), 3, "the end-of-file character is not input");
+    assert_eq!(p.write_stdin(b"hi\n", Some(0)).await.unwrap(), 3, "a retried write is still acknowledged");
+    assert!(matches!(p.write_stdin(b"more\n", None).await, Err(Error::FailedPrecondition(_))));
+    let exit = tokio::time::timeout(Duration::from_secs(10), p.wait()).await.expect("cat saw end of input");
+    assert_eq!(exit.status, ExitStatus::Exited(0));
+    let (out, _) = collect(reader.unwrap()).await;
+    assert!(String::from_utf8_lossy(&out).contains("hi"), "{out:?}");
+}
+
+#[tokio::test]
+async fn end_input_closes_a_stdin_pipe_and_is_idempotent() {
+    let sup = supervisor();
+    let mut cmd = Command::new(["cat"], slash());
+    cmd.stdio = Stdio::Pipes { stdin: true };
+    let (p, reader) = sup.spawn(cmd, attached()).unwrap();
+    p.write_stdin(b"abc", Some(0)).await.unwrap();
+    p.end_input().await.unwrap();
+    p.end_input().await.unwrap();
+    let (out, _) = collect(reader.unwrap()).await;
+    assert_eq!(out, b"abc");
+    assert_eq!(p.wait().await.status, ExitStatus::Exited(0));
+    p.end_input().await.expect("after the exit too");
+}

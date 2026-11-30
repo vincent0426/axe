@@ -194,6 +194,33 @@ impl Process {
         Ok(offset)
     }
 
+    /// Ends input. A pipe is closed. A terminal gets its end-of-file
+    /// character (`VEOF`, normally Ctrl-D), which ends input for a program
+    /// reading at the start of a line, and takes no stdin after it. The
+    /// character does not count toward the stdin offset, so retried writes
+    /// stay acknowledged. Ending input again, or after the process exited,
+    /// does nothing.
+    pub async fn end_input(&self) -> Result<()> {
+        let mut stdin = self.stdin.lock().await;
+        let eof = match &stdin.sink {
+            Some(Stdin::Pty(master)) => rustix::termios::tcgetattr(master.get_ref())
+                .map_or([0x04], |t| [t.special_codes[rustix::termios::SpecialCodeIndex::VEOF]]),
+            _ => [0],
+        };
+        if let Some(sink @ Stdin::Pty(_)) = stdin.sink.as_mut() {
+            let mut status = self.status.clone();
+            tokio::select! {
+                biased;
+                () = exited(&mut status) => {}
+                written = write_some(sink, &eof) => {
+                    written.context(|| "write end of input".into())?;
+                }
+            }
+        }
+        stdin.sink.take();
+        Ok(())
+    }
+
     /// Closes the stdin pipe. A terminal has no EOF to send: the caller
     /// writes Ctrl-D instead, so PTY processes are rejected.
     pub async fn close_stdin(&self) -> Result<()> {
