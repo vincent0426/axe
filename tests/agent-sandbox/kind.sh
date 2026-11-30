@@ -2,7 +2,8 @@
 # Runs upstream's sandboxd example templates (topology A: the runtime image;
 # topology B: the binary copied into node:22-slim) on a kind cluster that
 # already runs the agent-sandbox controller with extensions
-# (`EXTENSIONS=true make deploy-kind` in the upstream checkout). Each
+# (`EXTENSIONS=true make deploy-kind` in the upstream checkout, which must be
+# at the agent-sandbox commit pinned in tests/pins.sh). Each
 # template runs once with sandboxd's image and once with axed's, changing
 # only the image reference, and is driven by upstream's Go client example and
 # by sdk-e2e.ts through the TypeScript SDK.
@@ -10,6 +11,7 @@
 #   tests/run.sh kind <upstream checkout> <kind cluster> [sides...]
 # sides default to "sandboxd axed".
 set -euo pipefail
+shopt -s inherit_errexit
 [ $# -ge 2 ] || { echo "usage: tests/run.sh kind <upstream checkout> <kind cluster> [sides...]" >&2; exit 2; }
 here="$(cd "$(dirname "$0")" && pwd)"
 repo="$(cd "$here/../.." && pwd)"
@@ -17,6 +19,11 @@ upstream="$(cd "$1" && pwd)"
 cluster="$2"
 shift 2
 sides=("$@")
+# shellcheck source=tests/pins.sh
+. "$repo/tests/pins.sh"
+head="$(git -C "$upstream" rev-parse HEAD)"
+[ "$head" = "$AGENT_SANDBOX_COMMIT" ] || {
+  echo "$upstream is at $head, not the pinned $AGENT_SANDBOX_COMMIT (tests/pins.sh)" >&2; exit 1; }
 [ ${#sides[@]} -gt 0 ] || sides=(sandboxd axed)
 published=us-central1-docker.pkg.dev/k8s-staging-images/agent-sandbox/sandboxd:latest-main
 deploy="$upstream/examples/sandboxd-sandbox/deploy"
@@ -36,17 +43,18 @@ trap cleanup EXIT
 kind get kubeconfig --name "$cluster" > "$tmp/kubeconfig"
 export KUBECONFIG="$tmp/kubeconfig"
 
-image_for() {
+build_image() { # side; sets image
   case "$1" in
-    sandboxd) docker build -q -t kind.local/sandboxd:e2e -f "$upstream/packages/sandboxd/Dockerfile" "$upstream" >/dev/null
-              echo kind.local/sandboxd:e2e ;;
-    axed) docker build -q -t kind.local/axed:e2e "$repo" >/dev/null
-          echo kind.local/axed:e2e ;;
+    sandboxd) image=kind.local/sandboxd:e2e
+              docker build -q -t "$image" -f "$upstream/packages/sandboxd/Dockerfile" "$upstream" >/dev/null ;;
+    axed) image=kind.local/axed:e2e
+          docker build -q -t "$image" "$repo" >/dev/null ;;
     *) echo "unknown side $1" >&2; exit 2 ;;
   esac
 }
 
-[ -d "$sdk/dist" ] || (cd "$sdk" && npm ci --silent && npm run -s build)
+# Always rebuilt: a dist/ left from another checkout state would test the wrong SDK.
+(cd "$sdk" && rm -rf dist && npm ci --silent && npm run -s build)
 tsconfig="$tmp/tsconfig.json"
 cat >"$tsconfig" <<JSON
 { "compilerOptions": { "strict": true, "noEmit": true, "module": "nodenext", "target": "es2023", "skipLibCheck": true,
@@ -60,7 +68,7 @@ kind load docker-image --name "$cluster" node:22-slim >/dev/null
 
 failed=0
 for side in "${sides[@]}"; do
-  image="$(image_for "$side")"
+  build_image "$side"
   kind load docker-image --name "$cluster" "$image" >/dev/null
   for topology in a-runtime-image b-inject-binary; do
     log "$side $topology"

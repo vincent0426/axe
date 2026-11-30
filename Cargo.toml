@@ -41,3 +41,11 @@ lto = "thin"
 codegen-units = 1
 panic = "abort"
 strip = "symbols"
+
+# What the end-to-end suites run: release semantics (panic = "abort", as
+# shipped) with a faster build.
+[profile.e2e]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true

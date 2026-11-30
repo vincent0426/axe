@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Runs Agent Substrate's own guest API tests (agent-substrate/env, pinned)
-# against axed's ateenv adapter.
+# Runs Agent Substrate's own guest API tests (agent-substrate/env, pinned in
+# tests/pins.sh) against axed's ateenv adapter.
 #
 # The upstream test bodies are unchanged. Only their two setup helpers are
 # redirected: when AXE_BIN is set they start an axed with the root the test
@@ -8,23 +8,16 @@
 # Tests that configure server-side policy axed does not have (process
 # concurrency caps, log size caps, a default timeout) are skipped.
 #
-# Env: ENV_SRC (existing agent-substrate/env checkout), SKIP_BUILD=1,
-#      GO_IMAGE (default golang:1.27), AXE_CONFORMANCE_WORK (scratch dir for
-#      the patched export and go-test.log; default: mktemp -d).
+# Env: SKIP_BUILD=1, GO_IMAGE (default golang:1.27), AXE_CONFORMANCE_WORK
+#      (scratch dir for the patched export and go-test.log; default: mktemp -d).
 set -euo pipefail
-PINNED_COMMIT=28041b5a9b4a6bbcae3e09bf2a8e3bbbf2f7d1f2
-UPSTREAM_URL=https://github.com/agent-substrate/env.git
+shopt -s inherit_errexit
 here="$(cd "$(dirname "$0")" && pwd)"
 repo="$(cd "$here/../.." && pwd)"
+# shellcheck source=tests/lib/upstream.sh
+. "$repo/tests/lib/upstream.sh"
 work="${AXE_CONFORMANCE_WORK:-$(mktemp -d "${TMPDIR:-/tmp}/axe-substrate.XXXXXX")}"
-src="${ENV_SRC:-$repo/tests/.cache/env}"
-if [ ! -d "$src/.git" ]; then
-  git clone -q "$UPSTREAM_URL" "$src"
-fi
-commit=$(git -C "$src" rev-parse --verify -q "${PINNED_COMMIT:0:7}^{commit}" || true)
-[ -n "$commit" ] || git -C "$src" fetch -q origin
-mkdir -p "$work/env"
-git -C "$src" archive "${PINNED_COMMIT:0:7}" | tar -x -C "$work/env"
+export_pinned "$AGENT_SUBSTRATE_ENV_URL" "$AGENT_SUBSTRATE_ENV_COMMIT" "$work/env"
 
 for pkg in process filesystem; do
   sed "s/^package PACKAGE/package $pkg/" "$here/axe_dial_test.go" > "$work/env/guest/$pkg/axe_dial_test.go"
@@ -58,12 +51,13 @@ if '"os"' not in s:
 open(p, "w").write(s)
 PY
 
-[ "${SKIP_BUILD:-}" = 1 ] || "$repo/scripts/dev" cargo build -q -p axed
-if ! docker run --rm -v "$work/env:/env" -w /env -v axe-target:/t:ro \
+[ "${SKIP_BUILD:-}" = 1 ] || "$repo/scripts/dev" cargo build -q --locked --profile e2e -p axed
+if ! docker run --rm -v "$work/env:/env" -w /env -v "$("$repo/scripts/dev" --target-volume)":/t:ro \
   -v axe-conformance-gomod:/go/pkg/mod -v axe-conformance-gocache:/root/.cache/go-build \
-  -e AXE_BIN=/t/debug/axed "${GO_IMAGE:-golang:1.27}" \
+  -e AXE_BIN=/t/e2e/axed "${GO_IMAGE:-golang:1.27}" \
   go test -count=1 -v ./guest/process/ ./guest/filesystem/ \
     -skip 'TestConcurrencyLimiter|TestLogCapping|TestDefaultTimeoutKills' 2>&1 | tee "$work/go-test.log" | grep -E '^(--- |ok|FAIL|PASS)'; then
   echo "==> FAILED (log: $work/go-test.log)"; exit 1
 fi
+grep -qE '^--- PASS' "$work/go-test.log" || { echo "==> FAILED: no test passed (log: $work/go-test.log)"; exit 1; }
 echo "==> passed (log: $work/go-test.log)"

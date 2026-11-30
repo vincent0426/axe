@@ -1,23 +1,23 @@
 # shellcheck shell=bash
-# Sourced by run.sh and checkpoint.sh: the pinned gVisor release.
-gvisor_release="${GVISOR_RELEASE:-20261123.2}"
+# Sourced by run.sh and checkpoint.sh: the gVisor release pinned in
+# tests/pins.sh, or GVISOR_RELEASE.
+# shellcheck source=tests/lib/upstream.sh
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/upstream.sh"
+gvisor_release="${GVISOR_RELEASE:-$GVISOR_RELEASE_PINNED}"
 
 # Downloads the release bundle for an architecture, checks it against the
-# .sha512 gVisor publishes next to it, and unpacks it into dest.
+# pinned digest, and unpacks it into dest.
 fetch_gvisor() { # dest arch
-  local dest="$1" url="https://storage.googleapis.com/gvisor/releases/release/$gvisor_release/$2" tmp
+  local dest="$1" arch="$2" url digest tmp
   [ -x "$dest/runsc" ] && return
-  tmp="$(mktemp -d "${TMPDIR:-/tmp}/axe-gvisor.XXXXXX")"
-  curl -fsSL -o "$tmp/gvisor.tar.bz2" "$url/gvisor.tar.bz2"
-  curl -fsSL -o "$tmp/gvisor.tar.bz2.sha512" "$url/gvisor.tar.bz2.sha512"
-  if command -v sha512sum >/dev/null; then
-    (cd "$tmp" && sha512sum -c --quiet gvisor.tar.bz2.sha512)
-  else
-    (cd "$tmp" && shasum -a 512 -c --quiet gvisor.tar.bz2.sha512)
-  fi
+  url="https://storage.googleapis.com/gvisor/releases/release/$gvisor_release/$arch/gvisor.tar.bz2"
+  local pin="GVISOR_SHA512_$arch"
+  digest="$(pinned_digest "gVisor release" "$gvisor_release" "$GVISOR_RELEASE_PINNED" "${!pin:-}")"
+  mkdir -p "$(dirname "$dest")"
+  tmp="$(mktemp -d "$(dirname "$dest")/.gvisor.XXXXXX")"
+  fetch_verified "$url" "$tmp/gvisor.tar.bz2" "${digest:+sha512:$digest}"
   mkdir "$tmp/out"
   tar -xjf "$tmp/gvisor.tar.bz2" -C "$tmp/out"
-  mkdir -p "$(dirname "$dest")"
   rm -rf "$dest"
   mv "$tmp/out" "$dest"
   rm -rf "$tmp"
