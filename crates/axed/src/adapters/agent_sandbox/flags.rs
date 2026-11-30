@@ -4,7 +4,108 @@
 
 use std::ffi::OsString;
 use std::net::{IpAddr, Ipv4Addr, ToSocketAddrs};
+use std::sync::Arc;
 use std::time::Duration;
+
+use axe_proto::size;
+
+use super::Settings;
+use super::process::{ExecutionPolicy, Numbers};
+
+/// The flags only the Agent Sandbox protocol uses, flattened into axed's
+/// command line under sandboxd's names.
+#[derive(Debug, clap::Args)]
+#[command(next_help_heading = "Agent Sandbox (sandboxd)")]
+#[group(skip)]
+pub struct Args {
+    /// Port for the filesystem and runtime REST API. 0 lets the kernel pick.
+    #[arg(long, default_value_t = 8080)]
+    pub rest_port: u16,
+    /// Only environment variables with this prefix appear on /v1/metadata.
+    #[arg(long, default_value = "SANDBOX_")]
+    metadata_env_prefix: String,
+    /// Close REST connections that wait this long for a request, have
+    /// writes stuck this long, or stall an upload this long.
+    #[arg(long, default_value = "60s", value_parser = duration)]
+    http_idle_timeout: Duration,
+    /// Largest stdout/stderr chunk read from a process. 0 selects 64 KiB.
+    #[arg(long, value_name = "SIZE", default_value = "0", value_parser = size::parse_usize)]
+    stream_chunk_size: usize,
+    #[arg(long, default_value = "0s", value_parser = duration)]
+    execute_default_time_limit: Duration,
+    #[arg(long, default_value = "0s", value_parser = duration)]
+    execute_max_time_limit: Duration,
+    #[arg(long, value_name = "SIZE", default_value = "0", value_parser = size::parse)]
+    execute_default_stdout_limit_bytes: u64,
+    #[arg(long, value_name = "SIZE", default_value = "0", value_parser = size::parse)]
+    execute_max_stdout_limit_bytes: u64,
+    #[arg(long, value_name = "SIZE", default_value = "0", value_parser = size::parse)]
+    execute_default_stderr_limit_bytes: u64,
+    #[arg(long, value_name = "SIZE", default_value = "0", value_parser = size::parse)]
+    execute_max_stderr_limit_bytes: u64,
+    /// sandboxd's development logging: text output at debug level.
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true",
+          default_value_t = false, value_parser = clap::builder::BoolishValueParser::new())]
+    zap_devel: bool,
+    #[arg(long, value_enum)]
+    zap_encoder: Option<ZapEncoder>,
+    /// debug, info, warn, error, or a verbosity number (higher logs more).
+    #[arg(long, value_parser = zap_level)]
+    zap_log_level: Option<tracing::Level>,
+    /// Accepted for sandboxd compatibility; has no effect.
+    #[arg(long = "zap-stacktrace-level", hide = true, value_parser = ["debug", "info", "warn", "error", "dpanic", "panic", "fatal"])]
+    _zap_stacktrace_level: Option<String>,
+    /// Accepted for sandboxd compatibility; has no effect.
+    #[arg(long = "zap-time-encoding", hide = true, value_parser = ["epoch", "millis", "nano", "iso8601", "rfc3339", "rfc3339nano"])]
+    _zap_time_encoding: Option<String>,
+}
+
+impl Args {
+    /// The protocol's settings, confined to the lenient `root`.
+    pub fn settings(&self, root: Arc<axe::fs::Root>) -> Result<Settings, String> {
+        let nonzero = |d: Duration| (!d.is_zero()).then_some(d);
+        let policy = ExecutionPolicy {
+            default_time_limit: nonzero(self.execute_default_time_limit),
+            max_time_limit: nonzero(self.execute_max_time_limit),
+            default_stdout: self.execute_default_stdout_limit_bytes,
+            max_stdout: self.execute_max_stdout_limit_bytes,
+            default_stderr: self.execute_default_stderr_limit_bytes,
+            max_stderr: self.execute_max_stderr_limit_bytes,
+        };
+        policy.validate()?;
+        Ok(Settings {
+            root,
+            processes: Numbers::default(),
+            policy,
+            // sandboxd falls back to the default for an empty prefix.
+            metadata_env_prefix: match self.metadata_env_prefix.as_str() {
+                "" => "SANDBOX_".into(),
+                p => p.into(),
+            },
+            idle_timeout: self.idle_timeout(),
+        })
+    }
+
+    /// `--http-idle-timeout`, where 0 means no limit.
+    pub fn idle_timeout(&self) -> Option<Duration> {
+        (!self.http_idle_timeout.is_zero()).then_some(self.http_idle_timeout)
+    }
+
+    /// The largest read from a process's output.
+    pub fn chunk_size(&self) -> usize {
+        if self.stream_chunk_size == 0 { 64 << 10 } else { self.stream_chunk_size }
+    }
+
+    /// The log level the zap flags ask for, if any.
+    pub fn log_level(&self) -> Option<tracing::Level> {
+        self.zap_log_level.or(self.zap_devel.then_some(tracing::Level::DEBUG))
+    }
+
+    /// Whether the zap flags ask for text logs rather than JSON.
+    pub fn text_logs(&self) -> bool {
+        matches!((self.zap_encoder, self.zap_devel), (Some(ZapEncoder::Console), _) | (None, true))
+    }
+}
 
 /// Go accepts `-name` as well as `--name`. Rewrites single-dash long flags
 /// to the double-dash form clap expects, stopping at `--` like Go does.

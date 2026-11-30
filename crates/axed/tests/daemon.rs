@@ -100,8 +100,9 @@ async fn start_in(cgroup: Option<&TestCgroup>, extra: &[&str]) -> Daemon {
 /// The descriptor number axed finds its inherited gRPC socket at.
 const GRPC_FD: i32 = 3;
 
-/// Starts axed, optionally in `cgroup` and with a descriptor limit of `nofile`.
-async fn launch(cgroup: Option<&TestCgroup>, nofile: Option<u64>, extra: &[&str]) -> Daemon {
+/// Starts axed, optionally in `cgroup` and with descriptor limits `nofile`
+/// (soft, hard).
+async fn launch(cgroup: Option<&TestCgroup>, nofile: Option<(u64, u64)>, extra: &[&str]) -> Daemon {
     let root = tempfile::tempdir().unwrap();
     let socket = root.path().join("axed.sock");
     // The test binds the gRPC socket and hands it over (`fd://`), so
@@ -143,8 +144,8 @@ async fn launch(cgroup: Option<&TestCgroup>, nofile: Option<u64>, extra: &[&str]
             if !ok {
                 return Err(std::io::Error::last_os_error());
             }
-            if let Some(n) = nofile
-                && libc::setrlimit(libc::RLIMIT_NOFILE, &libc::rlimit { rlim_cur: n, rlim_max: n }) < 0
+            if let Some((soft, hard)) = nofile
+                && libc::setrlimit(libc::RLIMIT_NOFILE, &libc::rlimit { rlim_cur: soft, rlim_max: hard }) < 0
             {
                 return Err(std::io::Error::last_os_error());
             }
@@ -431,6 +432,27 @@ async fn native_working_directories_outside_the_root_are_refused() {
     assert_eq!(err.code(), tonic::Code::PermissionDenied, "{err:?}");
 }
 
+/// Only a working directory that is not a directory is reported as such;
+/// other resolution failures keep their own message.
+#[tokio::test]
+async fn working_directory_errors_say_what_went_wrong() {
+    let d = start(&[]).await;
+    let ws = d.root.path().join("ws");
+    std::fs::write(ws.join("file"), b"").unwrap();
+    std::os::unix::fs::symlink("loop", ws.join("loop")).unwrap();
+    let mut procs = ProcessesClient::new(d.channel.clone());
+    let mut start = async |cwd: &str| {
+        let spec = pb::Spec { cwd: cwd.into(), ..spec("pwd") };
+        procs.start(pb::StartRequest { spec: Some(spec), ..Default::default() }).await.unwrap_err()
+    };
+    let file = start("file").await;
+    assert_eq!(file.code(), tonic::Code::InvalidArgument, "{file:?}");
+    assert_eq!(file.message(), "cwd is not a directory: file");
+    let looped = start("loop").await;
+    assert_eq!(looped.code(), tonic::Code::InvalidArgument, "{looped:?}");
+    assert!(looped.message().contains("symbolic links"), "{looped:?}");
+}
+
 async fn exec_with_escaped_child_leaves_nothing(cgroup: Option<&TestCgroup>) {
     let d = start_in(cgroup, &[]).await;
     let mut procs = ProcessesClient::new(d.channel.clone());
@@ -467,7 +489,7 @@ async fn exec_kills_children_that_outlive_the_leader_in_a_cgroup() {
 
 #[tokio::test]
 async fn execute_output_is_capped_by_the_daemon_whatever_the_client_asks() {
-    let d = start(&["--max-retain", "1MiB", "--output-budget", "4MiB"]).await;
+    let d = start(&["--capture-budget", "4MiB"]).await;
     let mut process = ProcessServiceClient::new(d.channel.clone()).max_decoding_message_size(usize::MAX);
     let r = process
         .execute_with_limits(ppb::ExecuteWithLimitsRequest {
@@ -648,8 +670,10 @@ async fn each_listener_applies_its_own_auth() {
     assert_eq!(info.into_inner().instance_id.len(), 32);
 }
 
+/// Serves over vsock, but an `auth=none` listener trusts only the host: a
+/// connection from inside the guest, over the loopback CID, is refused.
 #[tokio::test]
-async fn serves_over_vsock() {
+async fn serves_over_vsock_and_trusts_only_the_host_without_auth() {
     // SAFETY: probing for AF_VSOCK support; the fd is closed right away.
     let probe = unsafe { libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM, 0) };
     if probe < 0 {
@@ -657,14 +681,19 @@ async fn serves_over_vsock() {
         return;
     }
     unsafe { libc::close(probe) };
-    let port = 20000 + (std::process::id() % 10000);
-    let _d = start(&[&format!("--listen=vsock://any:{port}?auth=none")]).await;
-    let channel = Endpoint::from_static("http://axed")
-        .connect_with_connector(tower::service_fn(move |_| async move { vsock_connect(1, port).map(TokioIo::new) }))
-        .await
-        .expect("connect over vsock loopback");
-    let health = SystemClient::new(channel).health(pb::HealthRequest {}).await.unwrap().into_inner();
-    assert!(health.ready);
+    let port = 20000 + 2 * (std::process::id() % 5000);
+    let open = port + 1;
+    let _d = start(&[&format!("--listen=vsock://any:{port}"), &format!("--listen=vsock://any:{open}?auth=none")]).await;
+    let health = async |port: u32| -> Result<bool, String> {
+        let channel = Endpoint::from_static("http://axed")
+            .connect_with_connector(tower::service_fn(move |_| async move { vsock_connect(1, port).map(TokioIo::new) }))
+            .await
+            .map_err(|e| e.to_string())?;
+        let health = SystemClient::new(channel).health(pb::HealthRequest {}).await.map_err(|e| e.to_string())?;
+        Ok(health.into_inner().ready)
+    };
+    assert_eq!(health(port).await, Ok(true));
+    health(open).await.expect_err("a local peer reached an auth=none vsock listener");
 }
 
 fn vsock_connect(cid: u32, port: u32) -> std::io::Result<tokio::net::UnixStream> {
@@ -688,25 +717,51 @@ fn vsock_connect(cid: u32, port: u32) -> std::io::Result<tokio::net::UnixStream>
     }
 }
 
-/// Downloads go out with sendfile behind placeholder body chunks; every
-/// response on a reused connection must still carry the file's own bytes.
+/// Downloads go out with sendfile behind placeholder body chunks of up to
+/// 1 MiB; every response on a reused connection, pipelined, must still carry
+/// the file's own bytes, whatever the size against that chunk.
 #[tokio::test]
 async fn file_downloads_on_one_connection_carry_the_file_bytes() {
     use std::io::{BufRead, BufReader, Read, Write};
+    const CHUNK: usize = 1 << 20;
     let d = start(&[]).await;
     let ws = d.root.path().join("ws");
-    let data: Vec<u8> = (0..3_145_731u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
-    std::fs::write(ws.join("f"), &data).unwrap();
+    let pattern =
+        |n: usize| -> Vec<u8> { (0..n as u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect() };
+    let sizes = [0, 1, CHUNK - 1, CHUNK, CHUNK + 1, 3 * CHUNK + 3];
+    for n in sizes {
+        std::fs::write(ws.join(n.to_string()), pattern(n)).unwrap();
+    }
+    // (method, file, range header, expected body)
+    let mut wants: Vec<(&str, usize, String, Vec<u8>)> = Vec::new();
+    for n in sizes {
+        wants.push(("HEAD", n, String::new(), Vec::new()));
+        wants.push(("GET", n, String::new(), pattern(n)));
+    }
+    let big = 3 * CHUNK + 3;
+    wants.push((
+        "GET",
+        big,
+        format!("bytes={}-{}", CHUNK - 1, 2 * CHUNK),
+        pattern(big)[CHUNK - 1..=2 * CHUNK].to_vec(),
+    ));
+    wants.push(("GET", big, "bytes=-1".into(), pattern(big)[big - 1..].to_vec()));
     let port = d.rest_port;
 
+    let reqs: String = wants
+        .iter()
+        .map(|(method, n, range, _)| {
+            let range = if range.is_empty() { String::new() } else { format!("Range: {range}\r\n") };
+            format!("{method} /v1/files/{n} HTTP/1.1\r\nHost: axed\r\n{range}\r\n")
+        })
+        .collect();
+    let heads: Vec<bool> = wants.iter().map(|w| w.0 == "HEAD").collect();
     let got = tokio::task::spawn_blocking(move || {
         let mut tcp = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
-        let req = |method: &str, extra: &str| format!("{method} /v1/files/f HTTP/1.1\r\nHost: axed\r\n{extra}\r\n");
-        let reqs = [req("HEAD", ""), req("GET", ""), req("GET", "Range: bytes=1000000-2100000\r\n")].concat();
         tcp.write_all(reqs.as_bytes()).unwrap();
         let mut r = BufReader::new(tcp);
         let mut bodies = Vec::new();
-        for head_only in [true, false, false] {
+        for head_only in heads {
             let mut len = 0;
             loop {
                 let mut line = String::new();
@@ -726,9 +781,9 @@ async fn file_downloads_on_one_connection_carry_the_file_bytes() {
     })
     .await
     .unwrap();
-    assert!(got[0].is_empty());
-    assert!(got[1] == data, "full download differs from the file");
-    assert!(got[2] == data[1_000_000..=2_100_000], "range download differs from the file");
+    for ((method, n, range, want), got) in wants.iter().zip(got) {
+        assert!(got == *want, "{method} of {n} bytes {range}: {} bytes differ from the file", got.len());
+    }
 }
 
 /// The test hands axed its gRPC socket as `fd://`; a supervised process
@@ -892,7 +947,7 @@ async fn rest_paths_stay_inside_the_root() {
 /// holding all of its slots must not lock out the Unix socket.
 #[tokio::test]
 async fn one_listener_cannot_take_another_listeners_connection_slots() {
-    let d = launch(None, Some(64), &[]).await;
+    let d = launch(None, Some((64, 64)), &[]).await;
     let addr = d.grpc_addr;
     let pid = d.child.id();
     let fds = || std::fs::read_dir(format!("/proc/{pid}/fd")).unwrap().count();
@@ -956,4 +1011,238 @@ async fn grpc_clients_that_never_finish_the_handshake_are_dropped() {
     .await
     .unwrap();
     assert!(closed < Duration::from_secs(20), "closed after {closed:?}");
+}
+
+const CAP_SYS_ADMIN: u32 = 21;
+
+/// Whether this process, and so the daemon it starts, has `cap`.
+fn has_capability(cap: u32) -> bool {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let eff = status.lines().find_map(|l| l.strip_prefix("CapEff:")).unwrap();
+    u64::from_str_radix(eff.trim(), 16).unwrap() & (1 << cap) != 0
+}
+
+/// A Configure that fails changes nothing, and entropy the kernel refuses
+/// does not fail it, so retrying never counts a resume twice.
+#[tokio::test]
+async fn configure_checks_everything_before_recording_the_resume() {
+    let d = start(&[]).await;
+    let mut system = SystemClient::new(d.channel.clone());
+    let before_1970 = pb::ConfigureRequest {
+        wall_time: Some(prost_types::Timestamp { seconds: -1, nanos: 0 }),
+        entropy: vec![7; 64].into(),
+        resumed: true,
+    };
+    let err = system.configure(before_1970).await.unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument, "{err:?}");
+    assert_eq!(system.info(pb::InfoRequest {}).await.unwrap().into_inner().generation, 0);
+
+    let with_entropy = pb::ConfigureRequest { wall_time: None, entropy: vec![7; 64].into(), resumed: true };
+    let r = system.configure(with_entropy).await.expect("entropy is best effort").into_inner();
+    assert_eq!(r.generation, 1);
+    assert_eq!(r.entropy_added, has_capability(CAP_SYS_ADMIN));
+}
+
+#[tokio::test]
+async fn negative_freeze_timeouts_are_refused() {
+    let d = start(&[]).await;
+    let req = pb::FreezeRequest { frozen: true, timeout: Some(prost_types::Duration { seconds: -1, nanos: 0 }) };
+    let err = SystemClient::new(d.channel.clone()).freeze(req).await.unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument, "{err:?}");
+}
+
+#[tokio::test]
+async fn negative_substrate_timeouts_are_refused() {
+    use axe_proto::ateenv::v1alpha as apb;
+    let d = start(&["--agent-substrate"]).await;
+    let mut procs = apb::process_service_client::ProcessServiceClient::new(d.channel.clone());
+    let err = procs
+        .start_process(apb::StartProcessRequest {
+            command: vec!["true".into()],
+            timeout: Some(prost_types::Duration { seconds: -1, nanos: 0 }),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument, "{err:?}");
+}
+
+/// Writes HTTP/2's preface and an empty SETTINGS frame, then sends nothing
+/// but PINGs until the server closes the connection. Returns how long that
+/// took, or `None` if it stayed open for 15 seconds.
+fn ping_until_closed(mut conn: impl std::io::Read + std::io::Write) -> Option<Duration> {
+    let settings = [0u8, 0, 0, 4, 0, 0, 0, 0, 0];
+    let ping = [0u8, 0, 8, 6, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8];
+    conn.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n").unwrap();
+    conn.write_all(&settings).unwrap();
+    let started = Instant::now();
+    let mut buf = [0; 1024];
+    while started.elapsed() < Duration::from_secs(15) {
+        if conn.write_all(&ping).is_err() {
+            return Some(started.elapsed());
+        }
+        match conn.read(&mut buf) {
+            Ok(0) => return Some(started.elapsed()),
+            Ok(_) => {}
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+            Err(_) => return Some(started.elapsed()),
+        }
+    }
+    None
+}
+
+/// An HTTP/2 connection with no call open is closed after the idle timeout,
+/// even though the client keeps answering and sending keepalive pings.
+#[tokio::test]
+async fn idle_grpc_connections_are_closed_despite_pings() {
+    let d = start(&["--grpc-idle-timeout", "1s"]).await;
+    let socket = d.socket.clone();
+    let closed = tokio::task::spawn_blocking(move || {
+        let s = std::os::unix::net::UnixStream::connect(socket).unwrap();
+        s.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+        ping_until_closed(s)
+    })
+    .await
+    .unwrap()
+    .expect("the idle connection stayed open");
+    assert!(closed >= Duration::from_millis(900), "closed after {closed:?}");
+}
+
+#[tokio::test]
+async fn idle_rest_http2_connections_are_closed() {
+    let d = start(&["--http-idle-timeout", "1s"]).await;
+    let port = d.rest_port;
+    let closed = tokio::task::spawn_blocking(move || {
+        let s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+        ping_until_closed(s)
+    })
+    .await
+    .unwrap();
+    assert!(closed.is_some(), "the idle connection stayed open");
+}
+
+/// A call that stays quiet longer than the idle timeout keeps its
+/// connection.
+#[tokio::test]
+async fn quiet_grpc_calls_outlast_the_idle_timeout() {
+    let d = start(&["--grpc-idle-timeout", "300ms"]).await;
+    let mut procs = ProcessesClient::new(d.channel.clone());
+    let run = pb::RunRequest {
+        start: Some(pb::StartRequest { spec: Some(spec("sleep 1.5; echo done")), ..Default::default() }),
+        detach: false,
+    };
+    let mut stream = procs.run(run).await.unwrap().into_inner();
+    let (mut out, mut exited) = (Vec::new(), false);
+    while let Some(ev) = stream.next().await {
+        let ev = ev.expect("the stream was cut");
+        if let Some((_, data)) = output(&ev) {
+            out.extend(data);
+        }
+        exited |= matches!(ev.event, Some(pb::process_event::Event::Exited(_)));
+    }
+    assert_eq!(out, b"done\n");
+    assert!(exited);
+}
+
+/// A multipart upload that stops mid-part gets its error, and the
+/// connection is closed rather than left waiting for the rest.
+#[tokio::test]
+async fn stalled_multipart_uploads_close_their_connection() {
+    use std::io::{Read, Write};
+    let d = start(&["--http-idle-timeout", "1s"]).await;
+    let port = d.rest_port;
+    let (reply, took) = tokio::task::spawn_blocking(move || {
+        let mut tcp = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let part = "--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"f\"\r\n\r\nsome bytes";
+        let head = format!(
+            "PUT /v1/files/up HTTP/1.1\r\nHost: axed\r\nContent-Type: multipart/form-data; boundary=b\r\nContent-Length: 100000\r\n\r\n{part}"
+        );
+        tcp.write_all(head.as_bytes()).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+        let started = Instant::now();
+        let mut reply = Vec::new();
+        let _ = tcp.read_to_end(&mut reply);
+        (String::from_utf8_lossy(&reply).into_owned(), started.elapsed())
+    })
+    .await
+    .unwrap();
+    assert!(reply.starts_with("HTTP/1.1 400"), "{reply}");
+    assert!(took < Duration::from_secs(6), "closed after {took:?}");
+    assert!(!d.root.path().join("ws/up").exists());
+}
+
+/// sandboxd caps only recursive listings; a flat one lists everything.
+#[tokio::test]
+async fn flat_listings_are_not_capped() {
+    let d = start(&[]).await;
+    let dir = d.root.path().join("ws/big");
+    std::fs::create_dir_all(&dir).unwrap();
+    for i in 0..10_001 {
+        std::fs::write(dir.join(i.to_string()), b"").unwrap();
+    }
+    let reply = http(d.rest_port, "GET /v1/files/big HTTP/1.1\r\n\r\n").await;
+    assert!(reply.starts_with("HTTP/1.1 200"), "{}", &reply[..reply.len().min(300)]);
+    let body = &reply[reply.find("\r\n\r\n").unwrap() + 4..];
+    let listing: serde_json::Value = serde_json::from_str(body).unwrap();
+    assert_eq!(listing["entries"].as_array().unwrap().len(), 10_001);
+    let recursive = http(d.rest_port, "GET /v1/files/big?recursive=true HTTP/1.1\r\n\r\n").await;
+    assert!(recursive.starts_with("HTTP/1.1 400"), "{}", &recursive[..recursive.len().min(300)]);
+}
+
+/// A Unix listener without auth is the channel's trust boundary, so only
+/// its owner may connect.
+#[tokio::test]
+async fn unauthenticated_unix_sockets_are_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = start(&[]).await;
+    let mode = std::fs::metadata(&d.socket).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600, "socket mode {mode:o}");
+}
+
+/// A second daemon pointed at a live daemon's socket must fail instead of
+/// unlinking it and taking it over.
+#[tokio::test]
+async fn a_live_unix_socket_is_not_taken_over() {
+    let d = start(&[]).await;
+    let root = tempfile::tempdir().unwrap();
+    let mut second = std::process::Command::new(env!("CARGO_BIN_EXE_axed"))
+        .args(["--cgroups=off", "--agent-sandbox=false"])
+        .arg(format!("--listen=unix://{}", d.socket.display()))
+        .arg("--root-dir")
+        .arg(root.path())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut status = None;
+    for _ in 0..250 {
+        status = second.try_wait().unwrap();
+        if status.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let _ = second.kill();
+    let _ = second.wait();
+    assert_eq!(status.and_then(|s| s.code()), Some(1), "the second daemon did not refuse the live socket");
+
+    let path = d.socket.clone();
+    let unix = Endpoint::from_static("http://axed")
+        .connect_with_connector(tower::service_fn(move |_| {
+            let path = path.clone();
+            async move { tokio::net::UnixStream::connect(path).await.map(TokioIo::new) }
+        }))
+        .await
+        .expect("the first daemon's socket is gone");
+    assert!(SystemClient::new(unix).health(pb::HealthRequest {}).await.unwrap().into_inner().ready);
+}
+
+/// Like Go, axed raises its soft descriptor limit to the hard limit.
+#[tokio::test]
+async fn the_open_file_limit_is_raised_to_its_maximum() {
+    let d = launch(None, Some((256, 1024)), &[]).await;
+    let limits = std::fs::read_to_string(format!("/proc/{}/limits", d.child.id())).unwrap();
+    let line = limits.lines().find(|l| l.starts_with("Max open files")).unwrap();
+    let fields: Vec<&str> = line.split_whitespace().collect();
+    assert_eq!(fields[3..5], ["1024", "1024"], "{line}");
 }

@@ -37,8 +37,9 @@ impl WatchSlots {
             Status::resource_exhausted(format!("too many concurrent file watches (limit {})", self.limit))
         })?;
         // Covering a large tree takes a while; keep it off the async workers.
-        let watcher = crate::fileio::blocking(root, move |r| Watcher::new(r, &path, recursive)).await.map_err(error)?;
-        Ok((watcher, slot))
+        // The slot travels with the watcher, so a caller that gives up while
+        // the watch is being set up still frees it only when the watcher goes.
+        crate::fileio::blocking(root, move |r| Ok((Watcher::new(r, &path, recursive)?, slot))).await.map_err(error)
     }
 }
 
@@ -76,4 +77,43 @@ pub fn stream<T: Send + 'static>(
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use super::*;
+
+    fn inotify_instances() -> usize {
+        let fds = std::fs::read_dir("/proc/self/fd").unwrap().flatten();
+        fds.filter(|e| std::fs::read_link(e.path()).is_ok_and(|l| l.as_os_str() == "anon_inode:inotify")).count()
+    }
+
+    /// A caller that gives up while a watch is being set up must not free
+    /// the slot before the inotify instance is gone.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cancelled_watches_keep_their_slot_until_the_watcher_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..3000 {
+            std::fs::create_dir(dir.path().join(i.to_string())).unwrap();
+        }
+        let root = Arc::new(Root::new(dir.path()).unwrap());
+        let slots = WatchSlots::new(1);
+        let before = inotify_instances();
+        let open = slots.open(&root, ".".into(), true, crate::errors::status);
+        assert!(tokio::time::timeout(Duration::ZERO, open).await.is_err(), "the watch was set up at once");
+        let (deadline, mut seen) = (Instant::now() + Duration::from_secs(10), false);
+        loop {
+            let live = inotify_instances().saturating_sub(before);
+            let held = 1 - slots.slots.available_permits();
+            assert!(live <= held, "{live} inotify instances but {held} slots taken");
+            seen |= live > 0;
+            if seen && live == 0 || Instant::now() > deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(seen, "the cancelled watch never created its watcher");
+    }
 }

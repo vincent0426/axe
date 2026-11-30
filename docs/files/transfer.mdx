@@ -91,7 +91,7 @@ curl -X PUT --data-binary 'more' 'localhost:8080/v1/files/notes/log.txt?append=t
     curl -H 'Range: bytes=1-3' localhost:8080/v1/files/notes/hello.txt
     ```
 
-    `GET` honors a single `Range` and the `If-Modified-Since`, `If-Unmodified-Since` and `If-Range` headers. A multi-range request gets the full file.
+    `GET` honors `Range` (several ranges come back as `multipart/byteranges`) and the conditional headers, as Go's `http.ServeContent` does.
   </Tab>
 </Tabs>
 

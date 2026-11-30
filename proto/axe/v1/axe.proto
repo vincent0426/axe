@@ -294,9 +294,10 @@ service Files {
   // its bytes.
   rpc Read(ReadRequest) returns (stream FileChunk);
 
-  // Write takes a header, data chunks, and a final commit. The file appears
-  // at its path only on commit; a stream that ends without one, for any
-  // reason, leaves nothing behind.
+  // Write takes a header, data chunks, and a final commit. With REPLACE or
+  // CREATE_ONLY the file appears at its path only on commit, and a stream
+  // that ends without one, for any reason, leaves nothing behind. APPEND
+  // writes in place: bytes appended before the stream ended stay in the file.
   rpc Write(stream WriteChunk) returns (FileInfo);
 
   // Watch streams changes under a directory. The first event is Started,
@@ -444,7 +445,10 @@ service System {
   // Configure applies host-provided state at bind or after a resume: the
   // wall clock (stepped when it is off by more than 50 ms) and entropy for
   // the kernel pool. Setting resumed records a resume the clocks did not
-  // reveal.
+  // reveal. The request is validated before anything changes, and the
+  // resume is recorded only once the clock is set, so a failed request
+  // does not count as a resume. Entropy is best effort: entropy_added
+  // reports whether the kernel took it.
   rpc Configure(ConfigureRequest) returns (ConfigureResponse);
 
   // Freeze stops (or resumes) every running process tree through its
@@ -491,12 +495,16 @@ message ConfigureResponse {
   // How far the wall clock was stepped (positive: forward).
   google.protobuf.Duration clock_correction = 1;
   uint64 generation = 2;
+  // Whether the request's entropy reached the kernel pool. False without
+  // entropy, or when axed lacks CAP_SYS_ADMIN.
+  bool entropy_added = 3;
 }
 
 message FreezeRequest {
   // True freezes, false thaws.
   bool frozen = 1;
-  // How long to wait for every tree to change state. 0 means 5 seconds.
+  // How long to wait for every tree to change state. 0 means 5 seconds;
+  // negative is INVALID_ARGUMENT.
   google.protobuf.Duration timeout = 2;
 }
 

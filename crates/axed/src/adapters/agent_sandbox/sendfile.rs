@@ -75,7 +75,7 @@ impl Listener {
         drop(tcp.set_nodelay(true));
         let regions = Regions::default();
         let conn = Conn { tcp, regions: regions.clone() };
-        (Guarded::new(conn, slot, Timeout::Http(self.idle)), regions)
+        (Guarded::new(conn, slot, Timeout::Http(self.idle), self.idle), regions)
     }
 }
 

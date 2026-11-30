@@ -172,7 +172,7 @@ Runs a command to completion and returns its output. axed kills the process tree
 | `stdout_truncated`, `stderr_truncated` | bool | Output past the limit was dropped. |
 | `elapsed` | Duration | Wall time from start to exit. |
 
-All concurrent unary executions share a buffer budget the size of `--output-budget`. When it is exhausted, axed drops further output and marks it truncated instead of waiting.
+All concurrent unary executions share a buffer budget, `--capture-budget`. When it is exhausted, further output is dropped and marked truncated instead of waiting.
 
 ### Attach
 
@@ -495,14 +495,17 @@ Applies host-provided state when a sandbox is bound or after a resume. Call it a
 
 | Field | Type | Meaning |
 | --- | --- | --- |
-| `wall_time` | Timestamp | The host's current time. axed steps the guest's wall clock when it is off by more than 50 ms. Needs `CAP_SYS_TIME`. A time before 1970 or out of range fails with `INVALID_ARGUMENT`. |
-| `entropy` | bytes | Credited to the kernel entropy pool, so clones of one snapshot stop sharing random state. Needs `CAP_SYS_ADMIN`. |
-| `resumed` | bool | Record a resume the clocks did not reveal. Increments the generation. axed records it before it applies the clock and entropy, so it counts even if one of them fails. |
+| `wall_time` | Timestamp | The host's current time. The guest's wall clock is stepped when it is off by more than 50 ms. Needs `CAP_SYS_TIME`. A time before 1970 or out of range fails with `INVALID_ARGUMENT`. |
+| `entropy` | bytes | Credited to the kernel entropy pool, so clones of one snapshot stop sharing random state. Needs `CAP_SYS_ADMIN`. Best effort: without the capability the bytes are dropped and the call still succeeds. |
+| `resumed` | bool | Record a resume the clocks did not reveal. Increments the generation. It is recorded last, after the clock is stepped, so a call that fails does not count as a resume. |
+
+The whole request is checked before anything changes.
 
 | Response field | Type | Meaning |
 | --- | --- | --- |
 | `clock_correction` | Duration | How far axed stepped the wall clock, positive for forward. Unset when axed did not step it. |
 | `generation` | uint64 | The generation after this call. |
+| `entropy_added` | bool | Whether the entropy reached the kernel pool. False when none was sent or axed lacks `CAP_SYS_ADMIN`. |
 
 ### Freeze
 
@@ -515,7 +518,7 @@ Freezes or thaws every running process tree through its cgroup, as a quiesce poi
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `frozen` | bool | `true` freezes, `false` thaws. |
-| `timeout` | Duration | How long to wait for every tree to change state. `0` means 5 seconds. |
+| `timeout` | Duration | How long to wait for every tree to change state. `0` means 5 seconds. A negative timeout fails with `INVALID_ARGUMENT`. |
 
 | Response field | Type | Meaning |
 | --- | --- | --- |

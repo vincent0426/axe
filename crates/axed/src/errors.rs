@@ -57,6 +57,17 @@ fn classify(e: &Error) -> Class {
     }
 }
 
+/// Whether resolving a directory failed because the path is not one: the
+/// engine reports that as `InvalidArgument` when it sees the file type, or
+/// as `Conflict` when the open finds a file swapped in.
+pub fn is_not_a_directory(e: &Error) -> bool {
+    match e {
+        Error::InvalidArgument(m) => m.starts_with("not a directory"),
+        Error::Conflict(m) => m.ends_with("not a directory"),
+        _ => false,
+    }
+}
+
 pub fn status(e: Error) -> tonic::Status {
     tonic::Status::new(classify(&e).code, e.to_string())
 }

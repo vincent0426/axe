@@ -13,7 +13,6 @@ mod exec;
 mod fileio;
 mod listen;
 mod native;
-mod size;
 mod timefmt;
 mod watching;
 
@@ -29,6 +28,7 @@ use axe_proto::axe::v1::files_server::FilesServer;
 use axe_proto::axe::v1::processes_server::ProcessesServer;
 use axe_proto::axe::v1::system_server::SystemServer;
 use axe_proto::process::v1::process_service_server::ProcessServiceServer;
+use axe_proto::size;
 use axe_proto::watcher::v1::file_watcher_service_server::FileWatcherServiceServer;
 use clap::Parser;
 use tokio::net::TcpListener;
@@ -80,37 +80,16 @@ struct Args {
     /// Port of the default gRPC listener.
     #[arg(long, default_value_t = 9090, value_parser = clap::value_parser!(u16).range(1..))]
     grpc_port: u16,
-    /// Port for the filesystem and runtime REST API. 0 lets the kernel pick.
-    #[arg(long, default_value_t = 8080)]
-    rest_port: u16,
+    /// Close gRPC connections that have no call open and receive nothing
+    /// but keepalive pings for this long. 0 for no limit.
+    #[arg(long, default_value = "5m", value_parser = flags::duration)]
+    grpc_idle_timeout: Duration,
     /// Directory file operations and working directories are confined to.
     #[arg(long, default_value = "/workspace")]
     root_dir: PathBuf,
-    /// Only environment variables with this prefix appear on /v1/metadata.
-    #[arg(long, default_value = "SANDBOX_")]
-    metadata_env_prefix: String,
     /// Bound on graceful shutdown.
     #[arg(long, default_value = "10s", value_parser = flags::duration)]
     shutdown_timeout: Duration,
-    /// Close REST connections that wait this long for a request, have
-    /// writes stuck this long, or stall an upload this long.
-    #[arg(long, default_value = "60s", value_parser = flags::duration)]
-    http_idle_timeout: Duration,
-    /// Largest stdout/stderr chunk read from a process. 0 selects 64 KiB.
-    #[arg(long, value_name = "SIZE", default_value = "0", value_parser = size::parse_usize)]
-    stream_chunk_size: usize,
-    #[arg(long, default_value = "0s", value_parser = flags::duration)]
-    execute_default_time_limit: Duration,
-    #[arg(long, default_value = "0s", value_parser = flags::duration)]
-    execute_max_time_limit: Duration,
-    #[arg(long, value_name = "SIZE", default_value = "0", value_parser = size::parse)]
-    execute_default_stdout_limit_bytes: u64,
-    #[arg(long, value_name = "SIZE", default_value = "0", value_parser = size::parse)]
-    execute_max_stdout_limit_bytes: u64,
-    #[arg(long, value_name = "SIZE", default_value = "0", value_parser = size::parse)]
-    execute_default_stderr_limit_bytes: u64,
-    #[arg(long, value_name = "SIZE", default_value = "0", value_parser = size::parse)]
-    execute_max_stderr_limit_bytes: u64,
     /// Hex SHA-256 of the bearer token required on every call except
     /// GET /v1/health.
     #[arg(long, conflicts_with = "auth_token_file")]
@@ -130,9 +109,13 @@ struct Args {
     /// Finished detached processes kept for reattach.
     #[arg(long, default_value_t = 256)]
     max_finished: usize,
-    /// Ceiling on output kept across all processes.
+    /// Ceiling on output retention reserved across all processes.
     #[arg(long, value_name = "SIZE", default_value = "256MiB", value_parser = size::parse_usize)]
     output_budget: usize,
+    /// Ceiling on output buffered by all unary executions at once, on top
+    /// of --output-budget.
+    #[arg(long, value_name = "SIZE", default_value = "256MiB", value_parser = size::parse_usize)]
+    capture_budget: usize,
     /// Most processes tracked at once, running or finished.
     #[arg(long, default_value_t = 1024)]
     max_processes: usize,
@@ -140,21 +123,8 @@ struct Args {
     /// --zap-encoder=console.
     #[arg(long, value_enum)]
     log_format: Option<LogFormat>,
-    /// sandboxd's development logging: text output at debug level.
-    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true",
-          default_value_t = false, value_parser = clap::builder::BoolishValueParser::new())]
-    zap_devel: bool,
-    #[arg(long, value_enum)]
-    zap_encoder: Option<flags::ZapEncoder>,
-    /// debug, info, warn, error, or a verbosity number (higher logs more).
-    #[arg(long, value_parser = flags::zap_level)]
-    zap_log_level: Option<tracing::Level>,
-    /// Accepted for sandboxd compatibility; has no effect.
-    #[arg(long = "zap-stacktrace-level", hide = true, value_parser = ["debug", "info", "warn", "error", "dpanic", "panic", "fatal"])]
-    _zap_stacktrace_level: Option<String>,
-    /// Accepted for sandboxd compatibility; has no effect.
-    #[arg(long = "zap-time-encoding", hide = true, value_parser = ["epoch", "millis", "nano", "iso8601", "rfc3339", "rfc3339nano"])]
-    _zap_time_encoding: Option<String>,
+    #[command(flatten)]
+    sandboxd: flags::Args,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -178,6 +148,7 @@ pub struct Daemon {
 fn main() {
     let args = Args::parse_from(agent_sandbox::flags::normalize(std::env::args_os()));
     init_logging(&args);
+    raise_nofile();
     if let Err(e) = cloexec_inherited() {
         tracing::warn!(error = %e, "could not mark inherited descriptors close-on-exec; supervised processes may inherit them");
     }
@@ -200,12 +171,8 @@ fn main() {
 }
 
 fn init_logging(args: &Args) {
-    let devel_level = args.zap_devel.then_some(tracing::Level::DEBUG);
-    let level = args.zap_log_level.or(devel_level).unwrap_or(tracing::Level::INFO);
-    let format = args.log_format.unwrap_or(match (args.zap_encoder, args.zap_devel) {
-        (Some(flags::ZapEncoder::Console), _) | (None, true) => LogFormat::Text,
-        _ => LogFormat::Json,
-    });
+    let level = args.sandboxd.log_level().unwrap_or(tracing::Level::INFO);
+    let format = args.log_format.unwrap_or(if args.sandboxd.text_logs() { LogFormat::Text } else { LogFormat::Json });
     let filter = tracing_subscriber::EnvFilter::try_from_env("AXE_LOG")
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(level.as_str()));
     let builder = tracing_subscriber::fmt()
@@ -221,22 +188,15 @@ fn init_logging(args: &Args) {
 /// Serves until a shutdown signal, then shuts down gracefully. Returns the
 /// `--shutdown-timeout` deadline that the remaining work must meet.
 async fn run(args: Args) -> Result<Instant, Box<dyn std::error::Error>> {
-    if args.listen.is_empty() && args.grpc_port == args.rest_port && args.rest_port != 0 {
+    let rest_port = args.sandboxd.rest_port;
+    if args.listen.is_empty() && args.grpc_port == rest_port && rest_port != 0 {
         return Err(format!("--grpc-port and --rest-port must differ (both {})", args.grpc_port).into());
     }
-    let policy = agent_sandbox::process::ExecutionPolicy {
-        default_time_limit: nonzero(args.execute_default_time_limit),
-        max_time_limit: nonzero(args.execute_max_time_limit),
-        default_stdout: args.execute_default_stdout_limit_bytes,
-        max_stdout: args.execute_max_stdout_limit_bytes,
-        default_stderr: args.execute_default_stderr_limit_bytes,
-        max_stderr: args.execute_max_stderr_limit_bytes,
-    };
-    policy.validate()?;
     let token = auth::Token::from_args(args.auth_token_sha256.as_deref(), args.auth_token_file.as_deref())?;
 
     let root = Arc::new(Root::new(&args.root_dir).map_err(|e| format!("root dir {}: {e}", args.root_dir.display()))?);
     let lenient_root = Arc::new(root.lenient().map_err(|e| format!("root dir {}: {e}", args.root_dir.display()))?);
+    let agent_sandbox_settings = args.sandboxd.settings(lenient_root)?;
     let cgroups = match args.cgroups {
         CgroupMode::Off => None,
         mode => match axe::cgroup::Cgroups::setup(std::path::Path::new("/sys/fs/cgroup"), "axed") {
@@ -248,7 +208,6 @@ async fn run(args: Args) -> Result<Instant, Box<dyn std::error::Error>> {
             Err(e) => return Err(format!("cgroups required: {e}").into()),
         },
     };
-    let chunk_size = if args.stream_chunk_size == 0 { 64 << 10 } else { args.stream_chunk_size };
     let supervisor = Supervisor::new(
         Config {
             default_retain_bytes: args.retain,
@@ -256,10 +215,8 @@ async fn run(args: Args) -> Result<Instant, Box<dyn std::error::Error>> {
             max_finished: args.max_finished,
             output_budget_bytes: args.output_budget,
             max_processes: args.max_processes,
-            chunk_size,
-            // Unary executions buffer whole responses; they get a budget
-            // the size of the retention budget.
-            capture_budget_bytes: args.output_budget,
+            chunk_size: args.sandboxd.chunk_size(),
+            capture_budget_bytes: args.capture_budget,
             ..Config::default()
         },
         cgroups,
@@ -272,17 +229,7 @@ async fn run(args: Args) -> Result<Instant, Box<dyn std::error::Error>> {
         ready: AtomicBool::new(true),
         eviction_pending: AtomicBool::new(false),
         started: Instant::now(),
-        agent_sandbox: agent_sandbox::Settings {
-            root: lenient_root,
-            processes: agent_sandbox::process::Numbers::default(),
-            policy,
-            metadata_env_prefix: if args.metadata_env_prefix.is_empty() {
-                "SANDBOX_".into()
-            } else {
-                args.metadata_env_prefix
-            },
-            idle_timeout: nonzero(args.http_idle_timeout),
-        },
+        agent_sandbox: agent_sandbox_settings,
         shutdown: shutdown_rx.clone(),
         watches: watching::WatchSlots::new(64),
     });
@@ -297,11 +244,11 @@ async fn run(args: Args) -> Result<Instant, Box<dyn std::error::Error>> {
     // answer knows the daemon is fully up, and a bad endpoint fails startup.
     let mut acceptors = Vec::new();
     for l in &listens {
-        acceptors.push((l, l.endpoint.bind().await.map_err(|e| format!("listen {}: {e}", l.endpoint))?));
+        acceptors.push((l, l.bind().await.map_err(|e| format!("listen {}: {e}", l.endpoint))?));
     }
     let rest_listener = match args.agent_sandbox {
         true => {
-            let rest_addr = SocketAddr::new(args.listen_host, args.rest_port);
+            let rest_addr = SocketAddr::new(args.listen_host, rest_port);
             Some(TcpListener::bind(rest_addr).await.map_err(|e| format!("listen rest {rest_addr}: {e}"))?)
         }
         false => None,
@@ -319,7 +266,8 @@ async fn run(args: Args) -> Result<Instant, Box<dyn std::error::Error>> {
     for ((l, acceptor), limit) in acceptors.into_iter().zip(limits) {
         let token = if l.auth { token.clone() } else { auth::Token::default() };
         let router = grpc_router(&daemon, token, args.agent_sandbox, args.agent_substrate)?;
-        servers.spawn(router.serve_with_incoming_shutdown(acceptor.incoming(limit), wait_for(shutdown_rx.clone())));
+        let incoming = acceptor.incoming(limit, nonzero(args.grpc_idle_timeout));
+        servers.spawn(router.serve_with_incoming_shutdown(incoming, wait_for(shutdown_rx.clone())));
         endpoints.push(l.endpoint.to_string());
     }
     let mut rest_task = if let (Some(rest_listener), Some(limit)) = (rest_listener, rest_limit) {
@@ -350,7 +298,9 @@ async fn run(args: Args) -> Result<Instant, Box<dyn std::error::Error>> {
 
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut int = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
-    loop {
+    // A server that stops on its own still takes the normal shutdown path,
+    // so the processes it leaves are stopped rather than orphaned.
+    let failure: Option<String> = loop {
         tokio::select! {
             _ = term.recv() => {
                 if args.on_sigterm == OnSigterm::Stay {
@@ -358,17 +308,21 @@ async fn run(args: Args) -> Result<Instant, Box<dyn std::error::Error>> {
                     tracing::warn!("SIGTERM received: eviction pending, still running so the sandbox can be suspended");
                     continue;
                 }
-                break;
+                break None;
             }
-            _ = int.recv() => break,
-            Some(r) = servers.join_next() => return Err(format!("grpc server stopped: {r:?}").into()),
+            _ = int.recv() => break None,
+            Some(r) = servers.join_next() => break Some(format!("grpc server stopped: {r:?}")),
             r = async { rest_task.as_mut().expect("guarded").await }, if rest_task.is_some() => {
-                return Err(format!("rest server stopped: {r:?}").into());
+                rest_task = None;
+                break Some(format!("rest server stopped: {r:?}"));
             }
         }
-    }
+    };
 
-    tracing::info!("shutting down");
+    match &failure {
+        Some(e) => tracing::error!(error = %e, "shutting down"),
+        None => tracing::info!("shutting down"),
+    }
     daemon.ready.store(false, Ordering::SeqCst);
     let deadline = Instant::now() + args.shutdown_timeout;
     let grace = Duration::from_secs(2).min(args.shutdown_timeout);
@@ -387,8 +341,15 @@ async fn run(args: Args) -> Result<Instant, Box<dyn std::error::Error>> {
         tracing::warn!("graceful shutdown exceeded shutdown-timeout; closing remaining connections");
     }
     tracing::info!(orphans_reaped = axe::reaper::Reaper::global().orphans_reaped(), "stopped");
-    Ok(deadline)
+    match failure {
+        Some(e) => Err(e.into()),
+        None => Ok(deadline),
+    }
 }
+
+type GrpcRouter = tonic::transport::server::Router<
+    tower::layer::util::Stack<listen::TrackStreamsLayer, tower::layer::util::Identity>,
+>;
 
 /// The gRPC services one listener serves.
 fn grpc_router(
@@ -396,7 +357,7 @@ fn grpc_router(
     token: auth::Token,
     agent_sandbox: bool,
     agent_substrate: bool,
-) -> Result<tonic::transport::server::Router, Box<dyn std::error::Error>> {
+) -> Result<GrpcRouter, Box<dyn std::error::Error>> {
     use adapters::agent_substrate::{FileSystemService, ProcessService as SubstrateProcess};
     use axe_proto::ateenv::v1alpha::file_system_service_server::FileSystemServiceServer;
     use axe_proto::ateenv::v1alpha::process_service_server::ProcessServiceServer as SubstrateProcessServer;
@@ -412,6 +373,7 @@ fn grpc_router(
     let mut router = tonic::transport::Server::builder()
         .http2_keepalive_interval(Some(Duration::from_secs(20)))
         .http2_keepalive_timeout(Some(Duration::from_secs(10)))
+        .layer(listen::TrackStreamsLayer)
         .add_service(ProcessesServer::with_interceptor(native::processes::Processes::new(d()), auth.clone()))
         .add_service(FilesServer::with_interceptor(native::files::Files::new(d()), auth.clone()))
         .add_service(SystemServer::with_interceptor(native::system::System::new(d()), auth.clone()));
@@ -443,6 +405,21 @@ fn grpc_router(
         .register_encoded_file_descriptor_set(axe_proto::FILE_DESCRIPTOR_SET)
         .build_v1()?;
     Ok(router.add_service(tonic::service::interceptor::InterceptedService::new(reflection, auth)))
+}
+
+/// Raises the soft descriptor limit to the hard limit, as Go programs such
+/// as sandboxd do at startup: axed holds a descriptor per connection,
+/// process pipe and open file, and the common default soft limit of 1024
+/// is far below what the hard limit allows.
+fn raise_nofile() {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+    let lim = getrlimit(Resource::Nofile);
+    if lim.current == lim.maximum {
+        return;
+    }
+    if let Err(e) = setrlimit(Resource::Nofile, Rlimit { current: lim.maximum, maximum: lim.maximum }) {
+        tracing::warn!(error = %e, "could not raise the open file limit to its maximum");
+    }
 }
 
 /// Marks every descriptor above stderr close-on-exec. Whatever started axed

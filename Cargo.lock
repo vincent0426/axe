@@ -145,6 +145,7 @@ dependencies = [
  "clap",
  "futures",
  "hex",
+ "http-body",
  "httpdate",
  "humantime",
  "hyper",

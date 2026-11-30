@@ -30,11 +30,11 @@ Flags marked **sandboxd** have the same name, default and meaning as in sandboxd
   An endpoint that serves the gRPC services: AXE's native API (`axe.v1`), gRPC reflection, and the protocol adapters you enable. Forms:
 
   - `tcp://host:port`, for example `tcp://0.0.0.0:9090`. The host must be an IP address.
-  - `unix:///path`. `axed` removes a stale socket at the path before binding. It leaves other file types alone, and the bind fails.
+  - `unix:///path`. A stale socket at the path, one nothing answers on, is removed before binding. If a server still answers on it, startup fails instead of taking the socket over. Other file types are left alone and the bind fails. Listing the same path twice fails startup.
   - `vsock://cid:port`. Use `any` (or `-1`) as the cid to accept from any context.
   - `fd://N`, a listening socket inherited from the parent. `axed` takes ownership and marks it close-on-exec. Startup fails for descriptors 0 to 2 (stdin, stdout and stderr), for a descriptor listed more than once, and for a descriptor that is not a socket in the listening state.
 
-  Append `?auth=none` to skip the bearer token on that listener, for channels that are themselves the trust boundary. `axed` refuses `?auth=none` on `tcp://` listeners. No other query option exists.
+  Append `?auth=none` to skip the bearer token on that listener, for channels that are themselves the trust boundary. `?auth=none` is refused on `tcp://` listeners. No other query option exists. On a Unix socket, `?auth=none` creates the socket with mode `0600`, so only its owner can connect. On vsock, `?auth=none` refuses connections from inside the guest (the loopback CID 1, or the guest's own CID), so only the host and other VMs reach it.
 
   When you pass `--listen`, it replaces the default listener and `--grpc-port` is unused. `axed` binds every endpoint before it serves any, and a bad endpoint fails startup.
 </ParamField>
@@ -61,7 +61,11 @@ Flags marked **sandboxd** have the same name, default and meaning as in sandboxd
 
 With a token configured, every call needs it except `GET /v1/health` on the REST port. gRPC reflection needs it too, except on `?auth=none` listeners. Clients send it as `Authorization: Bearer <token>` or `X-Sandboxd-Token: <token>`, as HTTP headers or gRPC metadata. Without a token, `axed` logs a warning at startup when any TCP port is open.
 
-`axed` caps open client connections at half the soft `RLIMIT_NOFILE`, clamped between 16 and 65536. It splits the cap evenly among the listeners, with the REST port counting as one, and each gets at least one connection. Connections beyond a listener's share wait in that listener's accept backlog, so clients of one listener cannot use up the connections of another. A gRPC client must complete the HTTP/2 preface and first frame within 10 seconds of connecting.
+At startup `axed` raises its soft `RLIMIT_NOFILE` to the hard limit, as Go programs such as sandboxd do. Processes it starts inherit the raised limit unless the request sets `open_files`. Open client connections are capped at half that limit, clamped between 16 and 65536. The cap is split evenly among the listeners, with the REST port counting as one, and each gets at least one connection. Connections beyond a listener's share wait in that listener's accept backlog, so clients of one listener cannot use up the connections of another. A gRPC client must complete the HTTP/2 preface and first frame within 10 seconds of connecting.
+
+<ParamField path="--grpc-idle-timeout" type="DURATION" default="5m">
+  Close a gRPC connection that has no call open and receives nothing but HTTP/2 keepalive pings for this long, so idle clients do not hold connection slots. A call that stays quiet, such as `Attach` to a silent process, keeps its connection however long it lasts. Clients reconnect on their next call. `0` disables the limit.
+</ParamField>
 
 ## Workspace
 
@@ -80,7 +84,11 @@ With a token configured, every call needs it except `GET /v1/health` on the REST
 </ParamField>
 
 <ParamField path="--output-budget" type="SIZE" default="256MiB">
-  Ceiling on output retention reserved across all processes. A start evicts the oldest finished processes to fit, and fails with `RESOURCE_EXHAUSTED` when running processes fill it. Raised to at least `--max-retain`. It also bounds the output that all concurrent unary executions (`Exec`, `Execute`, `ExecuteWithLimits`) buffer together.
+  Ceiling on output retention reserved across all processes. A start evicts the oldest finished processes to fit, and fails with `RESOURCE_EXHAUSTED` when running processes fill it. Raised to at least `--max-retain`.
+</ParamField>
+
+<ParamField path="--capture-budget" type="SIZE" default="256MiB">
+  Ceiling on the output that all concurrent unary executions (`Exec`, `Execute`, `ExecuteWithLimits`) buffer together. Output past it is dropped and marked truncated. Separate from `--output-budget`, so the most process output `axed` holds at once is the sum of the two, 512 MiB by default.
 </ParamField>
 
 <ParamField path="--max-processes" type="integer" default="1024">
@@ -129,7 +137,7 @@ On shutdown, `axed`:
 3. Stops accepting connections and lets open calls finish until `--shutdown-timeout` has passed since step 1, then closes the rest.
 4. Exits no later than `--shutdown-timeout` after step 1, even if filesystem work such as a large copy is still running; that work is cut short.
 
-`axed` exits with status 0 after a shutdown, 1 when startup fails or a server stops unexpectedly, and 2 when the command line does not parse.
+`axed` exits with status 0 after a shutdown, 1 when startup fails or a server stops unexpectedly, and 2 when the command line does not parse. A server that stops unexpectedly triggers the same shutdown sequence first, so running processes are stopped rather than left behind.
 
 ## Protocols
 
@@ -164,7 +172,7 @@ These flags affect only the Agent Sandbox adapter.
 </ParamField>
 
 <ParamField path="--http-idle-timeout" type="DURATION" default="60s">
-  **sandboxd.** Close REST connections that wait this long for a request, have writes stuck this long (the client stopped reading), or stall an upload this long. `0` disables the limit.
+  **sandboxd.** Close REST connections that wait this long for a request, have writes stuck this long (the client stopped reading), or stall an upload this long. Over HTTP/2, a connection with no request open that receives nothing but keepalive pings for this long is closed too. `0` disables the limit.
 </ParamField>
 
 <ParamField path="--execute-default-time-limit" type="DURATION" default="0">

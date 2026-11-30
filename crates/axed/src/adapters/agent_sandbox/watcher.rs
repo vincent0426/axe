@@ -10,7 +10,7 @@ use futures::Stream;
 use tonic::{Request, Response, Status};
 
 use crate::Daemon;
-use crate::errors::status;
+use crate::errors::{is_not_a_directory, status};
 use crate::watching;
 
 const BATCH_WINDOW: Duration = Duration::from_millis(250);
@@ -58,7 +58,7 @@ impl pb::file_watcher_service_server::FileWatcherService for WatcherService {
             .watches
             .open(&self.daemon.agent_sandbox.root, req.path, req.recursive, |e| match e {
                 axe::Error::NotFound(_) => Status::not_found(format!("watch path does not exist: {path}")),
-                axe::Error::InvalidArgument(_) => {
+                e if is_not_a_directory(&e) => {
                     Status::invalid_argument(format!("watch path is not a directory: {path}"))
                 }
                 axe::Error::PermissionDenied(m) => Status::permission_denied(format!("watch path: {m}")),

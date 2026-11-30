@@ -100,7 +100,7 @@ axectl: resource exhausted: running processes hold the whole budget (3 processes
 To fit more concurrent processes, lower their retention or raise `--output-budget`. The budget is never smaller than `--max-retain`.
 
 <Note>
-  `Exec` and the Agent Sandbox `Execute` and `ExecuteWithLimits` buffer their whole output in the response, under two limits. Each stream keeps at most the limit the call asks for, and never more than 256 MiB. All calls running at once also share a second budget, the same size as `--output-budget`. When output does not fit either limit, `Exec` and `ExecuteWithLimits` keep a prefix of each stream and set `stdout_truncated` or `stderr_truncated` instead of waiting. The plain Agent Sandbox `Execute` has no truncation fields. It fails with `RESOURCE_EXHAUSTED` when its output is truncated or when its time limit kills the process.
+  `Exec` and the Agent Sandbox `Execute` and `ExecuteWithLimits` buffer their whole output in the response, under two limits. Each stream keeps at most the limit the call asks for, and never more than 256 MiB. All calls running at once also share a second budget, `--capture-budget` (default `256MiB`), on top of `--output-budget`. When output does not fit either limit, `Exec` and `ExecuteWithLimits` keep a prefix of each stream and set `stdout_truncated` or `stderr_truncated` instead of waiting. The plain Agent Sandbox `Execute` has no truncation fields: it fails with `RESOURCE_EXHAUSTED` when its output is truncated or when its time limit kills the process.
 </Note>
 
 ## Finished process records

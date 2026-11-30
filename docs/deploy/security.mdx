@@ -17,7 +17,7 @@ Inside the sandbox, AXE assumes the code it runs is hostile and protects itself 
 - **Everything is bounded.** Retained output, buffered `Execute` output, the number of processes, client connections and file watches are all capped.
 - **No descriptors leak.** At startup axed marks every inherited descriptor close-on-exec. Processes it starts inherit only standard input, output and error.
 - **Untrusted input cannot crash the daemon.** axed is often PID 1, so a crash ends the sandbox. Deep directory trees, odd file times and files swapped for FIFOs are handled as input, not panics.
-- **Slow clients are cut off.** A gRPC connection must complete its HTTP/2 handshake within 10 seconds. axed closes REST connections that sit idle, stay stuck writing or stall mid-upload for `--http-idle-timeout` (default `60s`).
+- **Slow clients are cut off.** A gRPC connection must complete its HTTP/2 handshake within 10 seconds, and is closed after `--grpc-idle-timeout` (default `5m`) with no call open. REST connections idle, stuck writing or stalled mid-upload for `--http-idle-timeout` (default `60s`) are closed.
 
 [Design](/design) has the details.
 
@@ -69,14 +69,20 @@ axed serves the same gRPC services on every `--listen` endpoint. Repeat `--liste
 | --- | --- | --- |
 | TCP | `tcp://0.0.0.0:9090` | Clients reach the sandbox over the network: containers, pods, gVisor, networked microVMs. Always use a token. |
 | Unix socket | `unix:///run/axe.sock` | A supervisor in the same environment, or a socket bind-mounted to the host. File permissions on the socket control access. |
-| vsock | `vsock://any:1024` | A microVM without guest networking, such as Firecracker. Only the VMM can reach it. |
+| vsock | `vsock://any:1024` | A microVM without guest networking, such as Firecracker. From outside the guest only the host reaches it, but processes inside the guest can connect over the loopback CID. |
 | Inherited descriptor | `fd://3` | systemd socket activation, or a socket your init already bound. |
 
-Append `?auth=none` to a Unix, vsock or fd listener when the channel itself is the trust boundary, for example vsock that only the host's VMM can reach:
+Append `?auth=none` to a Unix, vsock or fd listener when the channel itself is the trust boundary, for example vsock from the host:
 
 ```sh
 axed --listen 'vsock://any:1024?auth=none' --agent-sandbox=false
 ```
+
+Without a token, axed keeps sandboxed code off the listener:
+
+- A vsock listener with `?auth=none` refuses connections from inside the guest: the loopback CID 1 and the guest's own CID. The host and other VMs the hypervisor lets through are accepted.
+- A Unix socket with `?auth=none` is created with mode `0600`, so only processes running as axed's user can connect. Processes axed starts as the same user can, so run them as another user (`Spec.user`), or require the token.
+- An `fd://` listener with `?auth=none` gets no extra check; whoever bound the socket decides who can reach it.
 
 The REST API is separate. With `--agent-sandbox` (the default), it always listens on TCP at `--listen-host` and `--rest-port`. Turn it off with `--agent-sandbox=false` if you do not need it, or bind it to loopback with `--listen-host 127.0.0.1`, which also moves the default gRPC listener to loopback.
 

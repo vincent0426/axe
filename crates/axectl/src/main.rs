@@ -1,7 +1,6 @@
 //! axectl: command-line client for axed's native API.
 
 mod connect;
-mod size;
 mod terminal;
 
 use std::io::Write;
@@ -11,6 +10,7 @@ use axe_proto::axe::v1 as pb;
 use axe_proto::axe::v1::files_client::FilesClient;
 use axe_proto::axe::v1::processes_client::ProcessesClient;
 use axe_proto::axe::v1::system_client::SystemClient;
+use axe_proto::size;
 use clap::{Parser, Subcommand};
 use futures::StreamExt;
 use tokio::io::AsyncReadExt;
@@ -403,8 +403,13 @@ async fn run(cli: Cli) -> Result<u8, String> {
             };
             let r = c.system.configure(req).await.map_err(status)?.into_inner();
             let step = r.clock_correction.unwrap_or_default();
+            let entropy = match (no_entropy, r.entropy_added) {
+                (true, _) => "",
+                (false, true) => ", entropy added",
+                (false, false) => ", entropy not added (axed needs CAP_SYS_ADMIN)",
+            };
             println!(
-                "generation {}, clock stepped {:.3}s",
+                "generation {}, clock stepped {:.3}s{entropy}",
                 r.generation,
                 step.seconds as f64 + f64::from(step.nanos) / 1e9
             );
@@ -579,7 +584,9 @@ async fn follow(
                 return Ok(0);
             }
         };
-        let Some(ev) = ev else { break 0 };
+        // The daemon always ends a followed stream with the exit; without
+        // it the connection was lost and the outcome is unknown.
+        let Some(ev) = ev else { return Err("the stream ended before the process exited".into()) };
         if let Some(code) = print_event(ev.map_err(status)?) {
             break code;
         }
@@ -670,6 +677,98 @@ async fn forward_resize(mut client: ProcessesClient<Intercepted>, target: pb::Pr
 
 #[cfg(test)]
 mod tests {
+    use std::pin::Pin;
+
+    use futures::Stream;
+    use tonic::{Request, Response, Status, Streaming};
+
+    use super::*;
+
+    type Events = Pin<Box<dyn Stream<Item = Result<pb::ProcessEvent, Status>> + Send>>;
+
+    /// A daemon whose attach streams end after `Started`, as when the
+    /// connection drops before the process exits.
+    struct Cut;
+
+    fn no<T>() -> Result<Response<T>, Status> {
+        Err(Status::unimplemented("not in this test"))
+    }
+
+    #[tonic::async_trait]
+    impl pb::processes_server::Processes for Cut {
+        type RunStream = Events;
+        type AttachStream = Events;
+
+        async fn attach(&self, _: Request<pb::AttachRequest>) -> Result<Response<Events>, Status> {
+            let started = pb::ProcessEvent {
+                event: Some(pb::process_event::Event::Started(pb::Process { id: "p".into(), ..Default::default() })),
+            };
+            Ok(Response::new(Box::pin(futures::stream::iter([Ok(started)]))))
+        }
+        async fn start(&self, _: Request<pb::StartRequest>) -> Result<Response<pb::Process>, Status> {
+            no()
+        }
+        async fn run(&self, _: Request<pb::RunRequest>) -> Result<Response<Events>, Status> {
+            no()
+        }
+        async fn exec(&self, _: Request<pb::ExecRequest>) -> Result<Response<pb::ExecResponse>, Status> {
+            no()
+        }
+        async fn wait(&self, _: Request<pb::ProcessRef>) -> Result<Response<pb::Process>, Status> {
+            no()
+        }
+        async fn get(&self, _: Request<pb::ProcessRef>) -> Result<Response<pb::Process>, Status> {
+            no()
+        }
+        async fn list(&self, _: Request<pb::ListRequest>) -> Result<Response<pb::ListResponse>, Status> {
+            no()
+        }
+        async fn write_input(
+            &self,
+            _: Request<pb::WriteInputRequest>,
+        ) -> Result<Response<pb::WriteInputResponse>, Status> {
+            no()
+        }
+        async fn stream_input(
+            &self,
+            _: Request<Streaming<pb::InputChunk>>,
+        ) -> Result<Response<pb::WriteInputResponse>, Status> {
+            no()
+        }
+        async fn signal(&self, _: Request<pb::SignalRequest>) -> Result<Response<pb::SignalResponse>, Status> {
+            no()
+        }
+        async fn resize(&self, _: Request<pb::ResizeRequest>) -> Result<Response<pb::ResizeResponse>, Status> {
+            no()
+        }
+        async fn remove(&self, _: Request<pb::RemoveRequest>) -> Result<Response<pb::RemoveResponse>, Status> {
+            no()
+        }
+    }
+
+    /// Without the exit, the process's outcome is unknown, which is an
+    /// error, not success.
+    #[tokio::test]
+    async fn a_stream_that_ends_without_the_exit_fails() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let incoming = futures::stream::unfold(listener, |l| async move { Some((l.accept().await.map(|c| c.0), l)) });
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(pb::processes_server::ProcessesServer::new(Cut))
+                .serve_with_incoming(incoming),
+        );
+        let channel = Channel::from_shared(format!("http://{addr}")).unwrap().connect_lazy();
+        let auth = Auth(None);
+        let mut c = Clients {
+            processes: ProcessesClient::with_interceptor(channel.clone(), auth.clone()),
+            files: FilesClient::with_interceptor(channel.clone(), auth.clone()),
+            system: SystemClient::with_interceptor(channel, auth),
+        };
+        let err = attach_to(&mut c, "p", None, false, false).await.unwrap_err();
+        assert!(err.contains("ended before the process exited"), "{err}");
+    }
+
     #[test]
     fn cpus() {
         for (s, want) in [("2", 2000), ("0.5", 500), ("1.25", 1250), ("0.001", 1)] {

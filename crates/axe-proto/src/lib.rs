@@ -30,5 +30,7 @@ pub mod axe {
     }
 }
 
+pub mod size;
+
 /// Encoded `FileDescriptorSet` for gRPC server reflection.
 pub const FILE_DESCRIPTOR_SET: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/descriptor.bin"));

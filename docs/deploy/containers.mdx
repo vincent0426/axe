@@ -78,7 +78,7 @@ The default image runs as user 1000. Agent Sandbox pods run it with `runAsNonRoo
 
 - Processes run as axed's user. Starting a process as another user (`axectl run --user`) needs the privilege to switch users.
 - cgroups are usually unavailable unless the cgroup was delegated to that user.
-- `axectl resumed` (`System.Configure`) records the resume first, then steps the wall clock if it is more than 50 ms off, which needs `CAP_SYS_TIME`, then adds entropy, which needs `CAP_SYS_ADMIN`. It stops at the first step that fails, after the resume is recorded. `--no-entropy` skips the entropy step; nothing skips the clock step, so without `CAP_SYS_TIME` it fails whenever the clock is off by more than 50 ms.
+- `axectl resumed` (`System.Configure`) steps the wall clock if it is more than 50 ms off, which needs `CAP_SYS_TIME`, then adds entropy if axed has `CAP_SYS_ADMIN` (skipped otherwise, and reported as `entropy not added`), then records the resume. Without `CAP_SYS_TIME` it fails whenever the clock is off by more than 50 ms, and then records no resume.
 
 ## Resource limits
 
@@ -101,6 +101,7 @@ Set daemon-wide limits on axed's command line:
 | `--retain` | `1MiB` | Output kept per process for replay |
 | `--max-retain` | `64MiB` | Most output a client may ask to keep per process |
 | `--output-budget` | `256MiB` | Output kept across all processes |
+| `--capture-budget` | `256MiB` | Output buffered by unary executions at once, on top of `--output-budget` |
 | `--max-processes` | `1024` | Processes tracked at once, running or finished |
 | `--max-finished` | `256` | Finished processes kept for reattach |
 
