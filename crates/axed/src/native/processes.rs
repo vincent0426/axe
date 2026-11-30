@@ -47,7 +47,7 @@ impl Processes {
         let mut cmd = Command::new(spec.command, exec::cwd(&self.daemon.root, &spec.cwd)?);
         cmd.env = spec.env.into_iter().collect();
         cmd.user = exec::user(&spec.user)?;
-        cmd.limits = limits(spec.limits)?;
+        cmd.limits = self.daemon.child_limits(limits(spec.limits)?);
         cmd.stdio = exec::stdio(spec.terminal.map(|t| (t.cols, t.rows)), spec.stdin);
         Ok(cmd)
     }
@@ -93,6 +93,7 @@ fn limits(l: Option<pb::Limits>) -> Result<Limits, Status> {
         max_tasks: positive("max_tasks", l.max_tasks.map(u64::from))?.map(|v| v as u32),
         open_files: positive("open_files", l.open_files)?,
         timeout,
+        ..Limits::default()
     })
 }
 

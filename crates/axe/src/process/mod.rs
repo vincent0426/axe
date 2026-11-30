@@ -105,7 +105,12 @@ pub struct Limits {
     pub memory_bytes: Option<u64>,
     pub cpu_millis: Option<u32>,
     pub max_tasks: Option<u32>,
+    /// The descriptor limit, soft and hard.
     pub open_files: Option<u64>,
+    /// A soft descriptor limit that keeps the inherited hard limit, for an
+    /// embedder that raised its own soft limit and wants children to start
+    /// with the original, as Go's `os/exec` does. `open_files` wins.
+    pub open_files_soft: Option<u64>,
     pub timeout: Option<Duration>,
 }
 

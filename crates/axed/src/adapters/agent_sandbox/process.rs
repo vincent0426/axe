@@ -161,6 +161,7 @@ pub fn command(daemon: &Daemon, config: Option<&pb::ProcessConfig>) -> Result<Co
     let cwd = exec::cwd(&daemon.agent_sandbox.root, config.cwd.as_deref().unwrap_or(""))?;
     let mut cmd = Command::new(config.command.iter().cloned(), cwd);
     cmd.env = config.env_vars.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    cmd.limits = daemon.child_limits(Limits::default());
     Ok(cmd)
 }
 
@@ -289,7 +290,7 @@ impl ProcessService {
         limits: ExecLimits,
     ) -> Result<pb::ExecuteWithLimitsResponse, Status> {
         let mut cmd = command(&self.daemon, config.as_ref())?;
-        cmd.limits = Limits { timeout: limits.time, ..Limits::default() };
+        cmd.limits.timeout = limits.time;
         let capture = CaptureLimits { stdout_bytes: limits.stdout, stderr_bytes: limits.stderr };
         let r = self.daemon.supervisor.capture(cmd, capture).await.map_err(status)?;
         let reason = if r.exit.timed_out {

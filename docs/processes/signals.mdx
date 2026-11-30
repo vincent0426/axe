@@ -114,7 +114,7 @@ The `Exit` message says how the process ended:
 | `memory_bytes` | `--memory SIZE` (bytes, or `KiB`, `MiB`, `GiB`) | `memory.max` for the whole tree, with swap disabled. Exceeding it OOM-kills the tree and sets `oom_killed`. | `RLIMIT_AS` on each process. Allocations past it fail inside the program, and axed does not set `oom_killed`. |
 | `cpu_millis` | `--cpus CPUS` (a CPU count such as `1.5`, sent as 1500) | `cpu.max`; 1000 is one CPU. | Refused with `FAILED_PRECONDITION`. |
 | `max_tasks` | none | `pids.max` for the whole tree. | `RLIMIT_NPROC`, which the kernel counts per user, not per tree. |
-| `open_files` | none | `RLIMIT_NOFILE` on each process. | `RLIMIT_NOFILE` on each process. |
+| `open_files` | none | `RLIMIT_NOFILE` on each process, soft and hard. Without it a process gets the soft limit axed started with. | Same. |
 
 ```sh
 axectl run --memory 512MiB --cpus 1.5 -- make -j4

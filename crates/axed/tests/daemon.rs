@@ -1248,3 +1248,26 @@ async fn the_open_file_limit_is_raised_to_its_maximum() {
     let fields: Vec<&str> = line.split_whitespace().collect();
     assert_eq!(fields[3..5], ["1024", "1024"], "{line}");
 }
+
+/// Children start with the soft descriptor limit axed started with, as Go's
+/// os/exec gives them, unless the request sets one.
+#[tokio::test]
+async fn children_get_the_original_soft_open_file_limit() {
+    let d = launch(None, Some((256, 1024)), &[]).await;
+    let script = "echo $(ulimit -Sn) $(ulimit -Hn)";
+    let mut procs = ProcessesClient::new(d.channel.clone());
+    let exec = |limits: Option<pb::Limits>| pb::ExecRequest {
+        spec: Some(pb::Spec { limits, ..spec(script) }),
+        ..Default::default()
+    };
+    let r = procs.exec(exec(None)).await.unwrap().into_inner();
+    assert_eq!(String::from_utf8_lossy(&r.stdout).trim(), "256 1024");
+    let set = pb::Limits { open_files: Some(512), ..Default::default() };
+    let r = procs.exec(exec(Some(set))).await.unwrap().into_inner();
+    assert_eq!(String::from_utf8_lossy(&r.stdout).trim(), "512 512");
+
+    let mut process = ProcessServiceClient::new(d.channel.clone());
+    let config = ppb::ProcessConfig { command: vec!["sh".into(), "-c".into(), script.into()], ..Default::default() };
+    let r = process.execute(ppb::ExecuteRequest { config: Some(config) }).await.unwrap().into_inner();
+    assert_eq!(String::from_utf8_lossy(&r.stdout).trim(), "256 1024");
+}

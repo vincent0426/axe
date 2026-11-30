@@ -166,7 +166,7 @@ unsafe fn install_hook(
     cmd: &mut std::process::Command,
     pty: bool,
     cgroup_procs: Option<OwnedFd>,
-    rlimits: Vec<(rustix::process::Resource, u64)>,
+    rlimits: Vec<(rustix::process::Resource, rustix::process::Rlimit)>,
 ) {
     // SAFETY: the caller upholds the contract above.
     unsafe {
@@ -178,8 +178,7 @@ unsafe fn install_hook(
             if let Some(fd) = &cgroup_procs {
                 rustix::io::write(fd, b"0")?;
             }
-            for &(resource, value) in &rlimits {
-                let lim = rustix::process::Rlimit { current: Some(value), maximum: Some(value) };
+            for &(resource, lim) in &rlimits {
                 rustix::process::setrlimit(resource, lim)?;
             }
             Ok(())
@@ -198,17 +197,22 @@ fn spawn_error(program: &str, e: io::Error) -> Error {
     }
 }
 
-fn rlimits(limits: &Limits, cgroup: bool) -> Vec<(rustix::process::Resource, u64)> {
+fn rlimits(limits: &Limits, cgroup: bool) -> Vec<(rustix::process::Resource, rustix::process::Rlimit)> {
+    use rustix::process::{Resource, Rlimit};
+    let both = |n: u64| Rlimit { current: Some(n), maximum: Some(n) };
     let mut out = Vec::new();
     if let Some(n) = limits.open_files {
-        out.push((rustix::process::Resource::Nofile, n));
+        out.push((Resource::Nofile, both(n)));
+    } else if let Some(n) = limits.open_files_soft {
+        let hard = rustix::process::getrlimit(Resource::Nofile).maximum;
+        out.push((Resource::Nofile, Rlimit { current: Some(hard.map_or(n, |h| n.min(h))), maximum: hard }));
     }
     if !cgroup {
         if let Some(m) = limits.memory_bytes {
-            out.push((rustix::process::Resource::As, m));
+            out.push((Resource::As, both(m)));
         }
         if let Some(t) = limits.max_tasks {
-            out.push((rustix::process::Resource::Nproc, t as u64));
+            out.push((Resource::Nproc, both(t as u64)));
         }
     }
     out
