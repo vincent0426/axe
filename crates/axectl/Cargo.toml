@@ -15,7 +15,7 @@ humantime = "2"
 axe-proto.workspace = true
 libc.workspace = true
 prost-types.workspace = true
-rustix = { workspace = true, features = ["rand", "stdio", "termios"] }
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "signal", "sync", "time"] }
+rustix = { workspace = true, features = ["rand"] }
+tokio = { workspace = true, features = ["macros", "net", "io-util", "io-std", "signal", "sync", "time"] }
 tonic.workspace = true
 tower = "0.5"

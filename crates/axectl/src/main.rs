@@ -1,6 +1,7 @@
 //! axectl: command-line client for axed's native API.
 
 mod connect;
+mod size;
 mod terminal;
 
 use std::io::Write;
@@ -47,11 +48,11 @@ struct SpecArgs {
     /// Kill the process tree after this much running time.
     #[arg(long, value_parser = humantime::parse_duration)]
     timeout: Option<Duration>,
-    /// Memory ceiling in bytes.
-    #[arg(long)]
+    /// Memory ceiling: bytes, or a number with KiB, MiB or GiB.
+    #[arg(long, value_parser = size::parse)]
     memory: Option<u64>,
-    /// CPU limit in millicores (requires cgroups).
-    #[arg(long)]
+    /// CPU limit as a number of CPUs, such as 0.5 or 2 (requires cgroups).
+    #[arg(long, value_parser = cpus)]
     cpus: Option<u32>,
     /// Command and arguments.
     #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
@@ -64,7 +65,7 @@ enum Cmd {
     Run {
         #[command(flatten)]
         spec: SpecArgs,
-        /// Attach right away (Ctrl-P Ctrl-Q detaches).
+        /// Attach right away (with -t, Ctrl-P Ctrl-Q detaches).
         #[arg(short, long)]
         attach: bool,
         /// Keep stdin open for later attaches.
@@ -76,8 +77,9 @@ enum Cmd {
         /// Label, KEY=VALUE. Repeatable.
         #[arg(short, long = "label", value_parser = key_value)]
         label: Vec<(String, String)>,
-        /// Output bytes to retain for replay.
-        #[arg(long, default_value_t = 0)]
+        /// Output to retain for replay: bytes, or a number with KiB, MiB or
+        /// GiB. 0 takes the daemon's default.
+        #[arg(long, default_value = "0", value_parser = size::parse)]
         retain: u64,
     },
     /// Run a process attached to this terminal; it dies if the client does.
@@ -94,7 +96,7 @@ enum Cmd {
         /// Never slow the process down; skipped output is reported.
         #[arg(long)]
         lossy: bool,
-        /// Forward stdin.
+        /// Forward stdin. On a terminal process, Ctrl-P Ctrl-Q detaches.
         #[arg(short, long)]
         interactive: bool,
     },
@@ -160,6 +162,19 @@ fn key_value(s: &str) -> Result<(String, String), String> {
     s.split_once('=')
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .ok_or_else(|| format!("expected KEY=VALUE, got {s:?}"))
+}
+
+/// Parses a CPU count into the millicores the API takes.
+fn cpus(s: &str) -> Result<u32, String> {
+    let n: f64 = s.parse().map_err(|_| format!("invalid CPU count {s:?}: expected a number like 0.5 or 2"))?;
+    let millis = (n * 1000.0).round();
+    if millis.is_nan() || millis < 1.0 {
+        return Err(format!("invalid CPU count {s:?}: must be at least 0.001"));
+    }
+    if millis > f64::from(u32::MAX) {
+        return Err(format!("CPU count {s:?} is too large"));
+    }
+    Ok(millis as u32)
 }
 
 /// Process ids are 32 hex digits; anything else is a name.
@@ -286,7 +301,8 @@ async fn run(cli: Cli) -> Result<u8, String> {
                 println!("{}", p.id);
                 return Ok(0);
             }
-            eprintln!("axectl: attached to process {} (Ctrl-P Ctrl-Q detaches)", p.id);
+            let hint = if s.tty { " (Ctrl-P Ctrl-Q detaches)" } else { "" };
+            eprintln!("axectl: attached to process {}{hint}", p.id);
             attach_to(&mut c, &p.id, None, false, true).await
         }
         Cmd::Exec { spec: s } => {
@@ -360,7 +376,12 @@ async fn run(cli: Cli) -> Result<u8, String> {
                         let kind = pb::ChangeKind::try_from(ch.kind).unwrap_or(pb::ChangeKind::Unspecified);
                         println!("{} {}", kind.as_str_name().trim_start_matches("CHANGE_KIND_"), ch.path);
                     }
-                    Some(pb::watch_event::Event::Error(e)) => println!("ERROR {}", e.message),
+                    Some(pb::watch_event::Event::Error(e)) => {
+                        eprintln!("axectl: watch: {}", e.message);
+                        if e.terminal {
+                            return Ok(1);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -513,7 +534,8 @@ async fn attach_to(
 }
 
 /// Follows a process event stream, forwarding stdin and terminal size when
-/// interactive. With `detachable`, Ctrl-P Ctrl-Q leaves the process running.
+/// interactive. With `detachable` and a terminal, Ctrl-P Ctrl-Q leaves the
+/// process running.
 async fn follow(
     c: &mut Clients,
     stream: tonic::Streaming<pb::ProcessEvent>,
@@ -541,8 +563,7 @@ async fn follow(
         tokio::spawn(forward_stdin(
             c.processes.clone(),
             target.clone(),
-            detachable.then_some(detach_tx),
-            started.terminal,
+            (detachable && started.terminal).then_some(detach_tx),
         ))
     });
     if raw {
@@ -572,12 +593,13 @@ async fn follow(
 const CTRL_P: u8 = 0x10;
 const CTRL_Q: u8 = 0x11;
 
-/// Forwards local stdin to the process, ending its input on local EOF.
+/// Forwards local stdin to the process, ending its input on local EOF (on
+/// a terminal the daemon writes ^D). With `detach`, Ctrl-P Ctrl-Q stops
+/// forwarding and signals it instead.
 async fn forward_stdin(
     mut client: ProcessesClient<Intercepted>,
     target: pb::ProcessRef,
     mut detach: Option<tokio::sync::oneshot::Sender<()>>,
-    terminal: bool,
 ) {
     let mut stdin = tokio::io::stdin();
     let mut buf = vec![0u8; 8192];
@@ -585,10 +607,15 @@ async fn forward_stdin(
     loop {
         let n = match stdin.read(&mut buf).await {
             Ok(0) | Err(_) => {
-                if !terminal {
-                    let eof = pb::WriteInputRequest { process: Some(target.clone()), eof: true, ..Default::default() };
-                    let _ = client.write_input(eof).await;
-                }
+                // A Ctrl-P held back for a possible Ctrl-Q is input after all.
+                let data = if armed { vec![CTRL_P] } else { Vec::new() };
+                let eof = pb::WriteInputRequest {
+                    process: Some(target.clone()),
+                    data: data.into(),
+                    eof: true,
+                    ..Default::default()
+                };
+                let _ = client.write_input(eof).await;
                 return;
             }
             Ok(n) => n,
@@ -637,6 +664,19 @@ async fn forward_resize(mut client: ProcessesClient<Intercepted>, target: pb::Pr
     while winch.recv().await.is_some() {
         if client.resize(resize_request(&target)).await.is_err() {
             return;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn cpus() {
+        for (s, want) in [("2", 2000), ("0.5", 500), ("1.25", 1250), ("0.001", 1)] {
+            assert_eq!(super::cpus(s), Ok(want), "{s}");
+        }
+        for s in ["", "0", "-1", "0.0001", "NaN", "inf", "1e10", "2c"] {
+            assert!(super::cpus(s).is_err(), "{s} should be refused");
         }
     }
 }
