@@ -44,7 +44,7 @@ mkfs.ext4 -q -F -d rootfs -E root_owner=0:0 rootfs.ext4 128M
 
 What the axed flags do:
 
-- `--listen 'vsock://any:1024?auth=none'` listens on vsock port 1024 from any context id, without a token. The vsock channel is reachable only through the VMM, so the channel is the trust boundary. Passing `--listen` replaces the default TCP gRPC listener.
+- `--listen 'vsock://any:1024?auth=none'` listens on vsock port 1024 without a token. Outside the guest, only the host reaches the vsock channel through the VMM, so the channel is the trust boundary. Inside the guest, any process could connect over the loopback CID, so an `auth=none` vsock listener refuses connections from the guest itself and accepts only the host. Passing `--listen` replaces the default TCP gRPC listener.
 - `--agent-sandbox=false` turns off the sandboxd API. Without it, axed also opens the REST API on TCP port 8080.
 - `/dev/pts` is mounted so terminal sessions work, and `/sys/fs/cgroup` so axed can use cgroups.
 

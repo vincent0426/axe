@@ -30,11 +30,11 @@ Flags marked **sandboxd** have the same name, default and meaning as in sandboxd
   An endpoint that serves the gRPC services: AXE's native API (`axe.v1`), gRPC reflection, and the protocol adapters you enable. Forms:
 
   - `tcp://host:port`, for example `tcp://0.0.0.0:9090`. The host must be an IP address.
-  - `unix:///path`. A stale socket at the path is removed before binding. Other file types are left alone and the bind fails.
+  - `unix:///path`. A stale socket at the path, one nothing answers on, is removed before binding. If a server still answers on it, startup fails instead of taking the socket over. Other file types are left alone and the bind fails. Listing the same path twice fails startup.
   - `vsock://cid:port`. Use `any` (or `-1`) as the cid to accept from any context.
   - `fd://N`, a listening socket inherited from the parent. `axed` takes ownership and marks it close-on-exec. Startup fails for descriptors 0 to 2 (stdin, stdout and stderr), for a descriptor listed more than once, and for a descriptor that is not a socket in the listening state.
 
-  Append `?auth=none` to skip the bearer token on that listener, for channels that are themselves the trust boundary. `?auth=none` is refused on `tcp://` listeners. No other query option exists.
+  Append `?auth=none` to skip the bearer token on that listener, for channels that are themselves the trust boundary. `?auth=none` is refused on `tcp://` listeners. No other query option exists. On a Unix socket, `?auth=none` creates the socket with mode `0600`, so only its owner can connect. On vsock, `?auth=none` refuses connections from inside the guest (the loopback CID 1, or the guest's own CID), so only the host and other VMs reach it.
 
   When you pass `--listen`, it replaces the default listener and `--grpc-port` is unused. Every endpoint is bound before any is served, and a bad endpoint fails startup.
 </ParamField>

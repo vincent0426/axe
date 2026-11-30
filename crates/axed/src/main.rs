@@ -301,7 +301,7 @@ async fn run(args: Args) -> Result<Instant, Box<dyn std::error::Error>> {
     // answer knows the daemon is fully up, and a bad endpoint fails startup.
     let mut acceptors = Vec::new();
     for l in &listens {
-        acceptors.push((l, l.endpoint.bind().await.map_err(|e| format!("listen {}: {e}", l.endpoint))?));
+        acceptors.push((l, l.bind().await.map_err(|e| format!("listen {}: {e}", l.endpoint))?));
     }
     let rest_listener = match args.agent_sandbox {
         true => {

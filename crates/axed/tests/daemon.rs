@@ -669,8 +669,10 @@ async fn each_listener_applies_its_own_auth() {
     assert_eq!(info.into_inner().instance_id.len(), 32);
 }
 
+/// Serves over vsock, but an `auth=none` listener trusts only the host: a
+/// connection from inside the guest, over the loopback CID, is refused.
 #[tokio::test]
-async fn serves_over_vsock() {
+async fn serves_over_vsock_and_trusts_only_the_host_without_auth() {
     // SAFETY: probing for AF_VSOCK support; the fd is closed right away.
     let probe = unsafe { libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM, 0) };
     if probe < 0 {
@@ -678,14 +680,19 @@ async fn serves_over_vsock() {
         return;
     }
     unsafe { libc::close(probe) };
-    let port = 20000 + (std::process::id() % 10000);
-    let _d = start(&[&format!("--listen=vsock://any:{port}?auth=none")]).await;
-    let channel = Endpoint::from_static("http://axed")
-        .connect_with_connector(tower::service_fn(move |_| async move { vsock_connect(1, port).map(TokioIo::new) }))
-        .await
-        .expect("connect over vsock loopback");
-    let health = SystemClient::new(channel).health(pb::HealthRequest {}).await.unwrap().into_inner();
-    assert!(health.ready);
+    let port = 20000 + 2 * (std::process::id() % 5000);
+    let open = port + 1;
+    let _d = start(&[&format!("--listen=vsock://any:{port}"), &format!("--listen=vsock://any:{open}?auth=none")]).await;
+    let health = async |port: u32| -> Result<bool, String> {
+        let channel = Endpoint::from_static("http://axed")
+            .connect_with_connector(tower::service_fn(move |_| async move { vsock_connect(1, port).map(TokioIo::new) }))
+            .await
+            .map_err(|e| e.to_string())?;
+        let health = SystemClient::new(channel).health(pb::HealthRequest {}).await.map_err(|e| e.to_string())?;
+        Ok(health.into_inner().ready)
+    };
+    assert_eq!(health(port).await, Ok(true));
+    health(open).await.expect_err("a local peer reached an auth=none vsock listener");
 }
 
 fn vsock_connect(cid: u32, port: u32) -> std::io::Result<tokio::net::UnixStream> {
@@ -1154,4 +1161,51 @@ async fn stalled_multipart_uploads_close_their_connection() {
     assert!(reply.starts_with("HTTP/1.1 400"), "{reply}");
     assert!(took < Duration::from_secs(6), "closed after {took:?}");
     assert!(!d.root.path().join("ws/up").exists());
+}
+
+/// A Unix listener without auth is the channel's trust boundary, so only
+/// its owner may connect.
+#[tokio::test]
+async fn unauthenticated_unix_sockets_are_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = start(&[]).await;
+    let mode = std::fs::metadata(&d.socket).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600, "socket mode {mode:o}");
+}
+
+/// A second daemon pointed at a live daemon's socket must fail instead of
+/// unlinking it and taking it over.
+#[tokio::test]
+async fn a_live_unix_socket_is_not_taken_over() {
+    let d = start(&[]).await;
+    let root = tempfile::tempdir().unwrap();
+    let mut second = std::process::Command::new(env!("CARGO_BIN_EXE_axed"))
+        .args(["--cgroups=off", "--agent-sandbox=false"])
+        .arg(format!("--listen=unix://{}", d.socket.display()))
+        .arg("--root-dir")
+        .arg(root.path())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut status = None;
+    for _ in 0..250 {
+        status = second.try_wait().unwrap();
+        if status.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let _ = second.kill();
+    let _ = second.wait();
+    assert_eq!(status.and_then(|s| s.code()), Some(1), "the second daemon did not refuse the live socket");
+
+    let path = d.socket.clone();
+    let unix = Endpoint::from_static("http://axed")
+        .connect_with_connector(tower::service_fn(move |_| {
+            let path = path.clone();
+            async move { tokio::net::UnixStream::connect(path).await.map(TokioIo::new) }
+        }))
+        .await
+        .expect("the first daemon's socket is gone");
+    assert!(SystemClient::new(unix).health(pb::HealthRequest {}).await.unwrap().into_inner().ready);
 }
