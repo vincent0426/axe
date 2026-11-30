@@ -1,7 +1,7 @@
 //! The registry of supervised processes and the policy around them.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
 use tokio::sync::Semaphore;
@@ -30,7 +30,8 @@ pub struct Config {
     /// Largest single read from a process's output.
     pub chunk_size: usize,
     /// How long to wait for output descriptors held open by descendants
-    /// after the leader exits.
+    /// after the leader exits. Only time spent waiting for output counts:
+    /// a lossless reader that holds back the output never runs it down.
     pub drain_grace: Duration,
     /// Ceiling on the output every concurrent [`Supervisor::capture`] keeps
     /// at once. Separate from `output_budget_bytes`, which reserves whole
@@ -53,6 +54,34 @@ impl Default for Config {
     }
 }
 
+impl Config {
+    /// Refuses settings that cannot work, then raises retention to hold at
+    /// least one chunk and the budget to hold at least one maximal window.
+    fn validated(self) -> Result<Config> {
+        let invalid = |what: String| Err(Error::InvalidArgument(what));
+        if self.chunk_size == 0 {
+            return invalid("chunk_size must be at least 1".into());
+        }
+        if self.max_processes == 0 {
+            return invalid("max_processes must be at least 1".into());
+        }
+        if self.default_retain_bytes > self.max_retain_bytes {
+            return invalid(format!(
+                "default_retain_bytes {} exceeds max_retain_bytes {}",
+                self.default_retain_bytes, self.max_retain_bytes
+            ));
+        }
+        let default_retain_bytes = self.default_retain_bytes.max(self.chunk_size);
+        let max_retain_bytes = self.max_retain_bytes.max(default_retain_bytes);
+        Ok(Config {
+            default_retain_bytes,
+            max_retain_bytes,
+            output_budget_bytes: self.output_budget_bytes.max(max_retain_bytes),
+            ..self
+        })
+    }
+}
+
 /// How the supervisor tracks a spawn, and how it relates to its caller.
 #[derive(Debug, Clone, Default)]
 pub struct SpawnOptions {
@@ -68,7 +97,7 @@ pub struct SpawnOptions {
     /// recent process kept under it.
     pub name: Option<String>,
     /// Idempotency key: spawning again with the same key returns the
-    /// process the first spawn created.
+    /// process the first spawn created, even while that spawn is launching.
     pub request_id: Option<String>,
     pub labels: BTreeMap<String, String>,
 }
@@ -88,6 +117,9 @@ pub struct Supervisor {
     launch: LaunchConfig,
     cgroups: Option<Cgroups>,
     registry: Mutex<Registry>,
+    /// Signalled whenever a spawn stops launching, so a spawn with the same
+    /// request id can wait for its outcome.
+    launched: Condvar,
     pub(crate) capture_budget: Arc<Semaphore>,
     this: Weak<Supervisor>,
 }
@@ -97,8 +129,11 @@ struct Registry {
     /// Spawn order, so listings come out oldest first.
     next_seq: u64,
     processes: HashMap<ProcessId, Entry>,
-    /// Names of running processes only: a name is free again once its
-    /// process exits.
+    /// Ids of spawns still launching. Their names, request ids and budget
+    /// are already taken.
+    starting: HashSet<ProcessId>,
+    /// Names of running or launching processes only: a name is free again
+    /// once its process exits.
     by_name: HashMap<String, ProcessId>,
     by_request: HashMap<String, ProcessId>,
     finished: VecDeque<ProcessId>,
@@ -109,41 +144,40 @@ struct Registry {
 }
 
 impl Registry {
-    fn process_for(&self, index: &HashMap<String, ProcessId>, key: &str) -> Option<Arc<Process>> {
-        index.get(key).and_then(|id| self.processes.get(id)).map(|e| Arc::clone(&e.process))
-    }
-
     fn insert(&mut self, mut entry: Entry) {
-        let p = &entry.process;
-        let id = p.id();
-        if let Some(n) = p.name() {
-            self.by_name.insert(n.to_string(), id);
-        }
-        if let Some(r) = p.request_id() {
-            self.by_request.insert(r.to_string(), id);
-        }
         self.next_seq += 1;
         entry.seq = self.next_seq;
-        self.processes.insert(id, entry);
+        self.processes.insert(entry.process.id(), entry);
+    }
+
+    /// Takes `name` and `request_id` for `id`.
+    fn index(&mut self, id: ProcessId, name: Option<&str>, request_id: Option<&str>) {
+        if let Some(n) = name {
+            self.by_name.insert(n.to_string(), id);
+        }
+        if let Some(r) = request_id {
+            self.by_request.insert(r.to_string(), id);
+        }
+    }
+
+    /// Frees `name` and `request_id` if they still refer to `id`; a newer
+    /// process may hold them by now.
+    fn unindex(&mut self, id: ProcessId, name: Option<&str>, request_id: Option<&str>) {
+        for (index, key) in [(&mut self.by_name, name), (&mut self.by_request, request_id)] {
+            if let Some(k) = key
+                && index.get(k) == Some(&id)
+            {
+                index.remove(k);
+            }
+        }
     }
 
     /// Forgets a record entirely and returns its reservation.
     fn forget(&mut self, id: ProcessId) -> Option<Entry> {
         let e = self.processes.remove(&id)?;
-        self.unname(&e.process);
-        if let Some(r) = e.process.request_id() {
-            self.by_request.remove(r);
-        }
+        self.unindex(id, e.process.name(), e.process.request_id());
         self.release(e.retain);
         Some(e)
-    }
-
-    fn unname(&mut self, p: &Process) {
-        if let Some(n) = p.name()
-            && self.by_name.get(n) == Some(&p.id())
-        {
-            self.by_name.remove(n);
-        }
     }
 
     fn release(&mut self, retain: usize) {
@@ -151,37 +185,33 @@ impl Registry {
         self.reserved_slots -= 1;
     }
 
-    /// Forgets the oldest finished record and returns its process, whose
-    /// leftovers the caller buries once the lock is released.
-    fn evict_oldest(&mut self) -> Option<Leftover> {
+    /// Forgets the oldest finished record and returns its process, for the
+    /// caller to bury once the lock is released.
+    fn evict_oldest(&mut self) -> Option<Arc<Process>> {
         while let Some(old) = self.finished.pop_front() {
             if let Some(e) = self.forget(old) {
-                return Some(Leftover(e.process));
+                return Some(e.process);
             }
         }
         None
     }
 }
 
-/// A forgotten process whose cgroup, and whatever still runs in it, may
-/// remain.
-#[derive(Debug)]
-struct Leftover(Arc<Process>);
-
-impl Leftover {
-    fn bury(self) {
-        self.0.bury();
+/// Kills whatever forgotten processes left in their cgroups and removes the
+/// cgroups. Emptying a cgroup waits for killed tasks to exit, which must not
+/// stall an async worker or the registry, so it runs on a blocking thread.
+/// Without cgroups there is nothing left to do: an unkept process's group
+/// is killed as soon as its leader is reaped.
+fn bury(processes: Vec<Arc<Process>>) -> Option<tokio::task::JoinHandle<()>> {
+    let cgroups: Vec<_> = processes.into_iter().filter(|p| p.cgroup.is_some()).collect();
+    if cgroups.is_empty() {
+        return None;
     }
-}
-
-/// Buries leftovers on a blocking thread: emptying a cgroup waits for killed
-/// tasks to exit, which must not stall an async worker or the registry.
-fn bury(mut leftovers: Vec<Leftover>) {
-    // Without a cgroup there is nothing to wait for; skip the thread hop.
-    leftovers.retain(|l| l.0.cgroup.is_some());
-    if !leftovers.is_empty() {
-        tokio::task::spawn_blocking(move || leftovers.into_iter().for_each(Leftover::bury));
-    }
+    Some(tokio::task::spawn_blocking(move || {
+        for cg in cgroups.iter().filter_map(|p| p.cgroup.as_ref()) {
+            cg.destroy();
+        }
+    }))
 }
 
 #[derive(Debug)]
@@ -198,18 +228,14 @@ impl Supervisor {
     /// `cgroups` is the delegated cgroup v2 tree to place each process in,
     /// from [`Cgroups::setup`]; with `None`, processes run in their own
     /// process groups under rlimits, and CPU limits and freezing are refused.
+    /// Fails with `InvalidArgument` on a configuration that cannot work.
     /// Creating the supervisor needs no runtime, but [`Supervisor::spawn`]
     /// must be called from inside a Tokio runtime, which then drives every
     /// process it starts.
-    pub fn new(config: Config, cgroups: Option<Cgroups>) -> Arc<Self> {
-        let config = Config {
-            default_retain_bytes: config.default_retain_bytes.max(config.chunk_size),
-            max_retain_bytes: config.max_retain_bytes.max(config.default_retain_bytes).max(config.chunk_size),
-            output_budget_bytes: config.output_budget_bytes.max(config.max_retain_bytes),
-            ..config
-        };
+    pub fn new(config: Config, cgroups: Option<Cgroups>) -> Result<Arc<Self>> {
+        let config = config.validated()?;
         Reaper::global();
-        Arc::new_cyclic(|this| Supervisor {
+        Ok(Arc::new_cyclic(|this| Supervisor {
             launch: LaunchConfig {
                 chunk_size: config.chunk_size,
                 drain_grace: config.drain_grace,
@@ -219,8 +245,9 @@ impl Supervisor {
             config,
             cgroups,
             registry: Mutex::default(),
+            launched: Condvar::new(),
             this: this.clone(),
-        })
+        }))
     }
 
     pub fn config(&self) -> &Config {
@@ -259,28 +286,37 @@ impl Supervisor {
             return Err(Error::FailedPrecondition("CPU limits require cgroup v2 delegation".into()));
         }
 
+        let (name, request_id) = (opts.name.clone(), opts.request_id.clone());
         let mut evicted = Vec::new();
         let id = {
             let mut reg = self.lock();
-            if reg.closed {
-                return Err(Error::FailedPrecondition("supervisor is shutting down".into()));
+            loop {
+                if reg.closed {
+                    return Err(Error::FailedPrecondition("supervisor is shutting down".into()));
+                }
+                let Some(&id) = request_id.as_ref().and_then(|r| reg.by_request.get(r)) else { break };
+                if let Some(e) = reg.processes.get(&id) {
+                    let existing = Arc::clone(&e.process);
+                    drop(reg);
+                    let reader = opts.attach.map(|delivery| existing.reader(Some(0), delivery)).transpose()?;
+                    return Ok((existing, reader));
+                }
+                // The first spawn with this request id is still launching,
+                // which takes milliseconds. Its outcome decides whether this
+                // call returns its process or starts one itself.
+                reg = self.launched.wait(reg).unwrap_or_else(|e| e.into_inner());
             }
-            if let Some(existing) = opts.request_id.as_ref().and_then(|r| reg.process_for(&reg.by_request, r)) {
-                let reader = opts.attach.map(|delivery| existing.reader(Some(0), delivery)).transpose()?;
-                return Ok((existing, reader));
-            }
-            if let Some(owner) = opts.name.as_ref().and_then(|n| reg.process_for(&reg.by_name, n)) {
+            if let Some(owner) = name.as_ref().and_then(|n| reg.by_name.get(n)) {
                 return Err(Error::Conflict(format!(
-                    "name {:?} belongs to running process {}",
-                    opts.name.as_deref().unwrap_or_default(),
-                    owner.id()
+                    "name {:?} belongs to running process {owner}",
+                    name.as_deref().unwrap_or_default()
                 )));
             }
             while reg.reserved_bytes + retain > self.config.output_budget_bytes
                 || reg.reserved_slots >= self.config.max_processes
             {
                 match reg.evict_oldest() {
-                    Some(l) => evicted.push(l),
+                    Some(p) => evicted.push(p),
                     None => {
                         let err = Error::ResourceExhausted(format!(
                             "running processes hold the whole budget ({} processes, {} output bytes reserved)",
@@ -294,12 +330,15 @@ impl Supervisor {
             }
             reg.reserved_bytes += retain;
             reg.reserved_slots += 1;
-            loop {
+            let id = loop {
                 let id = ProcessId::random();
-                if !reg.processes.contains_key(&id) {
+                if !reg.processes.contains_key(&id) && !reg.starting.contains(&id) {
                     break id;
                 }
-            }
+            };
+            reg.starting.insert(id);
+            reg.index(id, name.as_deref(), request_id.as_deref());
+            id
         };
         bury(evicted);
         let keep = opts.keep;
@@ -312,61 +351,59 @@ impl Supervisor {
                 }
             })
         });
+
+        let mut reg = self.lock();
+        reg.starting.remove(&id);
+        self.launched.notify_all();
         let (process, reader) = match launched {
             Ok(l) => l,
             Err(e) => {
-                self.lock().release(retain);
+                reg.unindex(id, name.as_deref(), request_id.as_deref());
+                reg.release(retain);
                 return Err(e);
             }
         };
-
-        let mut reg = self.lock();
         let finished_early = !matches!(process.status(), Status::Running);
         if finished_early && !keep {
+            reg.unindex(id, name.as_deref(), request_id.as_deref());
             reg.release(retain);
             drop(reg);
-            process.kill_leftover_group();
-            bury(vec![Leftover(Arc::clone(&process))]);
+            bury(vec![Arc::clone(&process)]);
             return Ok((process, reader));
         }
         reg.insert(Entry { process: Arc::clone(&process), seq: 0, keep, retired: false, retain });
-        let leftovers = if finished_early { self.retire(&mut reg, id) } else { Vec::new() };
+        let forgotten = if finished_early { self.retire(&mut reg, id) } else { Vec::new() };
         drop(reg);
-        bury(leftovers);
+        bury(forgotten);
         Ok((process, reader))
     }
 
     fn finished(&self, id: ProcessId) {
-        let leftovers = self.retire(&mut self.lock(), id);
-        bury(leftovers);
+        let forgotten = self.retire(&mut self.lock(), id);
+        bury(forgotten);
     }
 
     /// Runs once per finished process, whichever of spawn and the exit
-    /// callback sees the exit first. A record that is not kept is forgotten
-    /// with everything its process left running; a kept one may evict older
-    /// records. Returns what to bury once the lock is released.
-    fn retire(&self, reg: &mut Registry, id: ProcessId) -> Vec<Leftover> {
-        let mut leftovers = Vec::new();
+    /// callback sees the exit first. A record that is not kept is forgotten;
+    /// a kept one may evict older records. Returns the forgotten processes,
+    /// to bury once the lock is released.
+    fn retire(&self, reg: &mut Registry, id: ProcessId) -> Vec<Arc<Process>> {
+        let mut forgotten = Vec::new();
         match reg.processes.get_mut(&id) {
             Some(e) if e.retired => {}
-            Some(e) if !e.keep => {
-                if let Some(e) = reg.forget(id) {
-                    e.process.kill_leftover_group();
-                    leftovers.push(Leftover(e.process));
-                }
-            }
+            Some(e) if !e.keep => forgotten.extend(reg.forget(id).map(|e| e.process)),
             Some(e) => {
                 e.retired = true;
                 let p = Arc::clone(&e.process);
-                reg.unname(&p);
+                reg.unindex(id, p.name(), None);
                 reg.finished.push_back(id);
                 while reg.finished.len() > self.config.max_finished {
-                    leftovers.extend(reg.evict_oldest());
+                    forgotten.extend(reg.evict_oldest());
                 }
             }
             None => {}
         }
-        leftovers
+        forgotten
     }
 
     pub fn get(&self, id: ProcessId) -> Option<Arc<Process>> {
@@ -377,7 +414,7 @@ impl Supervisor {
     /// finished one still kept.
     pub fn get_by_name(&self, name: &str) -> Option<Arc<Process>> {
         let reg = self.lock();
-        reg.process_for(&reg.by_name, name).or_else(|| {
+        reg.by_name.get(name).and_then(|id| reg.processes.get(id)).map(|e| Arc::clone(&e.process)).or_else(|| {
             reg.finished
                 .iter()
                 .rev()
@@ -431,9 +468,8 @@ impl Supervisor {
             reg.forget(id);
             reg.finished.retain(|&p| p != id);
         }
-        if process.cgroup.is_some() {
-            let leftover = Leftover(process);
-            let _ = tokio::task::spawn_blocking(move || leftover.bury()).await;
+        if let Some(done) = bury(vec![process]) {
+            let _ = done.await;
         }
         Ok(())
     }
@@ -441,14 +477,21 @@ impl Supervisor {
     /// Stops accepting work, asks every process group to terminate, and
     /// kills whatever is left after `grace`.
     pub async fn shutdown(&self, grace: Duration) {
-        let running: Vec<_> = {
-            let mut reg = self.lock();
-            reg.closed = true;
-            reg.processes
-                .values()
-                .filter(|e| matches!(e.process.status(), Status::Running))
-                .map(|e| Arc::clone(&e.process))
-                .collect()
+        // Spawns already launching finish first, so none escapes the signal.
+        let running: Vec<_> = loop {
+            {
+                let mut reg = self.lock();
+                reg.closed = true;
+                if reg.starting.is_empty() {
+                    break reg
+                        .processes
+                        .values()
+                        .filter(|e| matches!(e.process.status(), Status::Running))
+                        .map(|e| Arc::clone(&e.process))
+                        .collect();
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
         };
         for p in &running {
             let _ = p.signal(libc::SIGTERM, SignalTarget::Group);
@@ -460,8 +503,10 @@ impl Supervisor {
             }
             wait_all(running.iter().map(|p| p.wait())).await;
         }
-        let leftovers: Vec<_> = self.lock().processes.values().map(|e| Leftover(Arc::clone(&e.process))).collect();
-        let _ = tokio::task::spawn_blocking(move || leftovers.into_iter().for_each(Leftover::bury)).await;
+        let all = self.lock().processes.values().map(|e| Arc::clone(&e.process)).collect();
+        if let Some(done) = bury(all) {
+            let _ = done.await;
+        }
     }
 }
 

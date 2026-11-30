@@ -263,7 +263,7 @@ async fn run(args: Args) -> Result<Instant, Box<dyn std::error::Error>> {
             ..Config::default()
         },
         cgroups,
-    );
+    )?;
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let daemon = Arc::new(Daemon {

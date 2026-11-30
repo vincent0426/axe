@@ -53,6 +53,7 @@ pub(crate) fn launch(
         cmd.env(k, v);
     }
 
+    let keep = opts.keep;
     let output = OutputLog::new(opts.retain_bytes);
     let reader = opts.attach.map(|delivery| output.reader(Some(0), delivery)).transpose()?;
 
@@ -147,7 +148,7 @@ pub(crate) fn launch(
         cgroup,
     });
 
-    tokio::spawn(monitor(Arc::clone(&process), io, exited, status_tx, config.clone(), on_exit));
+    tokio::spawn(monitor(Arc::clone(&process), io, exited, status_tx, keep, config.clone(), on_exit));
     Ok((process, reader))
 }
 

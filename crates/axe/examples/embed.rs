@@ -17,7 +17,7 @@ use axe::{CaptureLimits, Command, Config, Event, Replay, SpawnOptions, Superviso
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let workspace = std::env::args().nth(1).unwrap_or_else(|| "/tmp/axe-embed".into());
     let root = Root::new(&workspace)?;
-    let supervisor = Supervisor::new(Config::default(), None);
+    let supervisor = Supervisor::new(Config::default(), None)?;
 
     let script = "for i in 1 2 3; do echo line $i; sleep 1; done; echo done >&2";
     let command = Command::new(["sh", "-c", script], root.dir(".")?);

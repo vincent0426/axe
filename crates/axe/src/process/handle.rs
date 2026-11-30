@@ -286,18 +286,10 @@ impl Process {
 
     /// Kills what an exited leader left in its process group. Call it right
     /// after the exit, before the leader's pid could name another group.
-    /// With a cgroup, [`Process::bury`] reaches those processes instead.
-    pub(crate) fn kill_leftover_group(&self) {
+    /// With a cgroup, destroying the cgroup reaches those processes instead.
+    pub(super) fn kill_leftover_group(&self) {
         if self.cgroup.is_none() {
             kill_group(self.pid);
-        }
-    }
-
-    /// Kills everything left in the cgroup and removes it. Blocks while the
-    /// killed tasks exit.
-    pub(crate) fn bury(&self) {
-        if let Some(cg) = &self.cgroup {
-            cg.destroy();
         }
     }
 }

@@ -23,7 +23,7 @@
 //! let root = Root::new("/workspace")?;
 //! // `None`: no cgroups. Pass `axe::cgroup::Cgroups::setup(..)` to get
 //! // whole-tree kill, memory and CPU limits.
-//! let supervisor = Supervisor::new(Config::default(), None);
+//! let supervisor = Supervisor::new(Config::default(), None)?;
 //!
 //! // Working directories come from the root, so they lie inside it.
 //! let command = Command::new(["sh", "-c", "echo hello; exit 3"], root.dir(".")?);

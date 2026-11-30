@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 
 use axe::fs::Root;
@@ -9,7 +9,7 @@ use axe::{
 };
 
 fn supervisor() -> Arc<Supervisor> {
-    Supervisor::new(Config { drain_grace: Duration::from_millis(300), ..Config::default() }, None)
+    Supervisor::new(Config { drain_grace: Duration::from_millis(300), ..Config::default() }, None).unwrap()
 }
 
 fn slash() -> WorkDir {
@@ -222,7 +222,7 @@ async fn output_budget_evicts_finished_records_then_refuses() {
             ..Config::default()
         },
         None,
-    );
+    ).unwrap();
     let opts = SpawnOptions { retain_bytes: 2 << 20, keep: true, ..SpawnOptions::default() };
     let (done, _) = sup.spawn(sh("true"), opts.clone()).unwrap();
     done.wait().await;
@@ -315,12 +315,12 @@ async fn stdin_offset_counts_bytes_accepted_before_a_failed_write() {
 #[tokio::test]
 async fn a_blocked_stdin_writer_does_not_hold_back_the_exit() {
     let sup = supervisor();
-    // The background child keeps stdin open without reading it; the leader
-    // exits at once. An asynchronous list starts with stdin on /dev/null, so
-    // it gets the pipe through another descriptor.
+    // The background child keeps stdin open without reading it, and lives on
+    // because the record is kept; the leader exits at once. An asynchronous list
+    // starts with stdin on /dev/null, so it gets the pipe through another descriptor.
     let mut cmd = sh("exec 3<&0; sleep 30 <&3 3<&- >/dev/null 2>&1 & exit 0");
     cmd.stdio = Stdio::Pipes { stdin: true };
-    let (p, _) = sup.spawn(cmd, SpawnOptions::default()).unwrap();
+    let (p, _) = sup.spawn(cmd, SpawnOptions { keep: true, ..Default::default() }).unwrap();
     let writer = {
         let p = Arc::clone(&p);
         tokio::spawn(async move { p.write_stdin(&vec![0u8; 8 << 20], None).await })
@@ -329,6 +329,7 @@ async fn a_blocked_stdin_writer_does_not_hold_back_the_exit() {
     assert_eq!(exit.status, ExitStatus::Exited(0));
     let written = tokio::time::timeout(Duration::from_secs(10), writer).await.expect("writer released").unwrap();
     assert!(matches!(written, Err(Error::FailedPrecondition(_))), "{written:?}");
+    p.kill_tree();
 }
 
 #[tokio::test]
@@ -354,10 +355,10 @@ async fn stdin_offset_is_readable_while_a_write_is_blocked() {
 
 #[tokio::test]
 async fn signals_never_target_a_reaped_leader_pid() {
-    let sup = Supervisor::new(Config { drain_grace: Duration::from_secs(30), ..Config::default() }, None);
+    let sup = Supervisor::new(Config { drain_grace: Duration::from_secs(30), ..Config::default() }, None).unwrap();
     // The background child holds stdout, so output keeps draining (and the
     // status stays Running) after the leader is reaped.
-    let opts = SpawnOptions { attach: Some(Delivery::Lossy), ..Default::default() };
+    let opts = SpawnOptions { keep: true, attach: Some(Delivery::Lossy), ..Default::default() };
     let (p, reader) = sup.spawn(sh("sleep 30 & echo $!"), opts).unwrap();
     let Some(Item::Chunk(c)) = reader.unwrap().next().await else { panic!("expected pid") };
     let holder: i32 = String::from_utf8_lossy(&c.data).trim().parse().unwrap();
@@ -450,7 +451,7 @@ async fn capture_keeps_a_prefix_within_its_limits_and_the_supervisor_budget() {
     let sup = Supervisor::new(
         Config { capture_budget_bytes: 1000, drain_grace: Duration::from_millis(300), ..Config::default() },
         None,
-    );
+    ).unwrap();
     let limits = axe::CaptureLimits { stdout_bytes: 4, stderr_bytes: 0 };
     let r = sup.capture(sh("echo hello; echo oops >&2; exit 2"), limits).await.unwrap();
     assert_eq!(r.exit.status, ExitStatus::Exited(2));
@@ -498,4 +499,174 @@ async fn processes_list_in_spawn_order_and_ids_round_trip() {
     assert_eq!(text.parse::<axe::ProcessId>().unwrap(), ids[0]);
     assert!(text.to_uppercase().parse::<axe::ProcessId>().is_err(), "one spelling per id");
     assert!("+1".parse::<axe::ProcessId>().is_err());
+}
+
+/// Spawns `n` copies at once from separate threads and returns the distinct
+/// processes that came back.
+async fn spawn_at_once(
+    sup: &Arc<Supervisor>,
+    n: usize,
+    script: &'static str,
+    opts: SpawnOptions,
+) -> Vec<Arc<axe::Process>> {
+    let barrier = Arc::new(Barrier::new(n));
+    let tasks: Vec<_> = (0..n)
+        .map(|_| {
+            let (sup, barrier, opts) = (Arc::clone(sup), Arc::clone(&barrier), opts.clone());
+            tokio::task::spawn_blocking(move || {
+                barrier.wait();
+                sup.spawn(sh(script), opts).ok().map(|(p, _)| p)
+            })
+        })
+        .collect();
+    let mut processes: Vec<Arc<axe::Process>> = Vec::new();
+    for t in tasks {
+        if let Some(p) = t.await.unwrap()
+            && !processes.iter().any(|q| q.id() == p.id())
+        {
+            processes.push(p);
+        }
+    }
+    processes
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_spawns_with_one_request_id_start_one_process() {
+    let sup = supervisor();
+    let opts = SpawnOptions { keep: true, request_id: Some("req".into()), ..Default::default() };
+    let started = spawn_at_once(&sup, 8, "sleep 30", opts).await;
+    assert_eq!(started.len(), 1, "every spawn returns the first one's process");
+    assert_eq!(sup.list().len(), 1);
+    sup.shutdown(Duration::from_secs(5)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_spawns_with_one_name_start_one_process() {
+    let sup = supervisor();
+    let opts = SpawnOptions { keep: true, name: Some("build".into()), ..Default::default() };
+    let started = spawn_at_once(&sup, 8, "sleep 30", opts).await;
+    assert_eq!(started.len(), 1, "the other spawns fail with a conflict");
+    assert_eq!(sup.list().len(), 1);
+    sup.shutdown(Duration::from_secs(5)).await;
+}
+
+#[tokio::test]
+async fn a_failed_launch_frees_its_name_and_request_id() {
+    let sup = supervisor();
+    let opts = SpawnOptions { keep: true, name: Some("n".into()), request_id: Some("r".into()), ..Default::default() };
+    assert!(sup.spawn(Command::new(["/no/such/binary"], slash()), opts.clone()).is_err());
+    let (p, _) = sup.spawn(sh("true"), opts).expect("name and request id are free again");
+    p.wait().await;
+}
+
+#[tokio::test]
+async fn forgetting_a_record_leaves_a_newer_holder_of_its_name_and_request_id() {
+    let sup = supervisor();
+    let opts = SpawnOptions { keep: true, request_id: Some("r".into()), name: Some("n".into()), ..Default::default() };
+    let (first, _) = sup.spawn(sh("true"), opts.clone()).unwrap();
+    first.wait().await;
+    // A request id is reused only after its process is forgotten; take it
+    // back through a second record so the first can be forgotten later.
+    let (second, _) = sup.spawn(sh("sleep 30"), SpawnOptions { request_id: None, ..opts.clone() }).unwrap();
+    sup.remove(first.id(), IfRunning::Fail).await.unwrap();
+    assert_eq!(sup.get_by_name("n").unwrap().id(), second.id(), "forgetting the first left the name alone");
+    let (third, _) = sup.spawn(sh("sleep 30"), SpawnOptions { name: None, ..opts.clone() }).unwrap();
+    sup.remove(second.id(), IfRunning::Kill).await.unwrap();
+    assert_eq!(sup.spawn(sh("true"), opts).unwrap().0.id(), third.id(), "the request id still names the third");
+    sup.shutdown(Duration::from_secs(5)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shutdown_reaches_spawns_that_were_still_launching() {
+    for _ in 0..10 {
+        let sup = supervisor();
+        let n = 16;
+        let barrier = Arc::new(Barrier::new(n + 1));
+        let tasks: Vec<_> = (0..n)
+            .map(|_| {
+                let (sup, barrier) = (Arc::clone(&sup), Arc::clone(&barrier));
+                tokio::task::spawn_blocking(move || {
+                    barrier.wait();
+                    sup.spawn(sh("trap '' TERM; sleep 30"), SpawnOptions { keep: true, ..Default::default() }).ok()
+                })
+            })
+            .collect();
+        let b = Arc::clone(&barrier);
+        tokio::task::spawn_blocking(move || b.wait()).await.unwrap();
+        sup.shutdown(Duration::from_millis(100)).await;
+        for t in tasks {
+            if let Some((p, _)) = t.await.unwrap() {
+                let running = matches!(p.status(), Status::Running);
+                p.kill_tree();
+                assert!(!running, "a process spawned during shutdown outlived it");
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn drain_grace_never_cuts_off_a_lossless_reader() {
+    let sup = Supervisor::new(
+        Config {
+            default_retain_bytes: 64 << 10,
+            chunk_size: 64 << 10,
+            drain_grace: Duration::from_millis(200),
+            ..Config::default()
+        },
+        None,
+    )
+    .unwrap();
+    let (p, reader) = sup.spawn(sh("head -c 150000 /dev/zero"), attached()).unwrap();
+    // The reader stalls well past the grace while the log is full.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let (out, _) = collect(reader.unwrap()).await;
+    assert_eq!(out.len(), 150_000);
+    assert_eq!(p.wait().await.status, ExitStatus::Exited(0));
+}
+
+#[tokio::test]
+async fn drain_grace_bounds_the_wait_for_descendants_holding_output() {
+    let sup = supervisor();
+    let started = Instant::now();
+    let (p, reader) = sup.spawn(sh("echo hi; sleep 30 &"), attached()).unwrap();
+    let (out, _) = collect(reader.unwrap()).await;
+    assert_eq!(out, b"hi\n");
+    assert_eq!(p.wait().await.status, ExitStatus::Exited(0));
+    assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+    p.kill_tree();
+}
+
+#[tokio::test]
+async fn an_unkept_process_group_dies_as_soon_as_the_leader_is_reaped() {
+    let sup = Supervisor::new(Config { drain_grace: Duration::from_secs(60), ..Config::default() }, None).unwrap();
+    let opts = SpawnOptions { attach: Some(Delivery::Lossless), ..Default::default() };
+    let (p, reader) = sup.spawn(sh("echo hi; sleep 60 &"), opts).unwrap();
+    let (out, _) = tokio::time::timeout(Duration::from_secs(10), collect(reader.unwrap()))
+        .await
+        .expect("the leftover holding stdout dies with the leader, not after the drain grace");
+    assert_eq!(out, b"hi\n");
+    assert_eq!(p.wait().await.status, ExitStatus::Exited(0));
+}
+
+#[test]
+fn nonsense_configs_are_refused() {
+    let refused = |config: Config| matches!(Supervisor::new(config, None), Err(Error::InvalidArgument(_)));
+    assert!(refused(Config { chunk_size: 0, ..Config::default() }));
+    assert!(refused(Config { max_processes: 0, ..Config::default() }));
+    assert!(refused(Config { default_retain_bytes: 2 << 20, max_retain_bytes: 1 << 20, ..Config::default() }));
+
+    let raised = Supervisor::new(
+        Config {
+            chunk_size: 4 << 20,
+            default_retain_bytes: 1 << 20,
+            max_retain_bytes: 2 << 20,
+            output_budget_bytes: 1 << 20,
+            ..Config::default()
+        },
+        None,
+    )
+    .unwrap();
+    let c = raised.config();
+    assert_eq!((c.default_retain_bytes, c.max_retain_bytes), (4 << 20, 4 << 20), "retention holds a chunk");
+    assert_eq!(c.output_budget_bytes, 4 << 20, "the budget holds the raised maximum window");
 }
