@@ -9,11 +9,14 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::io;
-use std::os::fd::OwnedFd;
+use std::io::{self, Read, Write};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use rustix::fs::{AtFlags, Mode, OFlags};
 use rustix::process::Pid;
 
 use crate::error::{Error, IoContext, Result};
@@ -30,6 +33,9 @@ const KILL_ROUNDS: usize = 20;
 #[derive(Debug)]
 pub struct Cgroups {
     base: PathBuf,
+    /// `base`, open, so per-process cgroups are made and removed without
+    /// walking its path each time.
+    base_dir: Arc<OwnedFd>,
     /// Whether the kernel has `cgroup.kill` (Linux 5.14).
     has_kill: bool,
 }
@@ -61,7 +67,8 @@ impl Cgroups {
             )));
         }
         mkdir(&leaf_path)?;
-        remove_stale(&base, leaf);
+        let base_dir = Arc::new(open_dir(None, &base).context(|| format!("open {}", base.display()))?);
+        remove_stale(&base, &base_dir, leaf);
         for pid in procs {
             // Kernel threads and exiting tasks cannot move; ignore them.
             let _ = fs::write(leaf_path.join("cgroup.procs"), pid.to_string());
@@ -81,7 +88,16 @@ impl Cgroups {
         if !has_kill {
             tracing::info!("no cgroup.kill; trees are killed by freezing them and killing each task");
         }
-        Ok(Cgroups { base, has_kill })
+        Ok(Cgroups { base, base_dir, has_kill })
+    }
+
+    /// A plain directory, or a cgroup without controllers, standing in for
+    /// a delegated subtree.
+    #[cfg(test)]
+    #[allow(clippy::unwrap_used, reason = "test helper")]
+    pub(crate) fn for_test(base: &Path) -> Cgroups {
+        let has_kill = base.join("cgroup.kill").exists();
+        Cgroups { base: base.to_path_buf(), base_dir: Arc::new(open_dir(None, base).unwrap()), has_kill }
     }
 
     pub fn base(&self) -> &Path {
@@ -89,18 +105,20 @@ impl Cgroups {
     }
 
     pub(crate) fn create(&self, id: ProcessId, limits: &Limits) -> Result<Cgroup> {
-        let path = self.base.join(format!("p{id}"));
+        let name = format!("p{id}");
         // A directory already there carries someone else's limits and tasks.
-        fs::create_dir(&path).context(|| format!("create cgroup {}", path.display()))?;
-        let cg = Cgroup { path, has_kill: self.has_kill };
+        rustix::fs::mkdirat(&*self.base_dir, &name, Mode::from_raw_mode(0o755))
+            .context(|| format!("create cgroup {}/{name}", self.base.display()))?;
+        let cg = Cgroup::open(&self.base, &self.base_dir, name, self.has_kill)?;
         let apply = || -> Result<()> {
             if let Some(m) = limits.memory_bytes {
                 cg.set("memory.max", &m.to_string())?;
                 cg.set("memory.oom.group", "1")?;
                 // Without this the kernel swaps past memory.max instead of
                 // enforcing it. The file is absent without swap accounting.
-                if cg.path.join("memory.swap.max").exists() {
-                    cg.set("memory.swap.max", "0")?;
+                match cg.write("memory.swap.max", "0") {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    r => r.context(|| "write memory.swap.max=0".into())?,
                 }
             }
             if let Some(c) = limits.cpu_millis {
@@ -119,8 +137,13 @@ impl Cgroups {
 
 #[derive(Debug)]
 pub(crate) struct Cgroup {
+    /// For messages only; the descriptors below are what is used.
     path: PathBuf,
+    dir: OwnedFd,
+    base_dir: Arc<OwnedFd>,
+    name: String,
     has_kill: bool,
+    removed: AtomicBool,
 }
 
 #[derive(Debug)]
@@ -130,25 +153,48 @@ pub(crate) struct Stats {
 }
 
 impl Cgroup {
-    fn set(&self, file: &str, value: &str) -> Result<()> {
-        fs::write(self.path.join(file), value).context(|| format!("write {file}={value}"))
+    /// The cgroup `name` under `base`, which must exist.
+    fn open(base: &Path, base_dir: &Arc<OwnedFd>, name: String, has_kill: bool) -> Result<Cgroup> {
+        let path = base.join(&name);
+        let dir = open_dir(Some(base_dir.as_fd()), Path::new(&name)).context(|| format!("open {}", path.display()))?;
+        Ok(Cgroup { path, dir, base_dir: Arc::clone(base_dir), name, has_kill, removed: AtomicBool::new(false) })
     }
 
-    /// Opened before fork so the child can join with a single write.
-    pub fn procs_fd(&self) -> Result<OwnedFd> {
-        let f = fs::OpenOptions::new()
-            .write(true)
-            .open(self.path.join("cgroup.procs"))
-            .context(|| "open cgroup.procs".into())?;
-        Ok(f.into())
+    /// The cgroup's directory, which a child can be started in.
+    pub fn dir(&self) -> BorrowedFd<'_> {
+        self.dir.as_fd()
+    }
+
+    fn set(&self, file: &str, value: &str) -> Result<()> {
+        self.write(file, value).context(|| format!("write {file}={value}"))
+    }
+
+    fn file(&self, file: &str, flags: OFlags) -> io::Result<fs::File> {
+        let fd = rustix::fs::openat(&self.dir, file, flags | OFlags::CLOEXEC, Mode::from_raw_mode(0o644))?;
+        Ok(fd.into())
+    }
+
+    fn write(&self, file: &str, value: &str) -> io::Result<()> {
+        self.file(file, OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC)?.write_all(value.as_bytes())
+    }
+
+    fn read(&self, file: &str) -> io::Result<String> {
+        let mut text = String::new();
+        self.file(file, OFlags::RDONLY)?.read_to_string(&mut text)?;
+        Ok(text)
+    }
+
+    /// For a child to join the cgroup with a single write.
+    pub fn procs_fd(&self) -> io::Result<OwnedFd> {
+        Ok(self.file("cgroup.procs", OFlags::WRONLY)?.into())
     }
 
     fn request_frozen(&self, frozen: bool) -> io::Result<()> {
-        fs::write(self.path.join("cgroup.freeze"), if frozen { "1" } else { "0" })
+        self.write("cgroup.freeze", if frozen { "1" } else { "0" })
     }
 
     pub fn is_frozen(&self) -> bool {
-        fs::read_to_string(self.path.join("cgroup.events")).is_ok_and(|e| e.lines().any(|l| l.trim() == "frozen 1"))
+        self.read("cgroup.events").is_ok_and(|e| e.lines().any(|l| l.trim() == "frozen 1"))
     }
 
     /// Kills every task in the cgroup. Without `cgroup.kill` the cgroup is
@@ -157,12 +203,12 @@ impl Cgroup {
     /// up, or a few rounds have passed.
     pub fn kill(&self) -> io::Result<()> {
         if self.has_kill {
-            return fs::write(self.path.join("cgroup.kill"), "1");
+            return self.write("cgroup.kill", "1");
         }
         self.request_frozen(true)?;
         let mut killed = HashSet::new();
         for _ in 0..KILL_ROUNDS {
-            let procs = fs::read_to_string(self.path.join("cgroup.procs"))?;
+            let procs = self.read("cgroup.procs")?;
             let pids: Vec<i32> = procs.lines().filter_map(|l| l.trim().parse().ok()).collect();
             let fresh: Vec<_> = pids.iter().filter(|&&p| killed.insert(p)).filter_map(|&p| Pid::from_raw(p)).collect();
             if pids.is_empty() || (fresh.is_empty() && self.is_frozen()) {
@@ -177,7 +223,7 @@ impl Cgroup {
     }
 
     pub fn stats(&self) -> Stats {
-        let read = |f: &str| fs::read_to_string(self.path.join(f)).unwrap_or_default();
+        let read = |f: &str| self.read(f).unwrap_or_default();
         let field = |text: &str, key: &str| text.lines().find_map(|l| l.strip_prefix(key)?.trim().parse::<u64>().ok());
         let cpu = read("cpu.stat");
         let usage = match (field(&cpu, "user_usec "), field(&cpu, "system_usec ")) {
@@ -192,8 +238,19 @@ impl Cgroup {
         Stats { usage, oom_killed }
     }
 
+    fn remove(&self) -> rustix::io::Result<()> {
+        if self.removed.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let r = rustix::fs::unlinkat(&*self.base_dir, &self.name, AtFlags::REMOVEDIR);
+        if !matches!(r, Err(rustix::io::Errno::BUSY)) {
+            self.removed.store(true, Ordering::Relaxed);
+        }
+        r
+    }
+
     pub fn remove_if_empty(&self) {
-        let _ = fs::remove_dir(&self.path);
+        let _ = self.remove();
     }
 
     /// Kills whatever is left and removes the cgroup. Waits for killed tasks
@@ -201,8 +258,8 @@ impl Cgroup {
     pub fn destroy(&self) {
         let mut killed = false;
         for _ in 0..200 {
-            match fs::remove_dir(&self.path) {
-                Err(e) if e.raw_os_error() == Some(libc::EBUSY) => {
+            match self.remove() {
+                Err(rustix::io::Errno::BUSY) => {
                     if !killed {
                         let _ = self.kill();
                         killed = true;
@@ -246,8 +303,9 @@ pub(crate) fn request_frozen_all<'a>(cgroups: &[&'a Cgroup], frozen: bool) -> Re
 
 /// Removes per-process cgroups (`p` and a process id) left by an earlier
 /// run, with whatever still runs in them. `leaf` is never one of them.
-fn remove_stale(base: &Path, leaf: &str) {
+fn remove_stale(base: &Path, base_dir: &Arc<OwnedFd>, leaf: &str) {
     let Ok(entries) = fs::read_dir(base) else { return };
+    let has_kill = base.join("cgroup.kill").exists();
     for e in entries.flatten() {
         let name = e.file_name();
         let stale = name
@@ -257,9 +315,22 @@ fn remove_stale(base: &Path, leaf: &str) {
             .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
         if stale && e.file_type().is_ok_and(|t| t.is_dir()) {
             tracing::warn!(cgroup = %e.path().display(), "removing a stale per-process cgroup");
-            Cgroup { path: e.path(), has_kill: base.join("cgroup.kill").exists() }.destroy();
+            let name = name.to_string_lossy().into_owned();
+            if let Ok(cg) = Cgroup::open(base, base_dir, name, has_kill) {
+                cg.destroy();
+            }
         }
     }
+}
+
+/// Opens a directory to address files in it, relative to `at` if given.
+fn open_dir(at: Option<BorrowedFd<'_>>, path: &Path) -> io::Result<OwnedFd> {
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    let fd = match at {
+        Some(at) => rustix::fs::openat(at, path, flags, Mode::empty()),
+        None => rustix::fs::open(path, flags, Mode::empty()),
+    };
+    Ok(fd?)
 }
 
 fn mkdir(path: &Path) -> Result<()> {
@@ -283,7 +354,7 @@ mod tests {
         let base = tempfile::tempdir().unwrap();
         let taken = ProcessId::random();
         fs::create_dir(base.path().join(format!("p{taken}"))).unwrap();
-        let cgroups = Cgroups { base: base.path().to_path_buf(), has_kill: true };
+        let cgroups = Cgroups::for_test(base.path());
         assert!(cgroups.create(taken, &Limits::default()).is_err());
         let fresh = ProcessId::random();
         let _cg = cgroups.create(fresh, &Limits::default()).expect("a fresh id gets a fresh cgroup");
@@ -297,7 +368,7 @@ mod tests {
         for d in ["p1", "p23", id.as_str(), "axed", "p", "px1", "other", "pab12"] {
             fs::create_dir(base.path().join(d)).unwrap();
         }
-        remove_stale(base.path(), "pab12");
+        remove_stale(base.path(), &Cgroups::for_test(base.path()).base_dir, "pab12");
         let mut left: Vec<_> =
             fs::read_dir(base.path()).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
         left.sort();
@@ -311,9 +382,13 @@ mod tests {
     #[test]
     fn freezing_skips_vanished_cgroups_and_thaws_on_failure() {
         let base = tempfile::tempdir().unwrap();
-        let cg = |name: &str| Cgroup { path: base.path().join(name), has_kill: true };
+        let cgroups = Cgroups::for_test(base.path());
+        let cg = |name: &str| {
+            fs::create_dir(base.path().join(name)).unwrap();
+            Cgroup::open(base.path(), &cgroups.base_dir, name.into(), true).unwrap()
+        };
         let (live, gone, broken) = (cg("live"), cg("gone"), cg("broken"));
-        fs::create_dir(&live.path).unwrap();
+        fs::remove_dir(&gone.path).unwrap();
         fs::create_dir_all(broken.path.join("cgroup.freeze")).unwrap();
         let freeze_state = || fs::read_to_string(live.path.join("cgroup.freeze")).unwrap();
 
@@ -331,9 +406,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut sleep = std::process::Command::new("sleep");
         sleep.arg("30");
-        let child = crate::reaper::Reaper::global().spawn(&mut sleep).unwrap();
+        #[allow(clippy::zombie_processes, reason = "the reaper thread waits for every child")]
+        let child = crate::reaper::Reaper::global().spawn_locked(|| sleep.spawn().map(|c| c.id() as i32)).unwrap();
         fs::write(dir.path().join("cgroup.procs"), format!("{}\n", child.pid)).unwrap();
-        let cg = Cgroup { path: dir.path().to_path_buf(), has_kill: false };
+        let base = dir.path().parent().unwrap();
+        let name = dir.path().file_name().unwrap().to_str().unwrap().to_string();
+        let cg = Cgroup::open(base, &Cgroups::for_test(base).base_dir, name, false).unwrap();
         cg.kill().unwrap();
         let exit = child.exit.blocking_recv().unwrap();
         assert_eq!(exit.status, crate::ExitStatus::Signaled(libc::SIGKILL));

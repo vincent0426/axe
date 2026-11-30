@@ -94,10 +94,12 @@ pub(super) async fn monitor(
     if !stdin_closed {
         process.stdin.lock().await.sink.take();
     }
-    if let Some(cg) = &process.cgroup {
-        cg.remove_if_empty();
-    }
     on_exit(process.id);
+    // Removing a cgroup costs as much as starting a process; keep it off
+    // this worker. An unkept process's cgroup goes when its record does.
+    if keep && process.cgroup.is_some() {
+        tokio::task::spawn_blocking(move || process.cgroup.as_ref().map(crate::cgroup::Cgroup::remove_if_empty));
+    }
 }
 
 /// How long a pump keeps waiting for output once the leader is gone:

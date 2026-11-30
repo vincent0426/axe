@@ -7,6 +7,7 @@ use std::time::{Duration, SystemTime};
 use crate::error::Error;
 use crate::reaper::{ExitStatus, Usage};
 
+mod clone;
 mod events;
 mod handle;
 mod monitor;
@@ -60,9 +61,7 @@ impl FromStr for ProcessId {
 /// itself cannot leave the root, but a component swapped for a symlink
 /// between the two lookups can still redirect the starting directory. That
 /// is a narrow race, and it grants the process nothing it could not do
-/// itself with `chdir`. Starting in the directory by descriptor (`fchdir`)
-/// would close it, at the cost of forking for every spawn instead of using
-/// `posix_spawn`.
+/// itself with `chdir`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkDir {
     path: PathBuf,
