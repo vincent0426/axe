@@ -32,3 +32,32 @@ html.dark [data-callout-type="info"] [data-component-part="callout-content"] {
   color: #DD5516 !important;
   fill: currentColor;
 }
+
+/* Warnings keep an amber cue, muted to sit with the brand color. */
+[data-callout-type="warning"] {
+  border-color: rgb(180 120 30 / 0.30) !important;
+  background-color: rgb(180 120 30 / 0.06) !important;
+}
+html.dark [data-callout-type="warning"] {
+  border-color: rgb(214 160 70 / 0.30) !important;
+  background-color: rgb(214 160 70 / 0.07) !important;
+}
+[data-callout-type="warning"] [data-component-part="callout-content"] {
+  color: rgb(55 65 81) !important;
+}
+html.dark [data-callout-type="warning"] [data-component-part="callout-content"] {
+  color: rgb(214 211 209) !important;
+}
+
+/* Keep identifiers and flags whole instead of breaking them mid-word. */
+td code,
+th code {
+  word-break: normal !important;
+  overflow-wrap: normal !important;
+  white-space: nowrap;
+}
+@media (min-width: 640px) {
+  :not(pre) > code {
+    white-space: nowrap;
+  }
+}

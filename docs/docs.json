@@ -11,7 +11,10 @@
     "light": "/assets/axe-logo-light.png",
     "dark": "/assets/axe-logo-dark.png"
   },
-  "favicon": "/assets/favicon.png",
+  "favicon": {
+    "light": "/assets/favicon.png",
+    "dark": "/assets/favicon-dark.png"
+  },
   "navigation": {
     "groups": [
       {
@@ -76,10 +79,12 @@
     ]
   },
   "navbar": {
-    "primary": {
-      "type": "github",
-      "href": "https://github.com/vincent0426/axe"
-    }
+    "links": [
+      {
+        "label": "GitHub",
+        "href": "https://github.com/vincent0426/axe"
+      }
+    ]
   },
   "footer": {
     "socials": {

@@ -1,6 +1,5 @@
 ---
-title: "Design"
-sidebarTitle: "Design decisions"
+title: "Design decisions"
 description: "How AXE works, the decisions behind it, and what it leaves out on purpose."
 ---
 
