@@ -382,19 +382,27 @@ fn grpc_router(
     agent_sandbox: bool,
     agent_substrate: bool,
 ) -> Result<tonic::transport::server::Router, Box<dyn std::error::Error>> {
-    let reflection = tonic_reflection::server::Builder::configure()
-        .register_encoded_file_descriptor_set(axe_proto::FILE_DESCRIPTOR_SET)
-        .build_v1()?;
+    use adapters::agent_substrate::{FileSystemService, ProcessService as SubstrateProcess};
+    use axe_proto::ateenv::v1alpha::file_system_service_server::FileSystemServiceServer;
+    use axe_proto::ateenv::v1alpha::process_service_server::ProcessServiceServer as SubstrateProcessServer;
+    use tonic::server::NamedService;
+
     let auth = auth::GrpcAuth(token);
     let d = || Arc::clone(daemon);
+    let mut services = vec![
+        <ProcessesServer<native::processes::Processes> as NamedService>::NAME,
+        <FilesServer<native::files::Files> as NamedService>::NAME,
+        <SystemServer<native::system::System> as NamedService>::NAME,
+    ];
     let mut router = tonic::transport::Server::builder()
         .http2_keepalive_interval(Some(Duration::from_secs(20)))
         .http2_keepalive_timeout(Some(Duration::from_secs(10)))
         .add_service(ProcessesServer::with_interceptor(native::processes::Processes::new(d()), auth.clone()))
         .add_service(FilesServer::with_interceptor(native::files::Files::new(d()), auth.clone()))
-        .add_service(SystemServer::with_interceptor(native::system::System::new(d()), auth.clone()))
-        .add_service(reflection);
+        .add_service(SystemServer::with_interceptor(native::system::System::new(d()), auth.clone()));
     if agent_sandbox {
+        services.push(<ProcessServiceServer<agent_sandbox::process::ProcessService> as NamedService>::NAME);
+        services.push(<FileWatcherServiceServer<agent_sandbox::watcher::WatcherService> as NamedService>::NAME);
         router = router
             .add_service(ProcessServiceServer::with_interceptor(
                 agent_sandbox::process::ProcessService::new(d()),
@@ -406,14 +414,20 @@ fn grpc_router(
             ));
     }
     if agent_substrate {
-        use adapters::agent_substrate::{FileSystemService, ProcessService};
-        use axe_proto::ateenv::v1alpha::file_system_service_server::FileSystemServiceServer;
-        use axe_proto::ateenv::v1alpha::process_service_server::ProcessServiceServer as SubstrateProcessServer;
+        services.push(<SubstrateProcessServer<SubstrateProcess> as NamedService>::NAME);
+        services.push(<FileSystemServiceServer<FileSystemService> as NamedService>::NAME);
         router = router
-            .add_service(SubstrateProcessServer::with_interceptor(ProcessService::new(d()), auth.clone()))
-            .add_service(FileSystemServiceServer::with_interceptor(FileSystemService::new(d()), auth));
+            .add_service(SubstrateProcessServer::with_interceptor(SubstrateProcess::new(d()), auth.clone()))
+            .add_service(FileSystemServiceServer::with_interceptor(FileSystemService::new(d()), auth.clone()));
     }
-    Ok(router)
+    // Reflection lists only the services served, and needs the token like
+    // they do, as in sandboxd.
+    let reflection = services
+        .into_iter()
+        .fold(tonic_reflection::server::Builder::configure(), |b, name| b.with_service_name(name))
+        .register_encoded_file_descriptor_set(axe_proto::FILE_DESCRIPTOR_SET)
+        .build_v1()?;
+    Ok(router.add_service(tonic::service::interceptor::InterceptedService::new(reflection, auth)))
 }
 
 /// Marks every descriptor above stderr close-on-exec. Whatever started axed
