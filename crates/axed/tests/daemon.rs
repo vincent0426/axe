@@ -957,3 +957,33 @@ async fn grpc_clients_that_never_finish_the_handshake_are_dropped() {
     .unwrap();
     assert!(closed < Duration::from_secs(20), "closed after {closed:?}");
 }
+
+const CAP_SYS_ADMIN: u32 = 21;
+
+/// Whether this process, and so the daemon it starts, has `cap`.
+fn has_capability(cap: u32) -> bool {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let eff = status.lines().find_map(|l| l.strip_prefix("CapEff:")).unwrap();
+    u64::from_str_radix(eff.trim(), 16).unwrap() & (1 << cap) != 0
+}
+
+/// A Configure that fails changes nothing, and entropy the kernel refuses
+/// does not fail it, so retrying never counts a resume twice.
+#[tokio::test]
+async fn configure_checks_everything_before_recording_the_resume() {
+    let d = start(&[]).await;
+    let mut system = SystemClient::new(d.channel.clone());
+    let before_1970 = pb::ConfigureRequest {
+        wall_time: Some(prost_types::Timestamp { seconds: -1, nanos: 0 }),
+        entropy: vec![7; 64].into(),
+        resumed: true,
+    };
+    let err = system.configure(before_1970).await.unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument, "{err:?}");
+    assert_eq!(system.info(pb::InfoRequest {}).await.unwrap().into_inner().generation, 0);
+
+    let with_entropy = pb::ConfigureRequest { wall_time: None, entropy: vec![7; 64].into(), resumed: true };
+    let r = system.configure(with_entropy).await.expect("entropy is best effort").into_inner();
+    assert_eq!(r.generation, 1);
+    assert_eq!(r.entropy_added, has_capability(CAP_SYS_ADMIN));
+}

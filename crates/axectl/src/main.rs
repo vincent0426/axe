@@ -403,8 +403,13 @@ async fn run(cli: Cli) -> Result<u8, String> {
             };
             let r = c.system.configure(req).await.map_err(status)?.into_inner();
             let step = r.clock_correction.unwrap_or_default();
+            let entropy = match (no_entropy, r.entropy_added) {
+                (true, _) => "",
+                (false, true) => ", entropy added",
+                (false, false) => ", entropy not added (axed needs CAP_SYS_ADMIN)",
+            };
             println!(
-                "generation {}, clock stepped {:.3}s",
+                "generation {}, clock stepped {:.3}s{entropy}",
                 r.generation,
                 step.seconds as f64 + f64::from(step.nanos) / 1e9
             );

@@ -56,16 +56,27 @@ impl pb::system_server::System for System {
     async fn configure(&self, req: Request<pb::ConfigureRequest>) -> Result<Response<pb::ConfigureResponse>, Status> {
         let req = req.into_inner();
         let life = self.daemon.supervisor.lifecycle();
+        let wall_time = req
+            .wall_time
+            .map(|t| {
+                SystemTime::try_from(t)
+                    .ok()
+                    .filter(|t| *t >= SystemTime::UNIX_EPOCH)
+                    .ok_or_else(|| Status::invalid_argument("wall_time is out of range"))
+            })
+            .transpose()?;
+        let correction = match wall_time {
+            Some(host) => life.set_wall_clock(host, CLOCK_TOLERANCE).map_err(status)?,
+            None => None,
+        };
+        // The kernel pool already has its own entropy; what the host adds
+        // is a bonus that needs CAP_SYS_ADMIN, so it never fails the request.
+        let entropy_added = !req.entropy.is_empty()
+            && axe::lifecycle::add_entropy(&req.entropy)
+                .inspect_err(|e| tracing::warn!(error = %e, "could not add the host's entropy"))
+                .is_ok();
         if req.resumed {
             life.resumed();
-        }
-        let mut correction = None;
-        if let Some(t) = req.wall_time {
-            let host = SystemTime::try_from(t).map_err(|_| Status::invalid_argument("wall_time is out of range"))?;
-            correction = life.set_wall_clock(host, CLOCK_TOLERANCE).map_err(status)?;
-        }
-        if !req.entropy.is_empty() {
-            axe::lifecycle::add_entropy(&req.entropy).map_err(status)?;
         }
         Ok(Response::new(pb::ConfigureResponse {
             clock_correction: correction.and_then(|step| {
@@ -77,6 +88,7 @@ impl pb::system_server::System for System {
                 Some(d)
             }),
             generation: life.generation(),
+            entropy_added,
         }))
     }
 

@@ -110,13 +110,13 @@ Firecracker freezes the guest clocks across the snapshot, so timeouts stay corre
 axectl resumed
 ```
 
-It sends the host's wall time and 64 bytes of fresh entropy, and prints the new generation and how far the clock was stepped, in the form `generation N, clock stepped S.SSSs`. axed handles it in this order, stopping at the first error:
+It sends the host's wall time and 64 bytes of fresh entropy, and prints the new generation, how far the clock was stepped, and whether the entropy was added, in the form `generation N, clock stepped S.SSSs, entropy added`. axed checks the request, then handles it in this order:
 
-1. Records the resume, which increments the generation.
-2. Steps the guest's wall clock to the host's time if it is more than 50 ms off. This needs `CAP_SYS_TIME`.
-3. Adds the entropy to the guest's random pool, so clones of one snapshot stop sharing random state. This needs `CAP_SYS_ADMIN`.
+1. Steps the guest's wall clock to the host's time if it is more than 50 ms off. This needs `CAP_SYS_TIME`; without it the call fails here and nothing else happens.
+2. Adds the entropy to the guest's random pool, so clones of one snapshot stop sharing random state. This needs `CAP_SYS_ADMIN`. It is best effort: without the capability the entropy is skipped and the output says `entropy not added`.
+3. Records the resume, which increments the generation.
 
-axed has both capabilities as root PID 1, as in this setup. Where it lacks `CAP_SYS_ADMIN`, pass `--no-entropy`, which skips only step 3.
+axed has both capabilities as root PID 1, as in this setup. `--no-entropy` skips step 2.
 
 To quiesce processes before the snapshot, run `axectl freeze` first and `axectl freeze --thaw` after restore. Freezing needs cgroups. See [Snapshots](/snapshots).
 

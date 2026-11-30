@@ -264,7 +264,7 @@ axectl freeze [--thaw]
 
 ### resumed
 
-After restoring a snapshot, send axed this machine's wall time and 64 bytes of fresh entropy, and record a resume. Prints the new generation and how far the clock was stepped. Run it from the host side, where the clock is right.
+After restoring a snapshot, send axed this machine's wall time and 64 bytes of fresh entropy, and record a resume. Prints the new generation, how far the clock was stepped, and whether the entropy was added. Run it from the host side, where the clock is right.
 
 ```sh
 axectl resumed [--no-entropy]
@@ -274,7 +274,7 @@ axectl resumed [--no-entropy]
   Skip the entropy step.
 </ParamField>
 
-axed records the resume first, then steps its wall clock if it is more than 50 ms off (needs `CAP_SYS_TIME`), then adds the entropy (needs `CAP_SYS_ADMIN`). It stops at the first step that fails; the resume stays recorded. `--no-entropy` skips only the last step, so without `CAP_SYS_TIME` the command still fails when the clock is off.
+axed steps its wall clock if it is more than 50 ms off (needs `CAP_SYS_TIME`), then adds the entropy (needs `CAP_SYS_ADMIN`), then records the resume. Without `CAP_SYS_TIME` the command fails when the clock is off, and no resume is recorded. The entropy is best effort: without `CAP_SYS_ADMIN` it is skipped and the output says `entropy not added`.
 
 Uses `System.Configure` with `resumed: true`. See [Snapshots](/snapshots).
 

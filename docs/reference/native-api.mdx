@@ -496,13 +496,16 @@ Applies host-provided state when a sandbox is bound or after a resume. Call it a
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `wall_time` | Timestamp | The host's current time. The guest's wall clock is stepped when it is off by more than 50 ms. Needs `CAP_SYS_TIME`. A time before 1970 or out of range fails with `INVALID_ARGUMENT`. |
-| `entropy` | bytes | Credited to the kernel entropy pool, so clones of one snapshot stop sharing random state. Needs `CAP_SYS_ADMIN`. |
-| `resumed` | bool | Record a resume the clocks did not reveal. Increments the generation. It is recorded before the clock and entropy are applied, so it counts even if one of them fails. |
+| `entropy` | bytes | Credited to the kernel entropy pool, so clones of one snapshot stop sharing random state. Needs `CAP_SYS_ADMIN`. Best effort: without the capability the bytes are dropped and the call still succeeds. |
+| `resumed` | bool | Record a resume the clocks did not reveal. Increments the generation. It is recorded last, after the clock is stepped, so a call that fails does not count as a resume. |
+
+The whole request is checked before anything changes.
 
 | Response field | Type | Meaning |
 | --- | --- | --- |
 | `clock_correction` | Duration | How far the wall clock was stepped, positive for forward. Unset when it was not stepped. |
 | `generation` | uint64 | The generation after this call. |
+| `entropy_added` | bool | Whether the entropy reached the kernel pool. False when none was sent or axed lacks `CAP_SYS_ADMIN`. |
 
 ### Freeze
 

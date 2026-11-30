@@ -110,19 +110,19 @@ Freezing is optional. A memory snapshot is consistent without it; Freeze gives y
 | --- | --- |
 | `resumed` | Records a resume and increments `generation`, for platforms whose clocks show nothing. |
 | `wall_time` | Steps `CLOCK_REALTIME` to this time if it is off by more than 50 ms. Needs `CAP_SYS_TIME` when a step is needed. The step itself does not count as a resume. |
-| `entropy` | Credits these bytes to the kernel entropy pool, so clones of one snapshot stop sharing random state. Needs `CAP_SYS_ADMIN`. |
+| `entropy` | Credits these bytes to the kernel entropy pool, so clones of one snapshot stop sharing random state. Needs `CAP_SYS_ADMIN`; without it the bytes are dropped and the call still succeeds. |
 
-The response carries `clock_correction` (positive when the clock moved forward) and the new `generation`.
+The response carries `clock_correction` (positive when the clock moved forward), the new `generation`, and `entropy_added`, which says whether the kernel took the entropy.
 
 `axectl resumed` sends the local wall time, 64 bytes of fresh entropy, and `resumed: true`:
 
 ```sh
-axectl resumed                  # generation 1, clock stepped 0.000s
-axectl resumed --no-entropy     # when axed lacks CAP_SYS_ADMIN
+axectl resumed                  # generation 1, clock stepped 0.000s, entropy added
+axectl resumed --no-entropy     # generation 2, clock stepped 0.000s
 ```
 
 <Warning>
-  axed applies the fields in the order of the table: it records the resume first, then steps the wall clock, then adds entropy. It stops at the first step that fails and returns that error, but the resume is already recorded by then. A clock step without `CAP_SYS_TIME` fails with `PERMISSION_DENIED: setting the clock needs CAP_SYS_TIME`, and then no entropy is added. Adding entropy without `CAP_SYS_ADMIN` fails with `PERMISSION_DENIED: adding entropy needs CAP_SYS_ADMIN`. The default image runs axed without either capability, so use `--no-entropy`, or leave `entropy` empty, and make sure the clock is within 50 ms or grant `CAP_SYS_TIME`.
+  axed checks the whole request first, then steps the wall clock, then adds entropy, and records the resume last. A request that fails changes nothing that comes after the failure, and in particular does not count as a resume, so retrying it never inflates the generation. A clock step without `CAP_SYS_TIME` fails with `PERMISSION_DENIED: setting the clock needs CAP_SYS_TIME`. Entropy is best effort: without `CAP_SYS_ADMIN` it is skipped, `entropy_added` is false and `axectl resumed` prints `entropy not added`. The default image runs axed without either capability, so make sure the clock is within 50 ms or grant `CAP_SYS_TIME`.
 </Warning>
 
 `axectl resumed` uses the clock of the machine where `axectl` runs, so run it on the host or wherever the time is right.
@@ -134,7 +134,7 @@ axectl resumed --no-entropy     # when axed lacks CAP_SYS_ADMIN
     gVisor's clocks reveal the suspend on their own: boot time includes it and monotonic time does not, so detection is automatic and timers are unaffected. gVisor offers no delegated cgroup, so `Freeze` is not available. After a checkpoint and restore, a detached process keeps running, replay from offset 0 is intact, generation becomes 1 with a gap about as long as the suspension, and a timeout fires after its full running time. See [gVisor](/deploy/gvisor).
   </Accordion>
   <Accordion title="Firecracker">
-    Firecracker freezes the guest's clocks across a snapshot, so timeouts stay right without help, but the guest's wall clock falls behind and nothing in the clocks reveals the resume. Call `System.Configure` (`axectl resumed`) after every restore: it records the resume, steps the clock and adds entropy. Clients reconnect through the surviving vsock listener. axed manages the guest's cgroup v2 hierarchy there, so `Freeze` is available. See [Firecracker](/deploy/firecracker).
+    Firecracker freezes the guest's clocks across a snapshot, so timeouts stay right without help, but the guest's wall clock falls behind and nothing in the clocks reveals the resume. Call `System.Configure` (`axectl resumed`) after every restore: it steps the clock, adds entropy and records the resume. Clients reconnect through the surviving vsock listener. axed manages the guest's cgroup v2 hierarchy there, so `Freeze` is available. See [Firecracker](/deploy/firecracker).
   </Accordion>
   <Accordion title="Cold boot fallback">
     Some platforms, Agent Substrate among them, restore from the persisted disk instead of memory when a memory snapshot is not available. That is a cold boot: axed starts fresh with a new `instance_id` and generation 0, and process ids from before return `NOT_FOUND`. Files on the persisted disk remain. Compare `instance_id` on every reconnect to tell the two cases apart. See [Agent Substrate](/deploy/agent-substrate).
