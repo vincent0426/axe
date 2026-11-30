@@ -130,7 +130,7 @@ These apply to every protocol, to each process whose request leaves the limit un
 </ParamField>
 
 <ParamField path="--default-max-tasks" type="integer">
-  Task limit for a process whose request sets none: cgroup `pids.max`, or `RLIMIT_NPROC` without cgroups.
+  Task limit for a process whose request sets none: cgroup `pids.max`, or `RLIMIT_NPROC` without cgroups, which the kernel does not apply to root.
 </ParamField>
 
 <ParamField path="--max-timeout" type="DURATION">

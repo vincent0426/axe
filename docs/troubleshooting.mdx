@@ -57,6 +57,7 @@ Without cgroups, a memory limit becomes `RLIMIT_AS` and a task limit becomes `RL
 
 - `RLIMIT_AS` caps each process's virtual address space, not the tree's memory use. A runtime that reserves large address ranges up front can fail to start under a limit well above what it actually uses.
 - `RLIMIT_NPROC` counts every process of the user, including ones axed did not start, so a process can hit it with few children of its own.
+- The kernel does not apply `RLIMIT_NPROC` to root or to processes with `CAP_SYS_RESOURCE` or `CAP_SYS_ADMIN`, so a task limit does nothing for commands that run as root. Run them as another user with `--default-user`.
 - OOM kills are never reported as `oom-killed`.
 - A kill reaches the process group and every descendant axed finds through `/proc`. A descendant that moved to its own process group and whose parent has exited is no longer found, so it can survive the kill.
 
