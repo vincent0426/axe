@@ -90,14 +90,14 @@ Compared with sandboxd, both built for production and run on the same machine:
 | | AXE | sandboxd |
 | --- | --- | --- |
 | Memory at idle | 4.6 MiB | 30.4 MiB |
-| Threads with 100 processes running | 5 | 105 |
-| Startup | 2.8 ms | 11.5 ms |
-| Command latency, 99th percentile | 0.60 ms | 1.43 ms |
-| Output streaming, 4 streams | 1.5 GB/s | 0.76 GB/s |
-| 64 MiB download | 12.8 ms | 12.8 ms |
-| 64 MiB upload | 39.7 ms | 28.8 ms |
+| Threads with 100 processes running | 5 | 106 |
+| Startup | 4.3 ms | 17.7 ms |
+| Command latency, 99th percentile | 0.85 ms | 1.85 ms |
+| Output streaming, 4 streams | 1.0 GB/s | 0.43 GB/s |
+| 64 MiB download | 13.2 ms | 12.4 ms |
+| 64 MiB upload | 53.4 ms | 54.9 ms |
 
-sandboxd is faster at uploads. [The benchmark write-up](https://axe-engine.mintlify.site/benchmark) explains how these were measured and why.
+File transfers are about even. [The benchmark write-up](https://axe-engine.mintlify.site/benchmark) explains how these were measured and why.
 
 ## Platform support
 
