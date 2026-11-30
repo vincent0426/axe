@@ -19,8 +19,12 @@
 //! share a chunk, and the log keeps at most one chunk per
 //! [`CHUNK_OVERHEAD`] bytes of capacity, evicting the oldest beyond that.
 //! Output chopped into tiny writes on alternating streams therefore keeps
-//! less than `capacity` bytes, and the log never holds much more than
-//! twice its capacity in memory.
+//! less than `capacity` bytes. A chunk may also sit in a larger buffer
+//! than its bytes need, shared with nobody so that it costs no copy; when
+//! that unused room and the chunks' overhead together would exceed the
+//! capacity, the oldest such chunks are copied into buffers of their own
+//! size. Either way the log never holds much more than twice its capacity
+//! in memory.
 
 use std::collections::{HashMap, VecDeque};
 use std::pin::pin;
@@ -99,6 +103,8 @@ struct Stored {
     stream: Stream,
     stream_offset: u64,
     data: Data,
+    /// Room in the chunk's buffer beyond its bytes.
+    slack: usize,
 }
 
 #[derive(Debug)]
@@ -152,6 +158,10 @@ struct State {
     end: u64,
     capacity: usize,
     max_chunks: usize,
+    /// Every chunk's slack together, and the offsets of the chunks with
+    /// some, oldest first.
+    slack: usize,
+    slack_at: VecDeque<u64>,
     closed: bool,
     next_reader: u64,
     lossless: HashMap<u64, u64>,
@@ -192,7 +202,8 @@ impl State {
         new_start <= min
     }
 
-    fn append(&mut self, stream: Stream, data: Bytes) {
+    fn append(&mut self, stream: Stream, data: Bytes, alloc: usize) {
+        let len = data.len();
         let offset = self.end;
         self.end += data.len() as u64;
         let total = match stream {
@@ -205,12 +216,46 @@ impl State {
             if let Some(last) = self.chunks.back_mut() {
                 last.freeze();
             }
-            let data = if data.len() < COALESCE_BYTES { Data::Open(data.to_vec()) } else { Data::Shared(data) };
-            self.chunks.push_back(Stored { offset, stream, stream_offset, data });
+            let (data, slack) = if data.len() < COALESCE_BYTES {
+                (Data::Open(data.to_vec()), 0)
+            } else {
+                (Data::Shared(data), alloc.saturating_sub(len))
+            };
+            if slack > 0 {
+                self.slack += slack;
+                self.slack_at.push_back(offset);
+            }
+            self.chunks.push_back(Stored { offset, stream, stream_offset, data, slack });
         } else if let Some(Stored { data: Data::Open(v), .. }) = self.chunks.back_mut() {
             v.extend_from_slice(&data);
         }
         self.evict();
+        self.compact();
+    }
+
+    /// For an evicted chunk, always the oldest.
+    fn forget_slack(&mut self, chunk: &Stored) {
+        if chunk.slack > 0 {
+            self.slack -= chunk.slack;
+            self.slack_at.pop_front();
+        }
+    }
+
+    /// Copies the oldest chunks with slack into buffers of their own size
+    /// until slack and overhead together fit the capacity again. That can
+    /// always be done: the chunk count alone fits.
+    fn compact(&mut self) {
+        while (self.chunks.len() * CHUNK_OVERHEAD + self.slack) > self.max_chunks * CHUNK_OVERHEAD {
+            let Some(offset) = self.slack_at.pop_front() else { return };
+            let idx = self.chunks.partition_point(|c| c.offset < offset);
+            if let Some(c) = self.chunks.get_mut(idx).filter(|c| c.offset == offset && c.slack > 0) {
+                if let Data::Shared(b) = &c.data {
+                    c.data = Data::Shared(Bytes::copy_from_slice(b));
+                }
+                self.slack -= c.slack;
+                c.slack = 0;
+            }
+        }
     }
 
     #[allow(clippy::expect_used, reason = "the chunk count and retained bytes are only nonzero while chunks remain")]
@@ -218,6 +263,7 @@ impl State {
         while self.chunks.len() > self.max_chunks {
             let front = self.chunks.pop_front().expect("more chunks than the maximum");
             self.start = front.end();
+            self.forget_slack(&front);
         }
         while self.retained() > self.capacity {
             let excess = self.retained() - self.capacity;
@@ -225,9 +271,15 @@ impl State {
             let len = front.len();
             if len <= excess {
                 self.start += len as u64;
-                self.chunks.pop_front();
+                let front = self.chunks.pop_front().expect("retained bytes imply a chunk");
+                self.forget_slack(&front);
             } else {
                 front.advance(excess);
+                if front.slack > 0
+                    && let Some(at) = self.slack_at.front_mut()
+                {
+                    *at = front.offset;
+                }
                 self.start += excess as u64;
             }
         }
@@ -274,6 +326,8 @@ impl OutputLog {
                 end: 0,
                 capacity,
                 max_chunks: (capacity / CHUNK_OVERHEAD).max(1),
+                slack: 0,
+                slack_at: VecDeque::new(),
                 closed: false,
                 next_reader: 0,
                 lossless: HashMap::new(),
@@ -300,15 +354,23 @@ impl OutputLog {
 
     /// Appends `data`, waiting while lossless readers would lose bytes.
     /// Chunks larger than the capacity are split.
-    pub(crate) async fn write(&self, stream: Stream, mut data: Bytes) {
+    #[cfg(test)]
+    pub(crate) async fn write(&self, stream: Stream, data: Bytes) {
+        let alloc = data.len();
+        self.write_in(stream, data, alloc).await;
+    }
+
+    /// Like `write`, for `data` that keeps a buffer of `alloc` bytes alive
+    /// for as long as it is retained.
+    pub(crate) async fn write_in(&self, stream: Stream, mut data: Bytes, alloc: usize) {
         while !data.is_empty() {
             let take = data.len().min(self.lock().capacity);
             let part = data.split_to(take);
-            self.write_part(stream, part).await;
+            self.write_part(stream, part, alloc).await;
         }
     }
 
-    async fn write_part(&self, stream: Stream, data: Bytes) {
+    async fn write_part(&self, stream: Stream, data: Bytes, alloc: usize) {
         loop {
             let mut consumed = pin!(self.consumed.notified());
             consumed.as_mut().enable();
@@ -318,7 +380,7 @@ impl OutputLog {
                     return;
                 }
                 if s.admits(stream, data.len()) {
-                    s.append(stream, data);
+                    s.append(stream, data, alloc);
                     drop(s);
                     self.appended.notify_waiters();
                     return;
@@ -515,6 +577,56 @@ mod tests {
         assert_eq!(r.try_next(), Some(chunk(0, Stream::Stdout, b"a")));
         writer.await.unwrap();
         assert_eq!(log.window(), Window { start: 1, end: 3 });
+    }
+
+    /// Stands in for a pooled buffer: says when it is freed.
+    struct Owner(Vec<u8>, Arc<std::sync::atomic::AtomicUsize>);
+
+    impl AsRef<[u8]> for Owner {
+        fn as_ref(&self) -> &[u8] {
+            &self.0
+        }
+    }
+
+    impl Drop for Owner {
+        fn drop(&mut self) {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// The slack bookkeeping matches the chunks, and fits the capacity.
+    fn check_slack(log: &OutputLog) {
+        let s = log.lock();
+        let with_slack: Vec<_> = s.chunks.iter().filter(|c| c.slack > 0).collect();
+        assert_eq!(s.slack, with_slack.iter().map(|c| c.slack).sum::<usize>());
+        assert!(s.slack_at.iter().eq(with_slack.iter().map(|c| &c.offset)));
+        assert!(s.chunks.len() * CHUNK_OVERHEAD + s.slack <= s.max_chunks * CHUNK_OVERHEAD, "slack {}", s.slack);
+    }
+
+    #[tokio::test]
+    async fn chunks_in_mostly_empty_buffers_are_copied_out_before_they_cost_more_than_the_capacity() {
+        let capacity = 64 << 10;
+        let quarter = capacity / 4;
+        let freed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let log = OutputLog::new(capacity);
+        for i in 0..4u8 {
+            let data = Bytes::from_owner(Owner(vec![i; quarter], Arc::clone(&freed)));
+            log.write_in(Stream::Stdout, data, capacity).await;
+        }
+        assert_eq!(log.window(), Window { start: 0, end: capacity as u64 }, "every byte is still retained");
+        check_slack(&log);
+        assert_eq!(freed.load(std::sync::atomic::Ordering::Relaxed), 3, "the oldest buffers went back");
+        let mut r = log.reader(None, Delivery::Lossy).unwrap();
+        for i in 0..4u8 {
+            assert!(matches!(r.try_next(), Some(Item::Chunk(c)) if c.data[..] == vec![i; quarter][..]));
+        }
+
+        // Evicting and trimming chunks keeps the slack bookkeeping exact.
+        for n in 0..200 {
+            let len = 4096 + (n * 7919) % (capacity - 4096);
+            log.write_in(Stream::Stdout, Bytes::from(vec![0; len]), capacity).await;
+            check_slack(&log);
+        }
     }
 
     #[tokio::test]

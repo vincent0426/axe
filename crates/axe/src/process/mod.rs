@@ -10,6 +10,7 @@ use crate::reaper::{ExitStatus, Usage};
 mod events;
 mod handle;
 mod monitor;
+mod pool;
 mod spawn;
 
 pub use events::{Event, Events, Replay};
