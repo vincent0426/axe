@@ -13,12 +13,12 @@ Every fallible engine call returns `axe::Result<T>`, whose error is `axe::Error`
 
 | Variant | Meaning | Examples |
 | --- | --- | --- |
-| `InvalidArgument(String)` | The request is malformed or names the wrong kind of thing. | Empty command; `retain_bytes` above the maximum; invalid signal number; not a directory; FIFO, socket or device; path nested more than 256 levels; more than 40 symlinks; listing past its entry limit; move into itself. |
+| `InvalidArgument(String)` | The request is malformed or names the wrong kind of thing. | Empty command; `retain_bytes` above the maximum; invalid signal number; not a directory; FIFO, socket or device; path nested more than 256 levels; more than 40 symlinks; listing past its entry limit; move into itself; stdin offset plus write length overflows. |
 | `NotFound(String)` | The process, path or program does not exist. | Unknown process; missing path or parent; command not found. |
 | `PermissionDenied(String)` | Confinement or the kernel refused. | Path leaves the root; archive entry escapes; the kernel refused a signal; program not executable. |
-| `FailedPrecondition(String)` | The request is valid but the state does not allow it. | CPU limit or freeze without cgroups; supervisor shutting down; process still running; no stdin; PTY has no EOF to close; resize without a PTY; create-only path exists; stdin offset past what was accepted. |
+| `FailedPrecondition(String)` | The request is valid but the state does not allow it. | CPU limit or freeze without cgroups; supervisor shutting down; process still running; no stdin; PTY has no EOF to close; resize without a PTY; create-only path exists; stdin offset past what was accepted; process exited before reading all of a pending stdin write. |
 | `Conflict(String)` | Something already exists or is in the way. | Name owned by a running process; destination exists; directory not empty; path exists and is not a directory. |
-| `ResourceExhausted(String)` | A bound was reached. | Running processes hold the whole output budget or process table; archive past its limits. |
+| `ResourceExhausted(String)` | A bound was reached. | Running processes hold the whole output budget or process table; archive past its limits; a 65th lossless reader of one process's output; a directory of more than 1,048,576 entries to copy. |
 | `Io { context, source }` | An operating-system error with no specific category. Displays as `<context>: <source>`. | `write: No space left on device`. |
 
 ## gRPC status codes
@@ -33,10 +33,18 @@ Every gRPC API (`axe.v1`, `process.v1`, `watcher.v1`, `ateenv.v1alpha`) maps eng
 | `FailedPrecondition` | `FAILED_PRECONDITION` |
 | `Conflict` | `ALREADY_EXISTS` |
 | `ResourceExhausted` | `RESOURCE_EXHAUSTED` |
-| `Io` with `ENOENT` | `NOT_FOUND` |
-| `Io` with `ENOTDIR` | `NOT_FOUND` |
-| `Io` with `EACCES` or `EPERM` | `PERMISSION_DENIED` |
-| Any other `Io` | `INTERNAL` |
+
+`Io` errors map by errno:
+
+| errno | gRPC code |
+| --- | --- |
+| `ENOENT`, `ENOTDIR` | `NOT_FOUND` |
+| `EACCES`, `EPERM`, `EROFS` | `PERMISSION_DENIED` |
+| `ENOSPC`, `EDQUOT` | `RESOURCE_EXHAUSTED` |
+| `ENAMETOOLONG`, `ELOOP` | `INVALID_ARGUMENT` |
+| `EEXIST` | `ALREADY_EXISTS` |
+| `ENOTEMPTY`, `EISDIR` | `FAILED_PRECONDITION` |
+| Anything else, or no errno | `INTERNAL` |
 
 <Note>
   `Conflict` becomes `ALREADY_EXISTS` in gRPC even when nothing "exists" in the usual sense, for example removing a non-empty directory without `recursive`.
@@ -70,10 +78,10 @@ The Agent Sandbox REST API returns errors as JSON with `Content-Type: applicatio
 | `ELOOP` | 400 | `INVALID_ARGUMENT` | `too many levels of symbolic links` |
 | `EEXIST`, `ENOTEMPTY` | 409 | `CONFLICT` | The error's text |
 | `EISDIR` | 409 | `CONFLICT` | `path is a directory, not a file` |
-| Anything else | 500 | `INTERNAL` | The error's text |
+| Anything else, or no errno | 500 | `INTERNAL` | The error's text |
 
 <Note>
-  The gRPC and REST mappings differ for some errnos. `EROFS`, `ENOSPC`, `EDQUOT`, `ENAMETOOLONG`, `ELOOP`, `EEXIST`, `ENOTEMPTY` and `EISDIR` are `INTERNAL` over gRPC but have specific REST statuses.
+  gRPC and REST classify each errno the same way, but gRPC has no single code for `CONFLICT`: `EEXIST` is `ALREADY_EXISTS` over gRPC, while `ENOTEMPTY` and `EISDIR` are `FAILED_PRECONDITION`. The fixed messages apply to REST only.
 </Note>
 
 ### Errors the REST layer adds
@@ -96,13 +104,13 @@ These do not come from the engine.
 | Code | API | When |
 | --- | --- | --- |
 | `UNAUTHENTICATED` | All | No valid token: `missing or invalid bearer token`. |
-| `INVALID_ARGUMENT` | All | Missing required fields, non-positive limits or signals, `ProcessRef` without an id or name, an empty client stream, a `Files.Write` stream that does not start with a header or sends anything after its commit. |
+| `INVALID_ARGUMENT` | All | Missing required fields, non-positive limits or signals, `ProcessRef` without an id or name, an empty client stream, a `Files.Write` stream that does not start with a header or sends anything after its commit, a `Files.Write` header with an unknown `write_mode`. |
 | `NOT_FOUND` | All | Unknown process id or name. |
 | `ABORTED` | `axe.v1` | `Files.Write` ended without a commit. |
 | `FAILED_PRECONDITION` | `axe.v1` | `Files.Read` on a directory; `Files.Write` commit size mismatch. |
 | `FAILED_PRECONDITION` | `ateenv.v1alpha` | `SignalProcess` on an exited process; `ReadFile` on a directory. |
 | `FAILED_PRECONDITION` | `process.v1` | Any `ResizeTTY` failure: `failed to resize TTY: ...`. |
-| `RESOURCE_EXHAUSTED` | `axe.v1`, `watcher.v1` | 64 watches already running across all APIs. |
+| `RESOURCE_EXHAUSTED` | `axe.v1`, `watcher.v1` | 64 watches already running across all APIs. The slot is checked before the path, so this also answers a watch on a path that does not exist. |
 | `RESOURCE_EXHAUSTED` | `process.v1` | `Execute` exceeded its time limit, or its output was truncated. |
 | `INTERNAL` | `axe.v1`, `watcher.v1` | A watch failed after it started: `watch failed: ...`. |
 

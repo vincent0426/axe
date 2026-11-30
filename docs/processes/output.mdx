@@ -67,6 +67,8 @@ Every reader is one of two kinds. You choose with `lossy` on `AttachRequest`.
 
 `Run` and `axectl exec` read losslessly from offset 0, so an attached run never drops output. `axectl attach` is lossless unless you pass `--lossy`. `axectl logs` is always lossy.
 
+Each process allows at most 64 lossless readers at once. They include lossless `Attach` streams, `Run` streams (also those that repeat a `request_id`), and following `StreamProcessOutput` streams of the Agent Substrate API. One more fails with `RESOURCE_EXHAUSTED` until a lossless reader closes. Lossy readers are not limited.
+
 With no lossless reader attached, the log is a ring: a detached process never blocks on output, and the oldest bytes are evicted as new ones arrive.
 
 <Warning>

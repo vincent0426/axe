@@ -19,7 +19,7 @@ These work before or after the command name.
   - `unix:///path` for a Unix socket.
   - `vsock://cid:port` for vsock. The cid must be a number.
 
-  TCP connections time out after 5 seconds.
+  Connecting times out after 5 seconds, on every transport.
 </ParamField>
 
 <ParamField path="--token" type="string">
@@ -50,6 +50,7 @@ A name made of 32 hex digits is always read as an id. Names are unique among run
 | The process's exit code | `wait`, `exec`, and `attach` or `run -a` when the process exits while attached. |
 | 128 plus the signal number | The same commands, for a process killed by a signal. `143` is `SIGTERM`, `137` is `SIGKILL`. |
 | `0` | Every other command on success. Also `logs` (whatever the process did), and `attach` or `run -a` when you detach or the stream ends before the process exits. |
+| `1` | `watch` ended because of an error that stopped the watch. |
 | `130` | `axectl` received `SIGINT` (Ctrl-C outside raw mode). |
 | `143` | `axectl` itself received `SIGTERM`. |
 | `125` | `axectl` failed: it could not connect, the daemon returned an error, or an argument was invalid. The message goes to stderr, prefixed with `axectl:`. |
@@ -81,12 +82,12 @@ Exit codes outside 0 to 255 are clamped to that range. `125`, `130` and `143` ar
   Kill the process tree after this much running time. Time the sandbox spends suspended does not count. Uses humantime syntax, for example `30s`, `5m`, `1h 30m`, `2h15m`.
 </ParamField>
 
-<ParamField path="--memory" type="integer">
-  Memory ceiling in bytes. Units are not accepted. With cgroups this limits the whole tree; without, it is `RLIMIT_AS` per process.
+<ParamField path="--memory" type="SIZE">
+  Memory ceiling: a number of bytes, or a whole number with a binary unit (`KiB`, `MiB`, `GiB`; `K`, `M`, `G` mean the same), for example `512MiB`. With cgroups this limits the whole tree; without, it is `RLIMIT_AS` per process.
 </ParamField>
 
-<ParamField path="--cpus" type="integer">
-  CPU limit in millicores, `1000` for one CPU. Requires cgroups; without them the start fails.
+<ParamField path="--cpus" type="number">
+  CPU limit as a number of CPUs, for example `0.5` or `2`. The smallest value is `0.001`. `axectl` sends it to axed in millicores (`cpu_millis`, 1000 for one CPU). Requires cgroups; without them the start fails.
 </ParamField>
 
 ## Commands
@@ -96,11 +97,11 @@ Exit codes outside 0 to 255 are clamped to that range. `125`, `130` and `143` ar
 Start a detached process that keeps running when `axectl` exits. Prints the process id.
 
 ```sh
-axectl run [PROCESS OPTIONS] [-a] [-i] [--name NAME] [-l KEY=VALUE]... [--retain BYTES] [--] COMMAND [ARGS]...
+axectl run [PROCESS OPTIONS] [-a] [-i] [--name NAME] [-l KEY=VALUE]... [--retain SIZE] [--] COMMAND [ARGS]...
 ```
 
 <ParamField path="-a, --attach" type="flag">
-  Attach right away instead of printing the id, with stdin forwarded. Ctrl-P Ctrl-Q detaches and leaves the process running. Implies `-i`.
+  Attach right away instead of printing the id, with stdin forwarded. With `-t`, Ctrl-P Ctrl-Q detaches and leaves the process running. Implies `-i`.
 </ParamField>
 
 <ParamField path="-i, --interactive" type="flag">
@@ -115,15 +116,15 @@ axectl run [PROCESS OPTIONS] [-a] [-i] [--name NAME] [-l KEY=VALUE]... [--retain
   Label the process. `ps -l` filters on labels.
 </ParamField>
 
-<ParamField path="--retain" type="integer" default="0">
-  Output bytes to retain for replay. `0` uses the daemon's `--retain`. More than the daemon's `--max-retain` fails.
+<ParamField path="--retain" type="SIZE" default="0">
+  Output to retain for replay, in bytes or with a binary unit, as for `--memory`. `0` uses the daemon's `--retain`. More than the daemon's `--max-retain` fails.
 </ParamField>
 
 Uses `Processes.Start`, then `Processes.Attach` with `-a`.
 
 ### exec
 
-Run a process attached to this terminal and exit with its exit code. The process is killed if `axectl` disconnects or exits. Stdin is forwarded; local end-of-file closes the process's stdin (on a pipe, not a terminal). Ctrl-P Ctrl-Q does not detach.
+Run a process attached to this terminal and exit with its exit code. The process is killed if `axectl` disconnects or exits. Stdin is forwarded; local end-of-file ends the process's input. On a pipe that closes its stdin; on a terminal axed writes the terminal's end-of-file character (Ctrl-D), so input piped to `exec -t` ends as well. Ctrl-P Ctrl-Q does not detach.
 
 With `-t` and a local terminal, `axectl` switches to raw mode: keys, Ctrl-C included, go to the process, and window size changes are forwarded. Without raw mode, Ctrl-C makes `axectl` exit with `130`, which kills the process.
 
@@ -150,7 +151,7 @@ axectl attach [--from OFFSET] [--lossy] [-i] PROCESS
 </ParamField>
 
 <ParamField path="-i, --interactive" type="flag">
-  Forward stdin. Ctrl-P Ctrl-Q detaches. On a terminal process with a local terminal, `axectl` switches to raw mode: keys, Ctrl-C included, go to the remote process, and window size changes are forwarded. Otherwise Ctrl-C stops following and `axectl` exits with `130`; the process keeps running.
+  Forward stdin. On a terminal process, Ctrl-P Ctrl-Q detaches. On a terminal process with a local terminal, `axectl` switches to raw mode: keys, Ctrl-C included, go to the remote process, and window size changes are forwarded. Otherwise Ctrl-C stops following and `axectl` exits with `130`; the process keeps running.
 </ParamField>
 
 ### logs
@@ -207,7 +208,7 @@ axectl kill [-s SIGNAL] PROCESS
   A signal number, or one of `HUP`, `INT`, `QUIT`, `KILL`, `USR1`, `USR2`, `TERM`, `STOP`, `CONT`, `WINCH`. Names are case-insensitive and may start with `SIG`. Other signals work by number.
 </ParamField>
 
-Signalling a process that has already exited succeeds and does nothing.
+Signalling a process whose leader has already exited succeeds and does nothing, even while its output is still being collected.
 
 ### wait
 
@@ -245,7 +246,9 @@ axectl watch [-r] [PATH]
   Include subdirectories, including ones created during the watch.
 </ParamField>
 
-Each line is the change kind (`CREATE`, `WRITE`, `REMOVE`, `RENAME`, `CHMOD`) and the path relative to the root, or `ERROR` and a message. A rename prints `RENAME` with the old path, then `CREATE` with the new path when it lands inside the watched tree.
+Each line is the change kind (`CREATE`, `WRITE`, `REMOVE`, `RENAME`, `CHMOD`) and the path relative to the root. A rename prints `RENAME` with the old path, then `CREATE` with the new path when it lands inside the watched tree.
+
+Errors go to stderr, prefixed with `axectl: watch:`. An error that leaves the watch running, such as a kernel queue overflow, is reported and watching continues. An error that ends the watch makes `axectl` exit with `1`.
 
 ### freeze
 
@@ -299,7 +302,7 @@ axectl info
 
 ## Detaching
 
-`run -a` and `attach -i` detach on Ctrl-P followed by Ctrl-Q, and exit with `0`. The process keeps running. Ctrl-P followed by any other key sends both keys. Docker also claims Ctrl-P Ctrl-Q, so when you run `axectl` with `docker run -it`, pass `--detach-keys` to give Docker another sequence.
+`run -a` and `attach -i` detach on Ctrl-P followed by Ctrl-Q, and exit with `0`. The process keeps running. Ctrl-P followed by any other key sends both keys. Detaching applies only when the process has a terminal (`-t`); on a process without one, every input byte is forwarded unchanged, so binary input passes through intact. Docker also claims Ctrl-P Ctrl-Q, so when you run `axectl` with `docker run -it`, pass `--detach-keys` to give Docker another sequence.
 
 ## Examples
 

@@ -54,7 +54,7 @@ An adapter maps wire formats and error codes. Behavior lives in the engine, so e
 
 Take `axectl run -- make` against a daemon listening on TCP:
 
-1. The client opens an HTTP/2 connection to a listener. axed counts it against a connection cap shared by every listener, and closes it if the HTTP/2 handshake does not arrive within 10 seconds.
+1. The client opens an HTTP/2 connection to a listener. axed counts it against that listener's share of the connection cap, and closes it if the HTTP/2 handshake does not arrive within 10 seconds.
 2. The listener's interceptor checks the bearer token, if that listener requires one.
 3. The native `Processes.Start` handler hands the request to the engine's supervisor.
 4. The supervisor reserves the process's output retention from the global budget, creates its cgroup if cgroups are on, and spawns it.

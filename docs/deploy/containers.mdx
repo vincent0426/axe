@@ -64,7 +64,7 @@ cgroup         /sys/fs/cgroup/
 Then try a memory limit:
 
 ```sh
-docker exec axed-cg axectl run --memory 33554432 -- sh -c 'x=$(yes | head -c 200000000); echo survived'
+docker exec axed-cg axectl run --memory 32MiB -- sh -c 'x=$(yes | head -c 200000000); echo survived'
 docker exec axed-cg axectl ps    # STATE oom-killed, EXIT 137
 ```
 
@@ -85,14 +85,14 @@ The default image runs as user 1000. Agent Sandbox pods run it with `runAsNonRoo
 Each process can carry its own limits, set by the client when it starts the process. With `axectl`:
 
 ```sh
-axectl run --timeout 10m --memory 536870912 --cpus 500 -- make -j8
+axectl run --timeout 10m --memory 512MiB --cpus 0.5 -- make -j8
 ```
 
 | Limit | With cgroups | Without cgroups |
 | --- | --- | --- |
 | `--timeout` | Kills the tree after this much running time | Same |
-| `--memory` (bytes) | `memory.max` for the tree, swap off, `oom-killed` on breach | `RLIMIT_AS` per process |
-| `--cpus` (millicores) | `cpu.max` for the tree | Refused |
+| `--memory` (bytes, or `KiB`, `MiB`, `GiB`) | `memory.max` for the tree, swap off, `oom-killed` on breach | `RLIMIT_AS` per process |
+| `--cpus` (CPUs, such as `0.5`) | `cpu.max` for the tree | Refused |
 
 Daemon-wide limits are set on axed's command line:
 
@@ -104,6 +104,6 @@ Daemon-wide limits are set on axed's command line:
 | `--max-processes` | `1024` | Processes tracked at once, running or finished |
 | `--max-finished` | `256` | Finished processes kept for reattach |
 
-Client connections are capped at half the descriptor limit (`ulimit -n`), clamped between 16 and 65,536, across all listeners. See the [axed reference](/reference/axed) for every flag.
+Client connections are capped at half the descriptor limit (`ulimit -n`), clamped between 16 and 65,536, and the cap is split evenly among the listeners and the REST port. See the [axed reference](/reference/axed) for every flag.
 
 Set the container's own CPU and memory limits too. They bound axed and everything it runs together.

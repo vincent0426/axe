@@ -22,7 +22,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 libc = "0.2"   # only for signal numbers such as libc::SIGTERM
 ```
 
-The engine runs on Tokio. `axe` enables the Tokio features it needs itself (`rt`, `net`, `io-util`, `sync`, `time`, `macros`). Your program needs a runtime to call it from: `rt-multi-thread` and `macros` give you `#[tokio::main]`. Create the `Supervisor` inside that runtime, because it spawns tasks.
+The engine runs on Tokio. `axe` enables the Tokio features it needs itself (`rt`, `net`, `io-util`, `sync`, `time`, `macros`). Your program needs a runtime to call it from: `rt-multi-thread` and `macros` give you `#[tokio::main]`. Creating the `Supervisor` needs no runtime, but call `Supervisor::spawn` from inside one, because the runtime drives every process it starts.
 
 Pin a commit with `rev = "..."` if you want reproducible builds. The crate's minimum Rust version is 1.88 and it uses edition 2024.
 
@@ -57,7 +57,7 @@ The engine reaps every child of your program from one thread with `wait4(-1)`. I
 1. Open a `Root` for the workspace. Resolve working directories with `root.dir_path(path)` so a client-supplied `cwd` cannot leave it. `Command::cwd` is used as given.
 2. Create one `Supervisor`, with or without `Cgroups`.
 3. Build a `Command` and call `supervisor.spawn(command, options)`. It returns `(Arc<Process>, Option<Reader>)` once the process is running.
-4. Read output through a `Reader`, from the spawn or later from `process.reader(from, lossless)`.
+4. Read output through a `Reader`, from the spawn or later from `process.reader(from, lossless)?`.
 5. Call `process.wait().await` for the `Exit`.
 6. Call `supervisor.shutdown(grace).await` before your program exits.
 
@@ -200,14 +200,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Replay everything retained from offset 0. A lossy reader never slows
     // the process; try_next returns None once it has caught up.
-    let mut reader = process.reader(Some(0), false);
+    let mut reader = process.reader(Some(0), false)?;
+    let mut next = 0;
     while let Some(item) = reader.try_next() {
         match item {
-            Item::Chunk(chunk) => print!("{}", String::from_utf8_lossy(&chunk.data)),
-            Item::Gap { from, to } => println!("[{} bytes evicted]", to - from),
+            Item::Chunk(chunk) => {
+                next = chunk.offset + chunk.data.len() as u64;
+                print!("{}", String::from_utf8_lossy(&chunk.data));
+            }
+            Item::Gap { from, to } => {
+                next = to;
+                println!("[{} bytes evicted]", to - from);
+            }
         }
     }
-    println!("caught up at offset {}", reader.cursor());
+    println!("caught up at offset {next}");
 
     // SIGTERM to the whole process group.
     process.signal(libc::SIGTERM, false)?;
@@ -232,10 +239,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 Things to know about readers:
 
-- `process.reader(Some(offset), lossless)` starts at `offset`, clamped to the end of the log. `process.reader(None, lossless)` starts at the oldest retained byte.
+- `process.reader(Some(offset), lossless)` starts at `offset`, clamped to the end of the log. `process.reader(None, lossless)` starts at the oldest retained byte. It returns `axe::Result<Reader>`: a process allows at most 64 lossless readers at once (`axe::output::MAX_LOSSLESS_READERS`), and one more fails with `Error::ResourceExhausted`. Lossy readers are not limited.
 - If `offset` was already evicted, the reader first returns `Item::Gap { from, to }` and continues at the oldest retained byte. A lossy reader also gets a gap whenever it falls behind the retained window later.
 - `reader.try_next()` returns what is available now and `None` when caught up. `reader.next().await` waits for more and returns `None` after the process exits and the log is drained.
-- `reader.cursor()` is the offset of the next byte the reader will return. Store it to resume later without replaying.
+- To resume later without replaying, keep the offset after the last byte you read: `chunk.offset + chunk.data.len()` for a chunk, or `to` for a gap. Pass it as `Some(offset)` to a new reader.
 - A lossless reader holds the process back once retention is full. Drop it when you stop reading.
 
 To find a process again, use `supervisor.get_by_handle(handle)` with the 32-hex-digit string from `process.handle()`, `supervisor.get_by_name(name)` (the running process with that name, or else the most recently finished kept one), `supervisor.get(process_id)`, or `supervisor.list()`.
@@ -260,14 +267,14 @@ Pick the call by what you want to happen.
 | --- | --- | --- | --- | --- |
 | `process.signal(sig, false)` | Any signal | The process group, or the leader alone if the group is gone | No | No |
 | `process.signal(sig, true)` | Any signal | The leader only, through its pidfd when available | No | No |
-| `process.kill_tree()` | `SIGKILL` | The whole cgroup with `cgroup.kill`, or without cgroups the process group plus every descendant reachable through `/proc` | No | No |
+| `process.kill_tree()` | `SIGKILL` | The whole cgroup with `cgroup.kill`, or without cgroups the process group plus every descendant reachable through `/proc`. Once the leader has exited, only what is left in its process group. | No | No |
 | `supervisor.remove(id, false).await` | Nothing | Nothing | No | Yes, if finished. A running process fails with `Error::FailedPrecondition`. |
 | `supervisor.remove(id, true).await` | `SIGKILL` through `kill_tree` | The whole tree | Yes, until exit | Yes, and removes its cgroup |
 | `supervisor.shutdown(grace).await` | `SIGTERM` to every running process group, then `kill_tree` after `grace` | Every process | Yes | No. It also stops new spawns. |
 
 Use `signal` with `SIGTERM` or `SIGINT` to ask a process to stop and let it clean up, then `wait`. Use `kill_tree` when you need the process and everything it started gone now; follow it with `wait` if you need the exit. Use `remove` to free a finished record's retention and table slot, with `kill: true` to stop and forget in one step.
 
-`signal` on a finished process is a no-op. It returns `Error::InvalidArgument` for an invalid signal number and `Error::PermissionDenied` when the kernel refuses.
+`signal` is a no-op once the leader has exited, even while its output is still draining, so a signal never reaches a process that has since reused its pid. It returns `Error::InvalidArgument` for an invalid signal number and `Error::PermissionDenied` when the kernel refuses.
 
 <Note>
   Processes in a pipeline or a shell often ignore `SIGTERM` sent only to the leader. The default (`leader_only: false`) signals the whole group, which is what a terminal does.
@@ -324,21 +331,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `Root::new(path)` | Opens the root, creating it if missing. |
 | `stat(path)` | Metadata, following symlinks. Returns an `Entry` (`name`, `kind`, `size`, `modified`, `mode`). |
 | `open(path)` | `Opened::File(File, Entry)` for a regular file, `Opened::Directory(Entry)` for a directory. Other file types fail with `Error::InvalidArgument`. |
-| `list(path, max_depth, max_entries)` | Entries in lexical order, each directory before its contents. `max_depth` `Some(1)` lists direct children, `None` is unlimited. Listings deeper than one level fail past `max_entries`. Symlinks report their target and are never descended into. |
+| `list(path, max_depth, max_entries)` | Entries in lexical order, each directory before its contents. `max_depth` `Some(1)` lists direct children, `None` is unlimited. Listings of any depth fail with `Error::InvalidArgument` past `max_entries`. Symlinks report their target and are never descended into. |
 | `dir_path(path)` | The host path of a directory, for `Command::cwd`. |
 | `create(path, mode, write_mode)` | A `PendingWrite`. Write through `file()`, then `commit()`. `WriteMode::Replace` replaces atomically; `WriteMode::CreateOnly` fails with `Error::FailedPrecondition` if the path exists at commit. Missing parents are created. The mode is applied exactly, ignoring the umask. |
 | `append(path, mode)` | A `File` opened for appending, created with `mode` if absent. Not atomic. |
 | `open_write(path, mode)` | A `File` for writing in place, created if absent. Existing content is kept. |
 | `mkdir(path, mode, parents)` | Creates a directory. Succeeds if a directory already exists. |
 | `remove(path, recursive)` | Removes a file, symlink (never its target) or directory. Removing the root with `recursive` empties it. |
-| `transfer(src, dst, Transfer::Move \| Transfer::Copy, overwrite)` | Moves or copies. `overwrite` replaces a file with a file, never a directory. |
-| `extract_tar(path, mode, reader, ExtractLimits)` | Unpacks a tar or gzipped tar into a directory, refusing entries that escape it. |
+| `transfer(src, dst, Transfer::Move \| Transfer::Copy, overwrite)` | Moves or copies. `overwrite` replaces a file with a file, never a directory. Copies drop setuid and setgid bits. |
+| `extract_tar(path, mode, reader, ExtractLimits)` | Unpacks a tar or gzipped tar into a directory, refusing entries that escape it. Setuid and setgid bits are dropped. Past `max_entries` entries, `max_bytes` of file data, or a decompressed archive larger than `max_bytes` plus 8 KiB per allowed entry plus 64 KiB, it fails with `Error::ResourceExhausted`. |
 
 `Watcher::new(&root, path, recursive)` arms an inotify watch on a directory. `next_batch(window).await` waits for at least one event, keeps collecting for `window`, and returns the events in order. An empty batch means the watch ended. Paths in events are relative to the root. A rename is reported on the old path, and the new path arrives as a `Create` when it lands inside the watched tree. Uploads in progress through `create` are not reported until they commit.
 
 ## Cgroups and the lifecycle
 
-Pass `Some(Cgroups)` to `Supervisor::new` to place each process in its own cgroup. `Cgroups::setup(Path::new("/sys/fs/cgroup"))` takes over the cgroup your program runs in: it moves your program into an `axed` leaf and enables the `cpu`, `memory` and `pids` controllers for per-process children. It fails with `Error::FailedPrecondition` when cgroup v2 is not mounted in unified mode, or when other processes share the cgroup and your program is not PID 1.
+Pass `Some(Cgroups)` to `Supervisor::new` to place each process in its own cgroup. `Cgroups::setup(Path::new("/sys/fs/cgroup"))` takes over the cgroup your program runs in: it moves your program into an `axed` leaf, removes per-process cgroups left by an earlier run (killing anything still in them), and enables the `cpu`, `memory` and `pids` controllers for per-process children. It fails with `Error::FailedPrecondition` when cgroup v2 is not mounted in unified mode, or when other processes share the cgroup and your program is not PID 1.
 
 ```rust examples/cgroups.rs
 use std::path::Path;
@@ -386,7 +393,6 @@ Without cgroups, processes run in their own process groups under rlimits, `cpu_m
 | `instance()` | A random 128-bit id, in hex, for this in-memory process table. It survives memory restores and changes on a cold boot. |
 | `generation()` | Resumes detected so far. |
 | `resumes()` | The most recent resumes, oldest first, each with `at` and an estimated `gap`. |
-| `observe()` | Samples the clocks now and records a resume if they jumped. |
 | `resumed()` | Records a resume the platform reported, for runtimes whose clocks do not reveal it. |
 | `set_wall_clock(to, tolerance)` | Steps `CLOCK_REALTIME` when it is off by more than `tolerance`. Needs `CAP_SYS_TIME`. |
 

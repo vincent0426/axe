@@ -32,7 +32,7 @@ Flags marked **sandboxd** have the same name, default and meaning as in sandboxd
   - `tcp://host:port`, for example `tcp://0.0.0.0:9090`. The host must be an IP address.
   - `unix:///path`. A stale socket at the path is removed before binding. Other file types are left alone and the bind fails.
   - `vsock://cid:port`. Use `any` (or `-1`) as the cid to accept from any context.
-  - `fd://N`, a listening socket inherited from the parent. `axed` takes ownership and marks it close-on-exec.
+  - `fd://N`, a listening socket inherited from the parent. `axed` takes ownership and marks it close-on-exec. Startup fails for descriptors 0 to 2 (stdin, stdout and stderr), for a descriptor listed more than once, and for a descriptor that is not a socket in the listening state.
 
   Append `?auth=none` to skip the bearer token on that listener, for channels that are themselves the trust boundary. `?auth=none` is refused on `tcp://` listeners. No other query option exists.
 
@@ -61,7 +61,7 @@ Flags marked **sandboxd** have the same name, default and meaning as in sandboxd
 
 With a token configured, every call needs it except `GET /v1/health` on the REST port. gRPC reflection needs it too, except on `?auth=none` listeners. Clients send it as `Authorization: Bearer <token>` or `X-Sandboxd-Token: <token>`, as HTTP headers or gRPC metadata. Without a token, `axed` logs a warning at startup when any TCP port is open.
 
-All listeners share one cap on open client connections: half the soft `RLIMIT_NOFILE`, between 16 and 65536. Connections beyond it wait in the kernel's accept backlog. A gRPC client must complete the HTTP/2 preface and first frame within 10 seconds of connecting.
+Open client connections are capped at half the soft `RLIMIT_NOFILE`, clamped between 16 and 65536. The cap is split evenly among the listeners, with the REST port counting as one, and each gets at least one connection. Connections beyond a listener's share wait in that listener's accept backlog, so clients of one listener cannot use up the connections of another. A gRPC client must complete the HTTP/2 preface and first frame within 10 seconds of connecting.
 
 ## Workspace
 
@@ -98,6 +98,8 @@ All listeners share one cap on open client connections: half the soft `RLIMIT_NO
   - `off` never uses cgroups.
   - `required` refuses to start without them.
 
+  When `axed` takes over a cgroup, it removes per-process cgroups left there by an earlier run, killing anything still in them.
+
   Without cgroups, CPU limits and `System.Freeze` are refused, memory and task limits fall back to rlimits, and OOM kills are not detected. See [Platform requirements](/reference/platform-requirements).
 </ParamField>
 
@@ -125,6 +127,7 @@ On shutdown, `axed`:
 1. Reports not ready: `GET /v1/health` returns 503 and `System.Health` returns `ready: false`.
 2. Sends `SIGTERM` to every running process group, and kills the remaining trees after 2 seconds or `--shutdown-timeout`, whichever is shorter.
 3. Stops accepting connections and lets open calls finish until `--shutdown-timeout` has passed since step 1, then closes the rest.
+4. Exits no later than `--shutdown-timeout` after step 1, even if filesystem work such as a large copy is still running; that work is cut short.
 
 `axed` exits with status 0 after a shutdown, 1 when startup fails or a server stops unexpectedly, and 2 when the command line does not parse.
 

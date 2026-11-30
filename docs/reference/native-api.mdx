@@ -189,6 +189,8 @@ Replays retained output from an offset and then follows the process. The first e
 | `lossy` | bool | Never slow the process; get `gap` events instead. By default a slow reader backpressures the process once retention is full. |
 | `no_follow` | bool | Stop after replaying what is retained. If the process has already exited, `exited` is still sent; if it is running, the stream ends without it. |
 
+A process allows at most 64 lossless readers at once, counting `Run` streams and lossless `Attach` streams. A lossless `Attach` beyond that fails with `RESOURCE_EXHAUSTED`; lossy readers are not limited.
+
 To resume after a disconnect, pass the offset one past the last byte you received: `offset + len(data)` of the last `output` event.
 
 Attaching to a finished process replays what is retained and ends with `exited`.
@@ -238,7 +240,7 @@ Writes to stdin. The response's `offset` is the total stdin bytes accepted so fa
 | `offset` | optional uint64 | The stdin offset `data` starts at. Makes retries safe: bytes already accepted are acknowledged without being written again, and only the new tail is written. An offset past what was accepted fails with `FAILED_PRECONDITION`. Unset appends. |
 | `eof` | bool | Close stdin after writing. On a terminal, sends end-of-file (`0x04`, Ctrl-D) instead. |
 
-Fails with `FAILED_PRECONDITION` when the process has no stdin (started without `stdin`), or its stdin was already closed. Writing to a process that has exited fails the same way.
+Fails with `FAILED_PRECONDITION` when the process has no stdin (started without `stdin`), or its stdin was already closed. Writing to a process that has exited fails the same way. So does a write that is still blocked when the process exits, because the process stopped reading its input. An `offset` that overflows when the length of `data` is added fails with `INVALID_ARGUMENT`. Bytes the process accepted count toward the offset even when the write then fails or is cancelled.
 
 ### StreamInput
 
@@ -270,7 +272,7 @@ Delivers any signal number to the process group, or to the leader alone.
 | `signal` | int32 | Signal number. Must be positive; an invalid number fails with `INVALID_ARGUMENT`. |
 | `leader_only` | bool | Signal only the leader, through its pidfd when the kernel supports it. By default the whole process group is signalled; if the group is gone, the leader is. |
 
-Signalling a finished process succeeds and does nothing. A kernel refusal fails with `PERMISSION_DENIED`.
+Signalling a process whose leader has exited succeeds and does nothing, even while its output is still being collected. A kernel refusal fails with `PERMISSION_DENIED`.
 
 ### Resize
 
@@ -326,7 +328,7 @@ Streams the entries of a directory in lexical order, each directory before its c
 | `path` | string | The directory. |
 | `depth` | uint32 | `1` lists direct children; `0` means unlimited. |
 
-Symlinks are reported with their target's metadata and never descended into. Broken symlinks and symlinks that point outside the root are left out. A listing deeper than one level fails with `INVALID_ARGUMENT` once it passes 100,000 entries. The whole listing is read before the first entry is sent.
+Symlinks are reported with their target's metadata and never descended into. Broken symlinks and symlinks that point outside the root are left out. A listing of any depth, direct children included, fails with `INVALID_ARGUMENT` once it passes 100,000 entries. The whole listing is read before the first entry is sent.
 
 ### MakeDir
 
@@ -360,6 +362,8 @@ Move or copy a file, symlink or directory tree. Symlinks are transferred as link
 | `overwrite` | bool | Replace an existing file. Never replaces a directory. |
 
 An existing destination without `overwrite`, or a directory destination with it, fails with `ALREADY_EXISTS`. A source and destination that are the same path, or a directory moved or copied into itself, fail with `INVALID_ARGUMENT`.
+
+A copy keeps permission bits except setuid and setgid, which are dropped.
 
 ### Remove
 
@@ -404,7 +408,7 @@ Writes a file from a stream of `WriteChunk` messages: one `header`, any number o
 | --- | --- | --- |
 | `header` | `path` | The file. Missing parent directories are created. |
 | | `mode` | Permission bits, applied exactly. `0` means `0644`. |
-| | `write_mode` | `WRITE_MODE_REPLACE` (default): atomically replace whatever is there. `WRITE_MODE_CREATE_ONLY`: fail with `FAILED_PRECONDITION` if the path exists. `WRITE_MODE_APPEND`: append, creating the file if needed. |
+| | `write_mode` | `WRITE_MODE_REPLACE` (default): atomically replace whatever is there. `WRITE_MODE_CREATE_ONLY`: fail with `FAILED_PRECONDITION` if the path exists. `WRITE_MODE_APPEND`: append, creating the file if needed. Any other value fails with `INVALID_ARGUMENT`. |
 | `data` | | Bytes to write. |
 | `commit` | `size` | Optional. When set, the commit fails with `FAILED_PRECONDITION` unless exactly this many bytes arrived. |
 
@@ -415,6 +419,7 @@ Errors:
 | Condition | Code |
 | --- | --- |
 | First message is not a header | `INVALID_ARGUMENT` |
+| Unknown `write_mode` value | `INVALID_ARGUMENT` |
 | A second header, or any message after the commit | `INVALID_ARGUMENT` |
 | Stream ends without a commit | `ABORTED` |
 | `commit.size` does not match | `FAILED_PRECONDITION` |
@@ -445,7 +450,7 @@ Streams changes under a directory.
 
 Events are gathered in 50 ms batches and delivered in order. Temporary files from in-progress uploads are not reported; a committed upload shows up as a `CREATE` of its path. The stream ends when the client cancels or the daemon shuts down.
 
-At most 64 watches run at once across all APIs. Beyond that, `Watch` fails with `RESOURCE_EXHAUSTED`. A failure of the underlying watch ends the stream with `INTERNAL`.
+At most 64 watches run at once across all APIs. Beyond that, `Watch` fails with `RESOURCE_EXHAUSTED`. The limit is checked before the path, so with every slot taken even a watch on a missing path gets `RESOURCE_EXHAUSTED`. A failure of the underlying watch ends the stream with `INTERNAL`.
 
 ## System
 

@@ -129,7 +129,7 @@ A uid with no `/etc/passwd` entry runs with a gid equal to the uid. An unknown u
 Each process keeps its newest output bytes for replay. `retain_bytes` (`axectl run --retain N`) sets how many. The defaults, the limits and how small values are raised are described in [Retention](/processes/output#retention).
 
 ```sh
-axectl run --retain 16777216 --name build -- make    # keep the last 16 MiB
+axectl run --retain 16MiB --name build -- make    # keep the last 16 MiB
 ```
 
 Retention counts against a global output budget. [The output log](/processes/output) explains replay, the budget, and what happens when it fills.

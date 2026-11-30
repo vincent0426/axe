@@ -64,7 +64,11 @@ Name the stdin offset your bytes start at, and a retry after a lost reply cannot
 | Lower, and the bytes run past what was accepted | Only the bytes not yet accepted are written. |
 | Higher | Fails with `FAILED_PRECONDITION`, because the write would leave a hole. |
 
-Leave `offset` unset to append without the check.
+Leave `offset` unset to append without the check. An `offset` so large that adding the data's length overflows fails with `INVALID_ARGUMENT`.
+
+The offset counts every byte the process accepted, even when the write then fails, is cancelled, or is cut short because the process exited. A retry that names its original offset therefore writes only the bytes that did not land.
+
+A write can block when the process stops reading its input and the pipe or terminal buffer fills. Such a write stays pending until the process reads again or exits; if it exits first, the write ends with `FAILED_PRECONDITION`.
 
 For a stream of input, `Processes.StreamInput` takes a client stream of `InputChunk`s. The first chunk must name the process; every chunk may carry `data` and `eof`. The call returns the final offset. `StreamInput` does not check offsets, so use `WriteInput` when you need safe retries.
 
@@ -105,9 +109,9 @@ grpcurl -plaintext -d '{"process": {"name": "shell"}, "cols": 200, "rows": 50}' 
   </Step>
 </Steps>
 
-`axectl` holds a Ctrl-P until the next key arrives: if that key is not Ctrl-Q, both keys go to the process. The detach keys are fixed; `axectl` has no option to change them. They work only when `axectl` forwards your input: in `run -a` and `attach -i`. A plain `axectl attach` reads no input, so stop it with Ctrl-C; the process keeps running. `axectl exec` cannot detach, because its process dies with the client.
+`axectl` holds a Ctrl-P until the next key arrives: if that key is not Ctrl-Q, both keys go to the process. The detach keys are fixed; `axectl` has no option to change them. They work only when `axectl` forwards your input, in `run -a` and `attach -i`, and only when the process has a terminal. On a process without a terminal, every byte of input is forwarded unchanged, so binary input passes through intact. A plain `axectl attach` reads no input, so stop it with Ctrl-C; the process keeps running. `axectl exec` cannot detach, because its process dies with the client.
 
-When stdin reaches end-of-file on a process without a terminal, `axectl` closes the process's stdin. This lets you pipe input:
+When local stdin reaches end-of-file, `axectl` ends the process's input: it closes the stdin of a process without a terminal, and writes the end-of-file character (Ctrl-D) to a terminal. This lets you pipe input, including to `axectl exec -t`:
 
 ```sh
 axectl run -i --name upper -- tr a-z A-Z

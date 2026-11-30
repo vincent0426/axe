@@ -15,7 +15,7 @@ This page shows how to stream file changes under a directory of the sandbox root
     axectl watch -r src          # src and every subdirectory
     ```
 
-    Each change prints as one line, such as `CREATE src/main.rs`. Errors print as `ERROR <message>`. Ctrl-C stops the watch.
+    Each change prints as one line, such as `CREATE src/main.rs`. Errors print to stderr as `axectl: watch: <message>`. An error that ends the watch makes `axectl` exit with `1`; other errors are reported and watching continues. Ctrl-C stops the watch.
   </Tab>
   <Tab title="gRPC">
     ```sh
@@ -67,10 +67,10 @@ With `recursive`, axed watches the directory and every subdirectory below it. It
 
 A file created inside a new directory in the instant before axed starts watching that directory is not reported. If you need every file, list a new directory when you see its `CREATE`.
 
-If some subdirectories cannot be watched, usually because the kernel's inotify watch limit (`fs.inotify.max_user_watches`) is reached, you get one non-terminal error that counts them and names the first few:
+If some subdirectories cannot be watched, usually because the kernel's inotify watch limit (`fs.inotify.max_user_watches`) is reached, you get one non-terminal error that counts them and names the first few. `axectl watch` prints it as:
 
 ```text
-ERROR recursive watch incomplete: 1200 subdirectories could not be watched: ...
+axectl: watch: recursive watch incomplete: 1200 subdirectories could not be watched: ...
 ```
 
 The watch keeps running for the directories it covers.
@@ -80,7 +80,7 @@ The watch keeps running for the directories it covers.
 The kernel queues events for each watch. If a burst fills the queue, events are lost, and you get a non-terminal error:
 
 ```text
-ERROR event queue overflowed; some changes were not reported
+axectl: watch: event queue overflowed; some changes were not reported
 ```
 
 The watch keeps running. Treat this error as a signal to rescan: list the directory (`Files.List`) and compare it with what you knew.
@@ -101,6 +101,8 @@ axed allows at most 64 concurrent watches, shared by the native API and the Agen
 ```text
 too many concurrent file watches (limit 64)
 ```
+
+The limit is checked before the watch is set up, so while all 64 slots are taken, even a watch on a path that does not exist fails with `RESOURCE_EXHAUSTED` rather than `NOT_FOUND`. A refused watch never creates an inotify instance.
 
 Each watch holds its own inotify instance, so a burst in one client's tree cannot overflow another watch's queue. The kernel limits how many inotify instances one user may hold (`fs.inotify.max_user_instances`), and that limit is shared with every other program in the sandbox running as the same user. The cap of 64 bounds how much of that limit axed can take.
 

@@ -124,7 +124,7 @@ GET /v1/files/{path}?type=&stat=&recursive=&max_depth=
 
 `HEAD` returns the same headers without a body.
 
-**A directory** returns `200` with a listing. Without `recursive` it lists direct children. Entries are in lexical order, each directory before its contents. Symlinks show their target's metadata and are never descended into; broken symlinks and ones that point outside the root are left out. A recursive listing deeper than one level that passes 10,000 entries is `400`; a listing of direct children, including `recursive` with `max_depth=1`, has no entry cap.
+**A directory** returns `200` with a listing. Without `recursive` it lists direct children. Entries are in lexical order, each directory before its contents. Symlinks show their target's metadata and are never descended into; broken symlinks and ones that point outside the root are left out. A listing that passes 10,000 entries is `400`, whatever its depth, including a listing of direct children; limit the depth or list a subdirectory.
 
 ```json
 {"path":"/notes","entries":[{"name":"hello.txt","size":5,"type":"file","modified_at":"2026-11-30T00:22:16.4005Z","mode":"0644"}]}
@@ -163,7 +163,7 @@ The body is the file's contents: raw, or the part named `file` of a `multipart/f
 </ParamField>
 
 <ParamField query="extract" type="tar">
-  Unpack the body, a tar or gzipped tar archive, into the directory at `{path}`, creating it. Entries may not escape the directory, even through symlinks the archive creates. At most 100,000 entries and 1 GiB of file data. Cannot be combined with `append`, `type` or `If-None-Match`.
+  Unpack the body, a tar or gzipped tar archive, into the directory at `{path}`, creating it. Entries may not escape the directory, even through symlinks the archive creates. At most 100,000 entries and 1 GiB of file data; the decompressed archive as a whole, counting headers and long-name or PAX records, may be at most 1 GiB plus 8 KiB per allowed entry plus 64 KiB (1,893,007,360 bytes). Setuid and setgid bits are dropped from extracted modes. Cannot be combined with `append`, `type` or `If-None-Match`.
 </ParamField>
 
 <ParamField header="If-None-Match" type="*">

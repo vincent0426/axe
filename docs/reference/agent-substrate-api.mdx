@@ -89,7 +89,7 @@ Streams stdout and stderr.
 | `stdout_offset`, `stderr_offset` | Byte offsets within each stream. Bytes before them are not delivered. Negative values mean `0`. |
 | `follow` | Keep streaming until the process exits, then send a final `exit` message with the finished `Process`. Without it, the output retained so far is sent, followed by `exit` only if the process has already exited. |
 
-Messages carry `stdout` or `stderr` chunks of up to `--stream-chunk-size` bytes, then `exit`. Output that was evicted before the stream reached it is skipped without notice; the protocol has no gap message. A following stream holds the process back if the client reads slower than the process writes and retention is full.
+Messages carry `stdout` or `stderr` chunks of up to `--stream-chunk-size` bytes, then `exit`. Output that was evicted before the stream reached it is skipped without notice; the protocol has no gap message. A following stream holds the process back if the client reads slower than the process writes and retention is full. A process allows at most 64 such lossless readers at once, across all APIs; one more fails with `RESOURCE_EXHAUSTED`.
 
 To wait for a process, follow with offsets past the end of both streams. The stream ends with `exit` and no output.
 

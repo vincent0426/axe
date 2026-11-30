@@ -60,6 +60,8 @@ The mode is applied exactly, ignoring the umask.
 | Create only | `WRITE_MODE_CREATE_ONLY` | `If-None-Match: *` header | Fails with `FAILED_PRECONDITION` (412) if anything exists at the path, including a file that appears during the upload. The commit is a single `linkat`, so of two racing uploads exactly one wins. |
 | Append | `WRITE_MODE_APPEND` | `?append=true` | Appends to the file, creating it with the mode if needed. The mode does not change an existing file. |
 
+Any other native `write_mode` value fails with `INVALID_ARGUMENT`.
+
 <Warning>
   Append is not atomic. Bytes are appended as they arrive, so readers see them before the commit, and a native append that ends without a commit fails with `ABORTED` but keeps the bytes it already wrote.
 </Warning>
@@ -100,7 +102,7 @@ curl -X PUT --data-binary 'more' 'localhost:8080/v1/files/notes/log.txt?append=t
 | Metadata | `Files.Stat` with `path` | `GET /v1/files/{path}?stat=true` |
 | List a directory | `Files.List` with `path` and `depth` (1 for direct children, 0 for unlimited) | `GET /v1/files/{path}` lists direct children; add `?recursive=true`, optionally with `&max_depth=N` |
 
-`FileInfo` has `name`, `kind` (file, directory, or other for FIFOs, sockets and devices), `size`, `mode` and `modified`. Listed names are relative to the listed directory, in lexical order, with each directory before its contents. A symlink is listed with its target's metadata and is never descended into; broken or escaping links are left out. A recursive listing fails with `INVALID_ARGUMENT` past 100,000 entries on the native API and 10,000 on REST, so limit the depth or list a subdirectory.
+`FileInfo` has `name`, `kind` (file, directory, or other for FIFOs, sockets and devices), `size`, `mode` and `modified`. Listed names are relative to the listed directory, in lexical order, with each directory before its contents. A symlink is listed with its target's metadata and is never descended into; broken or escaping links are left out. A listing fails with `INVALID_ARGUMENT` (REST 400) past 100,000 entries on the native API and 10,000 on REST, at any depth, including a listing of direct children, so limit the depth or list a subdirectory.
 
 ## Make directories
 
@@ -136,6 +138,7 @@ Rules for move and copy:
 - Moving or copying a directory into itself fails with `INVALID_ARGUMENT`.
 - A moved file keeps its contents and identity. A move across filesystems falls back to copy and delete.
 - A copied file is written like an upload and appears only when complete. A copied directory is built under a temporary name and renamed into place.
+- Copies keep permission bits but drop setuid and setgid.
 - Copying a FIFO, socket or device fails with `INVALID_ARGUMENT`.
 
 Rules for remove:
@@ -152,7 +155,7 @@ The REST API can unpack a tar or gzipped tar into a directory. The native API ha
 curl -X PUT --data-binary @src.tar.gz 'localhost:8080/v1/files/project?extract=tar'
 ```
 
-The destination directory and its parents are created (with `?mode`, default 0755). Gzip is detected from the archive's first bytes. Regular files, directories and symlinks are supported. Each file is written like an upload. Directories get their archive mode plus owner `rwx`.
+The destination directory and its parents are created (with `?mode`, default 0755). Gzip is detected from the archive's first bytes. Regular files, directories and symlinks are supported. Each file is written like an upload. Setuid and setgid bits are dropped from every mode. Directories get their archive mode plus owner `rwx`.
 
 axed refuses, with the status shown:
 
@@ -163,6 +166,7 @@ axed refuses, with the status shown:
 | An entry whose parent path component is an existing regular file or other non-directory | 403 `PERMISSION_DENIED` |
 | Hard links, devices, FIFOs and other entry types | 400 `INVALID_ARGUMENT` |
 | More than 100,000 entries or more than 1 GiB of file data | 413 `RESOURCE_EXHAUSTED` |
+| More than 1,893,007,360 bytes of archive after decompression (1 GiB, plus 8 KiB for each of the 100,000 allowed entries, plus 64 KiB), counting headers, padding and long-name or PAX records | 413 `RESOURCE_EXHAUSTED` |
 | A directory entry where a file exists, or a file or symlink entry where a directory exists | 409 `CONFLICT` |
 | A corrupt archive | 400 `INVALID_ARGUMENT` |
 
