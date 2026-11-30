@@ -298,7 +298,9 @@ async fn run(args: Args) -> Result<Instant, Box<dyn std::error::Error>> {
 
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut int = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
-    loop {
+    // A server that stops on its own still takes the normal shutdown path,
+    // so the processes it leaves are stopped rather than orphaned.
+    let failure: Option<String> = loop {
         tokio::select! {
             _ = term.recv() => {
                 if args.on_sigterm == OnSigterm::Stay {
@@ -306,17 +308,21 @@ async fn run(args: Args) -> Result<Instant, Box<dyn std::error::Error>> {
                     tracing::warn!("SIGTERM received: eviction pending, still running so the sandbox can be suspended");
                     continue;
                 }
-                break;
+                break None;
             }
-            _ = int.recv() => break,
-            Some(r) = servers.join_next() => return Err(format!("grpc server stopped: {r:?}").into()),
+            _ = int.recv() => break None,
+            Some(r) = servers.join_next() => break Some(format!("grpc server stopped: {r:?}")),
             r = async { rest_task.as_mut().expect("guarded").await }, if rest_task.is_some() => {
-                return Err(format!("rest server stopped: {r:?}").into());
+                rest_task = None;
+                break Some(format!("rest server stopped: {r:?}"));
             }
         }
-    }
+    };
 
-    tracing::info!("shutting down");
+    match &failure {
+        Some(e) => tracing::error!(error = %e, "shutting down"),
+        None => tracing::info!("shutting down"),
+    }
     daemon.ready.store(false, Ordering::SeqCst);
     let deadline = Instant::now() + args.shutdown_timeout;
     let grace = Duration::from_secs(2).min(args.shutdown_timeout);
@@ -335,7 +341,10 @@ async fn run(args: Args) -> Result<Instant, Box<dyn std::error::Error>> {
         tracing::warn!("graceful shutdown exceeded shutdown-timeout; closing remaining connections");
     }
     tracing::info!(orphans_reaped = axe::reaper::Reaper::global().orphans_reaped(), "stopped");
-    Ok(deadline)
+    match failure {
+        Some(e) => Err(e.into()),
+        None => Ok(deadline),
+    }
 }
 
 type GrpcRouter = tonic::transport::server::Router<

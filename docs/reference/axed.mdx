@@ -137,7 +137,7 @@ On shutdown, `axed`:
 3. Stops accepting connections and lets open calls finish until `--shutdown-timeout` has passed since step 1, then closes the rest.
 4. Exits no later than `--shutdown-timeout` after step 1, even if filesystem work such as a large copy is still running; that work is cut short.
 
-`axed` exits with status 0 after a shutdown, 1 when startup fails or a server stops unexpectedly, and 2 when the command line does not parse.
+`axed` exits with status 0 after a shutdown, 1 when startup fails or a server stops unexpectedly, and 2 when the command line does not parse. A server that stops unexpectedly triggers the same shutdown sequence first, so running processes are stopped rather than left behind.
 
 ## Protocols
 
