@@ -23,6 +23,7 @@ case "$arch" in arm64|aarch64) arch=aarch64 ;; *) arch=x86_64 ;; esac
 fetch_gvisor "$gv" "$arch"
 if [ ! -d "$cache/rootfs/usr" ]; then
   tmp="$(mktemp -d "$cache/.rootfs.XXXXXX")"
+  chmod 755 "$tmp" # mktemp makes it 0700; it becomes the sandbox's /
   cid=$(docker create debian:bookworm-slim)
   docker export "$cid" | tar xf - -C "$tmp"
   docker rm "$cid" >/dev/null
