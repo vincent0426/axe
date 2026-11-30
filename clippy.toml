@@ -1,0 +1,52 @@
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+
+# AGENTS.md: the engine owns `wait` (one reaper thread collects every child),
+# and client-supplied paths go through axe::fs::Root. axe::fs and the reaper
+# allow these at module level; any other use needs a scoped #[allow] with a
+# reason saying why the path is not client-supplied or the wait is safe.
+# tokio::process is kept out by never enabling tokio's "process" feature;
+# clippy cannot name a path in a feature that is off.
+disallowed-methods = [
+  { path = "std::process::Child::wait", reason = "AGENTS.md: the engine owns wait; children are reaped by axe's reaper" },
+  { path = "std::process::Child::try_wait", reason = "AGENTS.md: the engine owns wait; children are reaped by axe's reaper" },
+  { path = "std::process::Child::wait_with_output", reason = "AGENTS.md: the engine owns wait; children are reaped by axe's reaper" },
+  { path = "std::process::Command::output", reason = "AGENTS.md: the engine owns wait; Command::output waits on the child" },
+  { path = "std::process::Command::status", reason = "AGENTS.md: the engine owns wait; Command::status waits on the child" },
+  { path = "libc::wait", reason = "AGENTS.md: the engine owns wait; only the reaper may call it" },
+  { path = "libc::waitpid", reason = "AGENTS.md: the engine owns wait; only the reaper may call it" },
+  { path = "libc::waitid", reason = "AGENTS.md: the engine owns wait; only the reaper may call it" },
+  { path = "rustix::process::wait", reason = "AGENTS.md: the engine owns wait; only the reaper may call it" },
+  { path = "rustix::process::waitpid", reason = "AGENTS.md: the engine owns wait; only the reaper may call it" },
+  { path = "rustix::process::waitid", reason = "AGENTS.md: the engine owns wait; only the reaper may call it" },
+  { path = "std::fs::File::open", reason = "AGENTS.md: resolve client-supplied paths with axe::fs::Root" },
+  { path = "std::fs::File::create", reason = "AGENTS.md: resolve client-supplied paths with axe::fs::Root" },
+  { path = "std::fs::OpenOptions::open", reason = "AGENTS.md: resolve client-supplied paths with axe::fs::Root" },
+  { path = "std::fs::read", reason = "AGENTS.md: resolve client-supplied paths with axe::fs::Root" },
+  { path = "std::fs::read_to_string", reason = "AGENTS.md: resolve client-supplied paths with axe::fs::Root" },
+  { path = "std::fs::write", reason = "AGENTS.md: resolve client-supplied paths with axe::fs::Root" },
+  { path = "std::fs::read_dir", reason = "AGENTS.md: resolve client-supplied paths with axe::fs::Root" },
+  { path = "std::fs::metadata", reason = "AGENTS.md: resolve client-supplied paths with axe::fs::Root" },
+  { path = "std::fs::symlink_metadata", reason = "AGENTS.md: resolve client-supplied paths with axe::fs::Root" },
+  { path = "std::fs::read_link", reason = "AGENTS.md: resolve client-supplied paths with axe::fs::Root" },
+  { path = "std::fs::canonicalize", reason = "AGENTS.md: resolve client-supplied paths with axe::fs::Root" },
+  { path = "std::fs::copy", reason = "AGENTS.md: resolve client-supplied paths with axe::fs::Root" },
+  { path = "std::fs::rename", reason = "AGENTS.md: resolve client-supplied paths with axe::fs::Root" },
+  { path = "std::fs::remove_file", reason = "AGENTS.md: resolve client-supplied paths with axe::fs::Root" },
+  { path = "std::fs::remove_dir", reason = "AGENTS.md: resolve client-supplied paths with axe::fs::Root" },
+  { path = "std::fs::remove_dir_all", reason = "AGENTS.md: resolve client-supplied paths with axe::fs::Root" },
+  { path = "std::fs::create_dir", reason = "AGENTS.md: resolve client-supplied paths with axe::fs::Root" },
+  { path = "std::fs::create_dir_all", reason = "AGENTS.md: resolve client-supplied paths with axe::fs::Root" },
+  { path = "std::fs::set_permissions", reason = "AGENTS.md: resolve client-supplied paths with axe::fs::Root" },
+  { path = "std::os::unix::fs::symlink", reason = "AGENTS.md: resolve client-supplied paths with axe::fs::Root" },
+  { path = "tokio::fs::File::open", reason = "AGENTS.md: resolve client-supplied paths with axe::fs::Root" },
+  { path = "tokio::fs::File::create", reason = "AGENTS.md: resolve client-supplied paths with axe::fs::Root" },
+  { path = "tokio::fs::OpenOptions::open", reason = "AGENTS.md: resolve client-supplied paths with axe::fs::Root" },
+  { path = "tokio::fs::read", reason = "AGENTS.md: resolve client-supplied paths with axe::fs::Root" },
+  { path = "tokio::fs::read_to_string", reason = "AGENTS.md: resolve client-supplied paths with axe::fs::Root" },
+  { path = "tokio::fs::write", reason = "AGENTS.md: resolve client-supplied paths with axe::fs::Root" },
+  { path = "tokio::fs::read_dir", reason = "AGENTS.md: resolve client-supplied paths with axe::fs::Root" },
+  { path = "tokio::fs::metadata", reason = "AGENTS.md: resolve client-supplied paths with axe::fs::Root" },
+  { path = "tokio::fs::remove_file", reason = "AGENTS.md: resolve client-supplied paths with axe::fs::Root" },
+  { path = "tokio::fs::create_dir_all", reason = "AGENTS.md: resolve client-supplied paths with axe::fs::Root" },
+]

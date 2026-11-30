@@ -37,6 +37,7 @@ pub(super) async fn monitor(
     }
 
     let mut timed_out = false;
+    #[allow(clippy::expect_used, reason = "the reaper is global and never drops a registered waiter")]
     let reaped = match process.command.limits.timeout {
         Some(limit) => {
             tokio::pin!(exited);

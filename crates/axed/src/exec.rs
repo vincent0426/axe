@@ -37,6 +37,7 @@ pub fn user(spec: &str) -> Result<Option<User>, Status> {
             _ => Err(Status::invalid_argument(format!("user {spec:?} must be a name, uid, or uid:gid"))),
         };
     }
+    #[allow(clippy::disallowed_methods, reason = "reads the daemon's own /etc/passwd")]
     let passwd = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
     let entry = passwd
         .lines()

@@ -185,6 +185,7 @@ impl pb::process_service_server::ProcessService for ProcessService {
             .spawn(cmd, SpawnOptions { attach: Some(Delivery::Lossless), ..SpawnOptions::default() })
             .map_err(status)?;
         let process_id = self.daemon.agent_sandbox.processes.assign(&self.daemon.supervisor, process.id());
+        #[allow(clippy::expect_used, reason = "an invariant of this function; a failure is a bug, not input")]
         let events = process.events(reader.expect("attached spawn returns a reader"), Replay::Follow);
         let owner = Owned::new(process);
         let stream = async_stream(move |tx| async move {

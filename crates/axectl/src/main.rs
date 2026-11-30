@@ -225,6 +225,7 @@ fn main() {
     // SAFETY: called before any threads start.
     unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
     let cli = Cli::parse();
+    #[allow(clippy::expect_used, reason = "startup, before any input is read")]
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio runtime");
     let code = match runtime.block_on(async {
         tokio::select! {

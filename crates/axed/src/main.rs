@@ -181,6 +181,7 @@ fn main() {
     if let Err(e) = cloexec_inherited() {
         tracing::warn!(error = %e, "could not mark inherited descriptors close-on-exec; supervised processes may inherit them");
     }
+    #[allow(clippy::expect_used, reason = "startup, before any input is read")]
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_name("axed")
@@ -350,6 +351,7 @@ async fn run(args: Args) -> Result<Instant, Box<dyn std::error::Error>> {
 
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut int = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+    #[allow(clippy::expect_used, reason = "the select branch runs only when rest_task is Some")]
     loop {
         tokio::select! {
             _ = term.recv() => {
@@ -449,6 +451,7 @@ fn grpc_router(
 /// may have left descriptors open, sockets included, and supervised
 /// processes must not inherit them. axed still uses its own, `fd://`
 /// listeners among them; close-on-exec only stops them crossing an exec.
+#[allow(clippy::disallowed_methods, reason = "reads /proc/self/fd, not a client-supplied path")]
 fn cloexec_inherited() -> std::io::Result<()> {
     // SAFETY: close_range with CLOSE_RANGE_CLOEXEC closes nothing; it only sets a flag.
     if unsafe { libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, libc::CLOSE_RANGE_CLOEXEC) } == 0 {

@@ -6,6 +6,8 @@
 //!
 //! On macOS: `scripts/dev cargo run -p axe --example embed`.
 
+#![allow(clippy::expect_used, reason = "example code")]
+
 use std::io::{Read, Write};
 use std::time::{Duration, Instant};
 

@@ -34,6 +34,7 @@ impl Root {
             Kind::Directory => Ok(Opened::Directory(e)),
             Kind::Other => Err(Error::InvalidArgument(format!("unsupported file type: {}", e.name))),
             Kind::File => {
+                #[allow(clippy::expect_used, reason = "an invariant of this function; a failure is a bug, not input")]
                 let name = loc.name.as_deref().expect("a file is never the located directory");
                 let fd = rustix::fs::openat(
                     &loc.dir,
@@ -245,6 +246,7 @@ impl PendingWrite {
         Ok(self)
     }
 
+    #[allow(clippy::expect_used, reason = "commit consumes self, so the temp file is present")]
     pub fn file(&mut self) -> &mut File {
         match self.temp.as_mut().expect("not committed") {
             Temp::Unnamed(f) | Temp::Named(f, _) => f,
@@ -256,6 +258,7 @@ impl PendingWrite {
     pub fn commit(mut self) -> Result<()> {
         // Sync before taking the temp, so `Drop` still removes it if this fails.
         self.file().sync_all().map_err(|e| Error::io("sync", e))?;
+        #[allow(clippy::expect_used, reason = "commit consumes self, so the temp file is present")]
         let temp = self.temp.take().expect("commit once");
         let exists = || Error::FailedPrecondition("path already exists".into());
         match (temp, self.write_mode) {

@@ -31,9 +31,9 @@ CI runs only when started by hand: `gh workflow run ci`.
 
 ## Rules
 
-- **The engine owns `wait`.** One reaper thread collects every child. Never call `wait`, `waitpid` or `tokio::process` anywhere in the code base.
-- **Paths go through `axe::fs::Root`.** Never open a client-supplied path with `std::fs`; resolve it with `Root` so symlinks cannot escape the workspace.
-- **Untrusted input must not crash the daemon.** axed is often PID 1 and its release build aborts on panic. No `unwrap` on anything a client or sandboxed process controls; walk directories iteratively.
+- **The engine owns `wait`.** One reaper thread collects every child. Never call `wait`, `waitpid` or `tokio::process` anywhere in the code base. Clippy enforces this (`disallowed-methods` in `clippy.toml`); only `axe::reaper` allows it.
+- **Paths go through `axe::fs::Root`.** Never open a client-supplied path with `std::fs`; resolve it with `Root` so symlinks cannot escape the workspace. Clippy flags `std::fs` path functions outside `axe::fs`; any other use needs `#[allow(clippy::disallowed_methods, reason = "...")]` saying why the path is not client-supplied.
+- **Untrusted input must not crash the daemon.** axed is often PID 1 and its release build aborts on panic. No `unwrap` on anything a client or sandboxed process controls; walk directories iteratively. Clippy denies `unwrap` and `expect` outside tests; an invariant that justifies one gets `#[allow(clippy::expect_used, reason = "...")]`.
 - **Everything is bounded.** New buffers, queues and tables need a limit.
 - **Adapters stay thin.** Protocol quirks live in `crates/axed/src/adapters`; semantics live in the engine.
 - **sandboxd compatibility.** Any intended difference from sandboxd goes in `docs/reference/sandboxd-compatibility.mdx`; anything else is a bug.

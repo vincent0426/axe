@@ -55,6 +55,7 @@ pub fn body(regions: Regions, file: File, start: u64, len: u64) -> Body {
             let n = left.min(CHUNK as u64) as usize;
             // Recorded when hyper takes the chunk, so a body it never polls
             // (a HEAD response) leaves nothing behind.
+            #[allow(clippy::expect_used, reason = "panics abort, so the lock is never poisoned")]
             regions.0.lock().expect("regions lock").push_back(Region { file, offset, len: n });
             Some((Ok::<_, io::Error>(Bytes::from_static(&PLACEHOLDER[..n])), (offset + n as u64, left - n as u64)))
         }
@@ -96,6 +97,7 @@ impl Conn {
     }
 
     fn sendfile(&self, want: usize) -> io::Result<usize> {
+        #[allow(clippy::expect_used, reason = "panics abort, so the lock is never poisoned")]
         let mut regions = self.regions.0.lock().expect("regions lock");
         let region = regions
             .front_mut()

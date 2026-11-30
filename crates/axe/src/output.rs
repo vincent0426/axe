@@ -112,6 +112,7 @@ impl State {
     fn evict_to_capacity(&mut self) {
         while self.retained() > self.capacity {
             let excess = (self.retained() - self.capacity) as u64;
+            #[allow(clippy::expect_used, reason = "an invariant of this function; a failure is a bug, not input")]
             let front = self.chunks.front_mut().expect("retained bytes imply a chunk");
             let len = front.data.len() as u64;
             if len <= excess {

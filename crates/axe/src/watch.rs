@@ -91,6 +91,7 @@ impl Watcher {
     /// Starts watching the directory at `request`.
     pub fn new(root: &Root, request: &str, recursive: bool) -> Result<Self> {
         let dir = root.open_directory(request)?;
+        #[allow(clippy::disallowed_methods, reason = "a /proc/self/fd link of a descriptor from Root")]
         let host = std::fs::read_link(proc_path(&dir)).map_err(|e| Error::io("resolve watch directory", e))?;
         let rel = host
             .strip_prefix(root.path())

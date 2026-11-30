@@ -14,6 +14,8 @@
 //! the root is [lenient](Root::lenient), which takes it relative to the root
 //! as the Agent Sandbox protocol does.
 
+#![allow(clippy::disallowed_methods, reason = "axe::fs is where confined path access is implemented (AGENTS.md)")]
+
 use std::fs::File;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::PathBuf;

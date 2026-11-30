@@ -8,6 +8,8 @@
 //! therefore never reaped before its waiter is registered, and std's own
 //! `waitpid` after a failed exec cannot lose the child to us.
 
+#![allow(clippy::disallowed_methods, reason = "the reaper is the single owner of wait (AGENTS.md)")]
+
 use std::collections::HashMap;
 use std::io;
 use std::process::Command;
@@ -76,6 +78,7 @@ impl Reaper {
     pub fn global() -> &'static Reaper {
         REAPER.get_or_init(|| {
             let subreaper = std::process::id() == 1 || set_child_subreaper().is_ok();
+            #[allow(clippy::expect_used, reason = "the engine cannot reap without its reaper thread")]
             std::thread::Builder::new()
                 .name("axe-reaper".into())
                 .spawn(|| Reaper::global().run())

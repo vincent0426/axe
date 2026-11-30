@@ -48,10 +48,12 @@ impl<T> Walk<T> {
         &self.top().data
     }
 
+    #[allow(clippy::expect_used, reason = "a walk keeps its starting level until it ends")]
     pub(crate) fn data_mut(&mut self) -> &mut T {
         &mut self.stack.last_mut().expect("a walk has an open level").data
     }
 
+    #[allow(clippy::expect_used, reason = "a walk keeps its starting level until it ends")]
     fn top(&self) -> &Level<T> {
         self.stack.last().expect("a walk has an open level")
     }
@@ -78,6 +80,7 @@ impl<T> Walk<T> {
 
     /// Leaves the current directory, returning its data. `None` means it was
     /// the starting directory and the walk is over.
+    #[allow(clippy::expect_used, reason = "a walk keeps its starting level until it ends")]
     pub(crate) fn ascend(&mut self) -> Result<Option<T>> {
         let left = self.stack.pop().expect("a walk has an open level");
         let Some(parent) = self.stack.last() else { return Ok(None) };

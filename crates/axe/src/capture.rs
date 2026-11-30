@@ -55,6 +55,7 @@ impl Supervisor {
         let opts = SpawnOptions { attach: Some(Delivery::Lossless), ..SpawnOptions::default() };
         let (process, reader) = self.spawn(command, opts)?;
         let process = Owned::new(process);
+        #[allow(clippy::expect_used, reason = "an invariant of this function; a failure is a bug, not input")]
         let mut reader = reader.expect("an attached spawn returns a reader");
         let mut out = Buffer::new(limits.stdout_bytes, Arc::clone(&self.capture_budget));
         let mut err = Buffer::new(limits.stderr_bytes, Arc::clone(&self.capture_budget));

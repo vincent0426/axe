@@ -345,6 +345,7 @@ pub(super) fn kill_process(pid: i32) {
     }
 }
 
+#[allow(clippy::disallowed_methods, reason = "reads /proc, not a client-supplied path")]
 fn collect_descendants(root: i32, out: &mut Vec<i32>) {
     let mut seen = std::collections::HashSet::new();
     let mut pending = vec![root];

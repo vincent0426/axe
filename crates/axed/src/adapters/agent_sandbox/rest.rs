@@ -94,6 +94,7 @@ pub async fn serve(
 struct ApiError(StatusCode, &'static str, String);
 
 impl From<Error> for ApiError {
+    #[allow(clippy::expect_used, reason = "errors::http returns only valid status codes")]
     fn from(e: Error) -> Self {
         let (code, name, msg) = crate::errors::http(&e);
         ApiError(StatusCode::from_u16(code).expect("valid status"), name, msg)
@@ -112,6 +113,7 @@ struct ErrorBody<'a> {
     message: &'a str,
 }
 
+#[allow(clippy::expect_used, reason = "the response types serialize infallibly")]
 fn json(status: StatusCode, value: &impl Serialize) -> Response {
     let mut body = serde_json::to_vec(value).expect("serializable");
     body.push(b'\n');
@@ -354,6 +356,7 @@ async fn get_file(d: Arc<Daemon>, req: Request) -> ApiResult {
 
 /// Streams a file with the conditional and single-range semantics of Go's
 /// `http.ServeContent`.
+#[allow(clippy::expect_used, reason = "header values are numbers or HTTP dates, so the builder cannot fail")]
 async fn serve_file(
     headers: &HeaderMap,
     regions: Option<sendfile::Regions>,
@@ -441,6 +444,7 @@ fn parse_range(spec: &str, size: u64) -> RangeSpec {
     if size == 0 || start >= size { RangeSpec::Unsatisfiable } else { RangeSpec::Bytes(start, end) }
 }
 
+#[allow(clippy::expect_used, reason = "parses only validated octal digits")]
 fn parse_mode(v: Option<&str>, default: u32) -> Result<u32, ApiError> {
     let Some(v) = v else { return Ok(default) };
     let b = v.as_bytes();

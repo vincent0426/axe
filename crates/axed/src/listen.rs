@@ -98,6 +98,7 @@ pub enum Acceptor {
 }
 
 impl Endpoint {
+    #[allow(clippy::disallowed_methods, reason = "the socket path comes from the operator's --listen flag")]
     pub async fn bind(&self) -> io::Result<Acceptor> {
         Ok(match self {
             Endpoint::Tcp(addr) => Acceptor::Tcp(TcpListener::bind(addr).await?),
@@ -287,6 +288,7 @@ impl ConnectionLimit {
         Self(Arc::new(Semaphore::new(connections)))
     }
 
+    #[allow(clippy::expect_used, reason = "the connection semaphore is never closed")]
     async fn acquire(&self) -> OwnedSemaphorePermit {
         Arc::clone(&self.0).acquire_owned().await.expect("the connection semaphore is never closed")
     }

@@ -17,3 +17,6 @@ tonic-prost.workspace = true
 prost.workspace = true
 protox = "0.10"
 tonic-prost-build = "0.14"
+
+[lints]
+workspace = true
