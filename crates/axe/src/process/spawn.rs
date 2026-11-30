@@ -5,7 +5,7 @@ use std::os::fd::OwnedFd;
 use std::os::unix::process::CommandExt;
 use std::process::Stdio as StdStdio;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::time::{Duration, SystemTime};
 
 use rustix::fs::{OFlags, fcntl_setfl};
@@ -138,7 +138,8 @@ pub(crate) fn launch(
         command,
         started_at,
         output,
-        stdin: AsyncMutex::new(StdinState { sink: stdin, offset: 0 }),
+        stdin: AsyncMutex::new(StdinState { sink: stdin }),
+        stdin_offset: AtomicU64::new(0),
         terminal: pty_master.is_some(),
         pty: std::sync::Mutex::new(pty_master),
         status: status_rx,

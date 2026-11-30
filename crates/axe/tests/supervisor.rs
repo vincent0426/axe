@@ -307,7 +307,7 @@ async fn stdin_offset_counts_bytes_accepted_before_a_failed_write() {
     let (p, _) = sup.spawn(cmd, SpawnOptions { keep: true, ..Default::default() }).unwrap();
     let data = vec![b'x'; 8 << 20];
     assert!(p.write_stdin(&data, Some(0)).await.is_err(), "the reader went away mid-write");
-    let accepted = p.stdin_offset().await;
+    let accepted = p.stdin_offset();
     assert!((100_000..data.len() as u64).contains(&accepted), "offset {accepted}");
     p.wait().await;
 }
@@ -329,6 +329,27 @@ async fn a_blocked_stdin_writer_does_not_hold_back_the_exit() {
     assert_eq!(exit.status, ExitStatus::Exited(0));
     let written = tokio::time::timeout(Duration::from_secs(10), writer).await.expect("writer released").unwrap();
     assert!(matches!(written, Err(Error::FailedPrecondition(_))), "{written:?}");
+}
+
+#[tokio::test]
+async fn stdin_offset_is_readable_while_a_write_is_blocked() {
+    let sup = supervisor();
+    let mut cmd = sh("exec 3<&0 0</dev/null; echo ready; sleep 30");
+    cmd.stdio = Stdio::Pipes { stdin: true };
+    let (p, reader) = sup.spawn(cmd, attached()).unwrap();
+    let Some(Item::Chunk(_)) = reader.unwrap().next().await else { panic!("expected output") };
+    assert_eq!(p.write_stdin(b"abc", None).await.unwrap(), 3);
+    let writer = {
+        let p = Arc::clone(&p);
+        tokio::spawn(async move { p.write_stdin(&vec![0u8; 8 << 20], None).await })
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!writer.is_finished(), "nothing reads stdin, so the write stays blocked");
+    let offset = p.stdin_offset();
+    assert!((3..8 << 20).contains(&offset), "offset {offset}");
+    p.kill_tree();
+    p.wait().await;
+    assert!(writer.await.unwrap().is_err());
 }
 
 #[tokio::test]

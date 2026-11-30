@@ -122,7 +122,7 @@ pub async fn describe(p: &Process, instance: &str) -> pb::Process {
         output_start: window.start,
         output_end: window.end,
         instance_id: instance.to_string(),
-        stdin_offset: p.stdin_offset().await,
+        stdin_offset: p.stdin_offset(),
         ..pb::Process::default()
     };
     if let ProcStatus::Exited(e) = p.status() {
