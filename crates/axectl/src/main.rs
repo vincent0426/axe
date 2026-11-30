@@ -211,7 +211,12 @@ fn main() {
     unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
     let cli = Cli::parse();
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio runtime");
-    let code = match runtime.block_on(run(cli)) {
+    let code = match runtime.block_on(async {
+        tokio::select! {
+            result = run(cli) => result,
+            code = interrupted() => Ok(code),
+        }
+    }) {
         Ok(code) => code,
         Err(e) => {
             eprintln!("axectl: {e}");
@@ -222,6 +227,22 @@ fn main() {
     // A pending stdin read sits on a blocking thread that runtime shutdown
     // would wait for, so exit directly.
     std::process::exit(code.into());
+}
+
+/// Resolves with the shell's exit code on SIGINT or SIGTERM. Handling them
+/// explicitly matters when axectl is a container's PID 1, where the kernel
+/// drops signals that have no handler. Dropping the command on return
+/// restores the terminal; in raw mode Ctrl-C reaches the remote process as
+/// input instead.
+async fn interrupted() -> u8 {
+    use tokio::signal::unix::{SignalKind, signal};
+    let (Ok(mut int), Ok(mut term)) = (signal(SignalKind::interrupt()), signal(SignalKind::terminate())) else {
+        return std::future::pending().await;
+    };
+    tokio::select! {
+        _ = int.recv() => 130,
+        _ = term.recv() => 143,
+    }
 }
 
 fn spec(a: &SpecArgs, stdin: bool) -> pb::Spec {
