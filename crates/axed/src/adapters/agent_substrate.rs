@@ -142,7 +142,7 @@ impl pb::process_service_server::ProcessService for ProcessService {
                 written += m.data.len() as i64;
             }
             if m.close {
-                process.close_stdin().await.map_err(status)?;
+                process.end_input().await.map_err(status)?;
                 break;
             }
             msg = msgs.next().await.transpose()?;

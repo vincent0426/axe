@@ -248,7 +248,15 @@ impl pb::process_service_server::ProcessService for ProcessService {
         let req = req.into_inner();
         let process = lookup(&self.daemon, req.process_id)?;
         match req.payload {
-            Some(pb::write_stdin_request::Payload::Eof(())) => process.close_stdin().await.map_err(status)?,
+            // sandboxd refuses to end a terminal's input, and its clients
+            // and conformance suite expect that.
+            Some(pb::write_stdin_request::Payload::Eof(())) if process.has_pty() => {
+                return Err(Status::failed_precondition(format!(
+                    "process {} has a PTY; write 0x04 (Ctrl-D) at the start of a line to end input, or use SendSignal",
+                    req.process_id
+                )));
+            }
+            Some(pb::write_stdin_request::Payload::Eof(())) => process.end_input().await.map_err(status)?,
             Some(pb::write_stdin_request::Payload::Input(data)) if !data.is_empty() => {
                 process.write_stdin(&data, None).await.map(drop).map_err(status)?
             }

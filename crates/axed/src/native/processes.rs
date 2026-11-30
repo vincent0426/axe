@@ -297,16 +297,13 @@ impl pb::processes_server::Processes for Processes {
     }
 }
 
-/// Writes stdin and optionally ends it. A terminal has no stdin to close, so
-/// end-of-file there is the terminal's EOF character.
+/// Writes stdin and optionally ends input. Both steps are idempotent, so a
+/// retried write that names its offset neither repeats data nor ends input
+/// twice.
 async fn write_input(process: &Process, data: &[u8], offset: Option<u64>, eof: bool) -> Result<u64, Status> {
-    let mut at = process.write_stdin(data, offset).await.map_err(status)?;
+    let at = process.write_stdin(data, offset).await.map_err(status)?;
     if eof {
-        if process.has_pty() {
-            at = process.write_stdin(b"\x04", None).await.map_err(status)?;
-        } else {
-            process.close_stdin().await.map_err(status)?;
-        }
+        process.end_input().await.map_err(status)?;
     }
     Ok(at)
 }
