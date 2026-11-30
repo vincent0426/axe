@@ -252,9 +252,26 @@ impl Shared {
     }
 }
 
+/// The watcher's inotify descriptor as the async reactor sees it. It is the
+/// one `Shared` owns, so a watcher holds a single descriptor.
+#[derive(Debug)]
+struct Inotify(Arc<Shared>);
+
+impl AsRawFd for Inotify {
+    fn as_raw_fd(&self) -> std::os::fd::RawFd {
+        self.0.inotify.as_raw_fd()
+    }
+}
+
+impl std::os::fd::AsFd for Inotify {
+    fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        self.0.inotify.as_fd()
+    }
+}
+
 #[derive(Debug)]
 pub struct Watcher {
-    fd: AsyncFd<OwnedFd>,
+    fd: AsyncFd<Inotify>,
     shared: Arc<Shared>,
     top: i32,
     recursive: bool,
@@ -273,12 +290,13 @@ impl Watcher {
             .map_err(|_| Error::PermissionDenied("watch path escapes the root".into()))?
             .to_path_buf();
 
-        let fd = inotify::init(CreateFlags::NONBLOCK | CreateFlags::CLOEXEC)
+        let inotify = inotify::init(CreateFlags::NONBLOCK | CreateFlags::CLOEXEC)
             .map_err(|e| Error::io("inotify_init", e.into()))?;
-        let inotify = fd.try_clone().map_err(|e| Error::io("dup inotify", e))?;
-        // SAFETY: OwnedFd always returns the descriptor it owns.
-        let fd = unsafe { AsyncFd::register(fd) }.map_err(|e| Error::io("register inotify", e.into_parts().1))?;
         let shared = Arc::new(Shared { inotify, root: root.dup_fd()?, dirs: Mutex::default() });
+        // SAFETY: Inotify returns the descriptor its Shared owns, which stays
+        // open while the AsyncFd holds that Arc.
+        let fd = unsafe { AsyncFd::register(Inotify(Arc::clone(&shared))) }
+            .map_err(|e| Error::io("register inotify", e.into_parts().1))?;
         let top = shared
             .add(&dir, &rel, None)
             .map_err(|e| Error::io("watch directory", e.into()))?
