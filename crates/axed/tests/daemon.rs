@@ -716,25 +716,51 @@ fn vsock_connect(cid: u32, port: u32) -> std::io::Result<tokio::net::UnixStream>
     }
 }
 
-/// Downloads go out with sendfile behind placeholder body chunks; every
-/// response on a reused connection must still carry the file's own bytes.
+/// Downloads go out with sendfile behind placeholder body chunks of up to
+/// 1 MiB; every response on a reused connection, pipelined, must still carry
+/// the file's own bytes, whatever the size against that chunk.
 #[tokio::test]
 async fn file_downloads_on_one_connection_carry_the_file_bytes() {
     use std::io::{BufRead, BufReader, Read, Write};
+    const CHUNK: usize = 1 << 20;
     let d = start(&[]).await;
     let ws = d.root.path().join("ws");
-    let data: Vec<u8> = (0..3_145_731u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
-    std::fs::write(ws.join("f"), &data).unwrap();
+    let pattern =
+        |n: usize| -> Vec<u8> { (0..n as u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect() };
+    let sizes = [0, 1, CHUNK - 1, CHUNK, CHUNK + 1, 3 * CHUNK + 3];
+    for n in sizes {
+        std::fs::write(ws.join(n.to_string()), pattern(n)).unwrap();
+    }
+    // (method, file, range header, expected body)
+    let mut wants: Vec<(&str, usize, String, Vec<u8>)> = Vec::new();
+    for n in sizes {
+        wants.push(("HEAD", n, String::new(), Vec::new()));
+        wants.push(("GET", n, String::new(), pattern(n)));
+    }
+    let big = 3 * CHUNK + 3;
+    wants.push((
+        "GET",
+        big,
+        format!("bytes={}-{}", CHUNK - 1, 2 * CHUNK),
+        pattern(big)[CHUNK - 1..=2 * CHUNK].to_vec(),
+    ));
+    wants.push(("GET", big, "bytes=-1".into(), pattern(big)[big - 1..].to_vec()));
     let port = d.rest_port;
 
+    let reqs: String = wants
+        .iter()
+        .map(|(method, n, range, _)| {
+            let range = if range.is_empty() { String::new() } else { format!("Range: {range}\r\n") };
+            format!("{method} /v1/files/{n} HTTP/1.1\r\nHost: axed\r\n{range}\r\n")
+        })
+        .collect();
+    let heads: Vec<bool> = wants.iter().map(|w| w.0 == "HEAD").collect();
     let got = tokio::task::spawn_blocking(move || {
         let mut tcp = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
-        let req = |method: &str, extra: &str| format!("{method} /v1/files/f HTTP/1.1\r\nHost: axed\r\n{extra}\r\n");
-        let reqs = [req("HEAD", ""), req("GET", ""), req("GET", "Range: bytes=1000000-2100000\r\n")].concat();
         tcp.write_all(reqs.as_bytes()).unwrap();
         let mut r = BufReader::new(tcp);
         let mut bodies = Vec::new();
-        for head_only in [true, false, false] {
+        for head_only in heads {
             let mut len = 0;
             loop {
                 let mut line = String::new();
@@ -754,9 +780,9 @@ async fn file_downloads_on_one_connection_carry_the_file_bytes() {
     })
     .await
     .unwrap();
-    assert!(got[0].is_empty());
-    assert!(got[1] == data, "full download differs from the file");
-    assert!(got[2] == data[1_000_000..=2_100_000], "range download differs from the file");
+    for ((method, n, range, want), got) in wants.iter().zip(got) {
+        assert!(got == *want, "{method} of {n} bytes {range}: {} bytes differ from the file", got.len());
+    }
 }
 
 /// The test hands axed its gRPC socket as `fd://`; a supervised process
