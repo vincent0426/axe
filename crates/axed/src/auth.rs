@@ -22,6 +22,7 @@ impl Token {
                     .map_err(|_| format!("auth token sha256: want 32 bytes, got {}", bytes.len()))?
             }
             (None, Some(path)) => {
+                #[allow(clippy::disallowed_methods, reason = "the operator's --auth-token-file, not a client path")]
                 let raw = std::fs::read_to_string(path).map_err(|e| format!("read auth token file: {e}"))?;
                 let token = raw.trim();
                 if token.is_empty() {

@@ -213,6 +213,7 @@ impl State {
         self.evict();
     }
 
+    #[allow(clippy::expect_used, reason = "the chunk count and retained bytes are only nonzero while chunks remain")]
     fn evict(&mut self) {
         while self.chunks.len() > self.max_chunks {
             let front = self.chunks.pop_front().expect("more chunks than the maximum");

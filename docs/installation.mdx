@@ -83,7 +83,7 @@ AXE builds and runs on Linux only. The workspace needs Rust 1.88 or later.
     scripts/dev cargo test --workspace
     ```
 
-    The build output lives in the `axe-target` Docker volume, not on your Mac. To run the cgroup tests too, give the container a delegated cgroup:
+    The build output lives in a Docker volume for each checkout (`scripts/dev --target-volume` prints its name), not on your Mac. To run the cgroup tests too, give the container a delegated cgroup:
 
     ```sh
     AXE_DEV_DOCKER_ARGS="--privileged --cgroupns=private" scripts/dev cargo test --workspace

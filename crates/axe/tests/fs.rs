@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::disallowed_methods, reason = "test code")]
+
 use std::ffi::CString;
 use std::io::Write;
 use std::os::fd::OwnedFd;

@@ -145,6 +145,7 @@ pub struct Daemon {
     pub watches: watching::WatchSlots,
 }
 
+#[allow(clippy::expect_used, reason = "startup invariants: the runtime builder and a select arm guarded by is_some")]
 fn main() {
     let args = Args::parse_from(agent_sandbox::flags::normalize(std::env::args_os()));
     init_logging(&args);
@@ -187,6 +188,7 @@ fn init_logging(args: &Args) {
 
 /// Serves until a shutdown signal, then shuts down gracefully. Returns the
 /// `--shutdown-timeout` deadline that the remaining work must meet.
+#[allow(clippy::expect_used, reason = "startup invariants: the runtime builder and a select arm guarded by is_some")]
 async fn run(args: Args) -> Result<Instant, Box<dyn std::error::Error>> {
     let rest_port = args.sandboxd.rest_port;
     if args.listen.is_empty() && args.grpc_port == rest_port && rest_port != 0 {
@@ -426,6 +428,7 @@ fn raise_nofile() {
 /// may have left descriptors open, sockets included, and supervised
 /// processes must not inherit them. axed still uses its own, `fd://`
 /// listeners among them; close-on-exec only stops them crossing an exec.
+#[allow(clippy::disallowed_methods, reason = "reads the daemon's own /proc/self/fd")]
 fn cloexec_inherited() -> std::io::Result<()> {
     // SAFETY: close_range with CLOSE_RANGE_CLOEXEC closes nothing; it only sets a flag.
     if unsafe { libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, libc::CLOSE_RANGE_CLOEXEC) } == 0 {

@@ -76,6 +76,7 @@ fn read_passwd(path: &Path) -> Result<String> {
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods, reason = "tests build their fixtures in temporary directories")]
 mod tests {
     use std::time::{Duration, Instant};
 

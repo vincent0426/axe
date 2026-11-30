@@ -1,5 +1,6 @@
 //! Alone in its own binary, so no other test's children keep the reaper
 //! awake.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::disallowed_methods, reason = "test code")]
 
 use std::path::Path;
 use std::time::{Duration, Instant};

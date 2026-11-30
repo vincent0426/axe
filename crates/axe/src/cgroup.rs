@@ -5,6 +5,7 @@
 //! accounting that includes reparented grandchildren. It needs a writable,
 //! delegated cgroup v2 hierarchy; without one AXE falls back to process
 //! groups and rlimits.
+#![allow(clippy::disallowed_methods, reason = "paths here are the engine's own cgroup v2 files, never client-supplied")]
 
 use std::collections::HashSet;
 use std::fs;

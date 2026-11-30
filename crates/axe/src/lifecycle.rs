@@ -91,6 +91,7 @@ pub fn add_entropy(bytes: &[u8]) -> Result<()> {
     info.extend_from_slice(&(bytes.len() as i32).to_ne_bytes());
     info.extend_from_slice(bytes);
     info.resize(info.len().next_multiple_of(4), 0);
+    #[allow(clippy::disallowed_methods, reason = "opens the fixed device /dev/random")]
     let random =
         std::fs::OpenOptions::new().write(true).open("/dev/random").map_err(|e| Error::io("open /dev/random", e))?;
     const RNDADDENTROPY: libc::c_ulong = 0x4008_5203;
@@ -133,6 +134,7 @@ impl Lifecycle {
             }),
         });
         let weak: Weak<Lifecycle> = Arc::downgrade(&lifecycle);
+        #[allow(clippy::expect_used, reason = "runs once at startup; without the sampler timeouts are wrong")]
         std::thread::Builder::new()
             .name("axe-clock".into())
             .spawn(move || {

@@ -12,7 +12,7 @@ dials REST ``http://<host>:<rest_port>`` and gRPC ``<host>:<grpc_port>``
 itself. Everything after construction goes through public SDK methods.
 
 Environment:
-  AXE_HOST        axed host name (required; tests skip if unset)
+  AXE_HOST        axed host name (required; the module fails if unset)
   AXE_REST_PORT   default 8080
   AXE_GRPC_PORT   default 9090
   AXE_ROOT_DIR    axed --root-dir (default /workspace)
@@ -20,6 +20,10 @@ Environment:
                    set every test authenticates and the auth tests run.
   AXE_METADATA    "1" when axed runs with the metadata env fixture
                    (SANDBOX_CONFORMANCE=yes, SANDBOX_API_TOKEN=..., OTHER_CONFORMANCE=no).
+  AXE_TARGET      "sandboxd" when the daemon is upstream sandboxd (tests/run.sh
+                   python-sandboxd). Every test passes there too; a test of an
+                   intended difference (docs/reference/sandboxd-compatibility.mdx)
+                   must skip when it is set, with a reason naming that page.
 """
 
 from __future__ import annotations
@@ -54,7 +58,10 @@ ROOT = os.environ.get("AXE_ROOT_DIR", "/workspace")
 TOKEN = os.environ.get("AXE_AUTH_TOKEN") or None
 METADATA_FIXTURE = os.environ.get("AXE_METADATA") == "1"
 
-pytestmark = pytest.mark.skipif(not HOST, reason="AXE_HOST not set")
+# The suite only runs under tests/agent-sandbox/python.sh, so a missing
+# variable is a broken harness, not a reason to skip.
+if not HOST:
+    pytest.fail("AXE_HOST not set; run this suite with tests/run.sh python", pytrace=False)
 
 _UNSET = object()
 

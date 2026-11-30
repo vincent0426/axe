@@ -183,6 +183,7 @@ fn event(e: pb::start_response::Event) -> pb::StartResponse {
 impl pb::process_service_server::ProcessService for ProcessService {
     type StartStream = StartStream;
 
+    #[allow(clippy::expect_used, reason = "an attached spawn always returns a reader")]
     async fn start(&self, req: Request<pb::StartRequest>) -> Result<Response<StartStream>, Status> {
         let req = req.into_inner();
         let mut cmd = command(&self.daemon, req.config.as_ref())?;

@@ -195,6 +195,7 @@ impl pb::processes_server::Processes for Processes {
         let (process, reader) = self.daemon.supervisor.spawn(cmd, opts).map_err(status)?;
         let owner = (!req.detach).then(|| Owned::new(Arc::clone(&process)));
         let instance = self.daemon.supervisor.lifecycle().instance().to_string();
+        #[allow(clippy::expect_used, reason = "an invariant of this function; a failure is a bug, not input")]
         Ok(Response::new(follow(process, reader.expect("attached"), instance, Replay::Follow, owner)))
     }
 

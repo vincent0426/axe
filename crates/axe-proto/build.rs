@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_methods, reason = "build script writing into OUT_DIR")]
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let protos = [
         "../../proto/process/v1/process.proto",

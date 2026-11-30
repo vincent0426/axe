@@ -283,6 +283,10 @@ fn dev_null() -> StdStdio {
 /// using `posix_spawn` when the command sets `PATH` and the program has no
 /// slash; an absolute path keeps `posix_spawn` usable. `None` when there is
 /// nothing to search.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the same lookup execvp does in the child, with the child's own view of the filesystem"
+)]
 fn search_path(program: &str, env: &[(String, String)], cwd: &Path) -> Option<Result<PathBuf>> {
     if program.contains('/') {
         return None;
@@ -320,6 +324,7 @@ fn open_pty(size: Option<WinSize>) -> Result<(OwnedFd, OwnedFd)> {
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods, reason = "tests build their fixtures in temporary directories")]
 mod tests {
     use std::os::unix::fs::PermissionsExt;
 

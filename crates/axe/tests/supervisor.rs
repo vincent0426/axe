@@ -1,3 +1,4 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::disallowed_methods, reason = "test code")]
 use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 

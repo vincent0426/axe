@@ -28,8 +28,24 @@ tonic = "0.14"
 tonic-prost = "0.14"
 tracing = "0.1"
 
+# Enforces AGENTS.md: untrusted input must not crash the daemon (no unwrap or
+# expect outside tests), and clippy.toml's disallowed-methods keep `wait` in
+# the reaper and path access in axe::fs.
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+disallowed_methods = "deny"
+
 [profile.release]
 lto = "thin"
 codegen-units = 1
 panic = "abort"
 strip = "symbols"
+
+# What the end-to-end suites run: release semantics (panic = "abort", as
+# shipped) with a faster build.
+[profile.e2e]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true

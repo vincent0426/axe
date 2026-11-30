@@ -1,9 +1,12 @@
 # Two images:
 #   docker build -t axe .                         sandboxd's runtime image, with axed in its place
 #   docker build -t axe:static --target static .  the static binaries alone, to COPY into any image
-FROM rust:1-alpine AS build
+# The base tag matches rust-toolchain.toml, which rustup reads in the build.
+FROM rust:1.100.0-alpine AS build
 RUN apk add --no-cache musl-dev
 WORKDIR /src
+COPY rust-toolchain.toml .
+RUN rustup toolchain install
 COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \

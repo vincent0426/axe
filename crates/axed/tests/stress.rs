@@ -5,6 +5,8 @@
 //! Every scenario ends by checking that the daemon returned to its resting
 //! state: no leaked descriptors, no zombie children, bounded memory.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::disallowed_methods, reason = "test code")]
+
 use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Stdio};

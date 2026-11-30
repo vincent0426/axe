@@ -143,6 +143,7 @@ impl Listen {
 /// Removes a socket a previous run left at `path`, which would block bind.
 /// A socket something still answers on belongs to a live server and is
 /// left alone, as is anything that is not a socket.
+#[allow(clippy::disallowed_methods, reason = "the socket path comes from the operator's --listen flag, not a client")]
 fn remove_stale_socket(path: &std::path::Path) -> io::Result<()> {
     let is_socket =
         std::fs::symlink_metadata(path).is_ok_and(|m| std::os::unix::fs::FileTypeExt::is_socket(&m.file_type()));
@@ -158,6 +159,7 @@ fn remove_stale_socket(path: &std::path::Path) -> io::Result<()> {
 
 /// Binds a Unix stream socket, setting the socket file's permissions to
 /// `mode` before it listens, so no one else can connect in between.
+#[allow(clippy::disallowed_methods, reason = "the socket path comes from the operator's --listen flag, not a client")]
 fn bind_unix(path: &std::path::Path, mode: Option<u32>) -> io::Result<UnixListener> {
     use std::os::unix::ffi::OsStrExt;
     let bytes = path.as_os_str().as_bytes();
@@ -388,6 +390,7 @@ impl ConnectionLimit {
         Self(Arc::new(Semaphore::new(connections)))
     }
 
+    #[allow(clippy::expect_used, reason = "the connection semaphore is never closed")]
     async fn acquire(&self) -> OwnedSemaphorePermit {
         Arc::clone(&self.0).acquire_owned().await.expect("the connection semaphore is never closed")
     }

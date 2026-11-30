@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# Checks everything outside the Rust workspace: shell scripts, the benchmark's
+# Go and Python code, the conformance suites, and that every build uses the
+# toolchain pinned in rust-toolchain.toml. Needs shellcheck, go, python3 and
+# npm on the host. CI runs it as the lint job.
+set -euo pipefail
+shopt -s inherit_errexit
+repo="$(cd "$(dirname "$0")/.." && pwd)"
+# shellcheck source=tests/lib/upstream.sh
+. "$repo/tests/lib/upstream.sh"
+work="$(mktemp -d "${TMPDIR:-/tmp}/axe-lint.XXXXXX")"
+trap 'rm -rf "$work"' EXIT
+step() { printf '==> %s\n' "$*" >&2; }
+
+step "toolchain pin"
+rust="$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$repo/rust-toolchain.toml")"
+grep -q "^FROM rust:$rust-alpine AS build\$" "$repo/Dockerfile" \
+  || { echo "Dockerfile's build stage does not use rust:$rust (rust-toolchain.toml)" >&2; exit 1; }
+
+step "shellcheck"
+scripts=()
+for f in $(git -C "$repo" ls-files --cached --others --exclude-standard scripts tests bench); do
+  case "$(head -1 "$repo/$f")" in
+    '#!/usr/bin/env bash'|'# shellcheck shell=bash') scripts+=("$f") ;;
+  esac
+done
+# Excluded: SC2016 (single-quoted scripts for sh -c and docker exec are the
+# point), SC2119 and SC2329 (functions called with no arguments, or only
+# through trap, poll or check).
+(cd "$repo" && shellcheck -x -e SC2016,SC2119,SC2329 "${scripts[@]}")
+for f in "${scripts[@]}"; do
+  if head -1 "$repo/$f" | grep -q '^#!' && ! grep -q '^shopt -s inherit_errexit$' "$repo/$f"; then
+    echo "$f: missing shopt -s inherit_errexit" >&2; exit 1
+  fi
+done
+
+step "shell helpers"
+bash "$repo/tests/lib/test.sh"
+
+step "bench: go vet, go test, python"
+(cd "$repo/bench/loadgen" && GOOS=linux go vet . && GOOS=linux go build -o /dev/null .)
+if [ "$(uname -s)" = Linux ]; then (cd "$repo/bench/loadgen" && go test .); fi
+python3 -m py_compile "$repo"/bench/*.py "$repo/tests/agent-sandbox/test_axe_conformance.py" "$repo/tests/firecracker/vsock_proxy.py"
+python3 -m unittest "$repo/bench/test_bench.py"
+
+step "Go conformance suite: go vet against the pinned SDK"
+export_pinned "$AGENT_SANDBOX_URL" "$AGENT_SANDBOX_COMMIT" "$work/agent-sandbox"
+cp "$repo/tests/agent-sandbox/axe_conformance_test.go" "$work/agent-sandbox/clients/go/sandbox/"
+(cd "$work/agent-sandbox" && go vet ./clients/go/sandbox/)
+
+step "sdk-e2e.ts: tsc --noEmit against the pinned TypeScript SDK"
+sdk="$work/agent-sandbox/clients/typescript/agentic-sandbox-client"
+(cd "$sdk" && npm ci --silent && npm run -s build)
+cat > "$work/tsconfig.json" <<JSON
+{ "compilerOptions": { "strict": true, "noEmit": true, "module": "nodenext", "target": "es2023", "skipLibCheck": true,
+    "types": ["node"], "typeRoots": ["$sdk/node_modules/@types"],
+    "paths": { "agentic-sandbox-client": ["$sdk/dist/index.d.ts"] } },
+  "files": ["$repo/tests/agent-sandbox/sdk-e2e.ts"] }
+JSON
+"$sdk/node_modules/.bin/tsc" -p "$work/tsconfig.json"
+step "ok"

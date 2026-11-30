@@ -8,13 +8,17 @@
 //
 // Environment:
 //
-//	AXE_REST_URL   REST base URL, e.g. http://axed:8080 (required; tests skip if unset)
+//	AXE_REST_URL   REST base URL, e.g. http://axed:8080 (required; tests fail if unset)
 //	AXE_GRPC_ADDR  gRPC host:port, e.g. axed:9090 (required)
 //	AXE_ROOT_DIR   axed --root-dir (default /workspace)
 //	AXE_AUTH_TOKEN token axed was started with via --auth-token-file;
 //	                when set, every test authenticates and the auth tests run.
 //	AXE_METADATA   "1" when axed was started with the metadata env fixture
 //	                (SANDBOX_CONFORMANCE=yes, SANDBOX_API_TOKEN=..., OTHER_CONFORMANCE=no).
+//	AXE_TARGET     "sandboxd" when the daemon is upstream sandboxd (tests/run.sh
+//	                go-sandboxd). Every test passes there too; a test of an
+//	                intended difference (docs/reference/sandboxd-compatibility.mdx)
+//	                must skip when it is set, with a reason naming that page.
 package sandbox
 
 import (
@@ -47,7 +51,10 @@ type axeEnv struct {
 	rest, grpc, root, token string
 }
 
-func axeEnvOrSkip(t *testing.T) axeEnv {
+// axeEnvOrFail reads the harness environment. The suite only runs under
+// tests/agent-sandbox/go.sh, so a missing variable is a broken harness, not a
+// reason to skip.
+func axeEnvOrFail(t *testing.T) axeEnv {
 	t.Helper()
 	e := axeEnv{
 		rest:  os.Getenv("AXE_REST_URL"),
@@ -56,7 +63,7 @@ func axeEnvOrSkip(t *testing.T) axeEnv {
 		token: os.Getenv("AXE_AUTH_TOKEN"),
 	}
 	if e.rest == "" || e.grpc == "" {
-		t.Skip("AXE_REST_URL and AXE_GRPC_ADDR not set")
+		t.Fatal("AXE_REST_URL and AXE_GRPC_ADDR not set; run this suite with tests/run.sh go")
 	}
 	if e.root == "" {
 		e.root = "/workspace"
@@ -68,7 +75,7 @@ func axeEnvOrSkip(t *testing.T) axeEnv {
 // authenticating with token ("" sends no credential).
 func axeSandboxWithToken(t *testing.T, token string) *Sandbox {
 	t.Helper()
-	e := axeEnvOrSkip(t)
+	e := axeEnvOrFail(t)
 	sb := newReadySandboxdTestSandboxWith(e.rest, func(o *Options) {
 		o.SandboxdAuthToken = token
 		o.RequestTimeout = 20 * time.Second
@@ -81,7 +88,7 @@ func axeSandboxWithToken(t *testing.T, token string) *Sandbox {
 
 func axeSandbox(t *testing.T) *Sandbox {
 	t.Helper()
-	return axeSandboxWithToken(t, axeEnvOrSkip(t).token)
+	return axeSandboxWithToken(t, axeEnvOrFail(t).token)
 }
 
 func axeCtx(t *testing.T) context.Context {
@@ -232,7 +239,7 @@ func TestAXERun_DefaultWorkingDirIsRoot(t *testing.T) {
 	require.Equal(t, "root-relative", res.Stdout)
 	res, err = sb.Run(ctx, "pwd")
 	require.NoError(t, err)
-	require.Equal(t, axeEnvOrSkip(t).root, strings.TrimSpace(res.Stdout))
+	require.Equal(t, axeEnvOrFail(t).root, strings.TrimSpace(res.Stdout))
 }
 
 func TestAXERun_EnvAndWorkingDir(t *testing.T) {
@@ -612,7 +619,7 @@ func TestAXEFiles_SpecialCharactersAndAbsolutePaths(t *testing.T) {
 	require.True(t, ok)
 
 	// An absolute path under the root names the same file.
-	abs := axeEnvOrSkip(t).root + "/" + dir + "/abs.txt"
+	abs := axeEnvOrFail(t).root + "/" + dir + "/abs.txt"
 	require.NoError(t, sb.Write(ctx, abs, []byte("absolute")))
 	got, err = sb.Read(ctx, dir+"/abs.txt")
 	require.NoError(t, err)
@@ -801,7 +808,7 @@ func TestAXEFiles_DeleteSandboxRootRejected(t *testing.T) {
 	sb := axeSandbox(t)
 	// The SDK refuses to name the root for Delete, so use an absolute path
 	// that cleans to it on the server side only through the root prefix.
-	err := sb.Delete(axeCtx(t), axeEnvOrSkip(t).root, false)
+	err := sb.Delete(axeCtx(t), axeEnvOrFail(t).root, false)
 	requireHTTPStatus(t, err, http.StatusConflict)
 }
 
@@ -1333,7 +1340,7 @@ func TestAXEWatch_WatchedDirRemoved(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestAXEAuth(t *testing.T) {
-	e := axeEnvOrSkip(t)
+	e := axeEnvOrFail(t)
 	if e.token == "" {
 		t.Skip("AXE_AUTH_TOKEN not set; axed runs without auth")
 	}

@@ -80,6 +80,7 @@ pub fn stream<T: Send + 'static>(
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods, reason = "tests build their fixtures in temporary directories")]
 mod tests {
     use std::time::Instant;
 

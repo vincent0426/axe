@@ -105,6 +105,7 @@ pub async fn serve(
 struct ApiError(StatusCode, &'static str, String);
 
 impl From<Error> for ApiError {
+    #[allow(clippy::expect_used, reason = "response parts and validated values are constant or checked just above")]
     fn from(e: Error) -> Self {
         let (code, name, msg) = crate::errors::http(&e);
         ApiError(StatusCode::from_u16(code).expect("valid status"), name, msg)
@@ -123,6 +124,7 @@ struct ErrorBody<'a> {
     message: &'a str,
 }
 
+#[allow(clippy::expect_used, reason = "response parts and validated values are constant or checked just above")]
 fn json(status: StatusCode, value: &impl Serialize) -> Response {
     let mut body = serde_json::to_vec(value).expect("serializable");
     body.push(b'\n');
@@ -368,6 +370,7 @@ async fn get_file(d: Arc<Daemon>, req: Request) -> ApiResult {
 /// `http.ServeContent`, which sandboxd uses: the file has no ETag, its
 /// modification time is unknown when it is exactly the epoch, and several
 /// ranges make a `multipart/byteranges` body.
+#[allow(clippy::expect_used, reason = "response parts and validated values are constant or checked just above")]
 async fn serve_file(
     headers: &HeaderMap,
     regions: Option<sendfile::Regions>,
@@ -415,11 +418,13 @@ async fn serve_file(
     Ok(base.body(Body::from_stream(fileio::chunks(file, len, DOWNLOAD_CHUNK))).expect("valid response"))
 }
 
+#[allow(clippy::expect_used, reason = "response parts and validated values are constant or checked just above")]
 fn empty(builder: axum::http::response::Builder) -> Response {
     builder.body(Body::empty()).expect("valid response")
 }
 
 /// A 416 as Go's `http.Error` writes it.
+#[allow(clippy::expect_used, reason = "response parts and validated values are constant or checked just above")]
 fn range_error(e: RangeError, size: u64) -> Response {
     let mut b = Response::builder()
         .status(StatusCode::RANGE_NOT_SATISFIABLE)
@@ -436,6 +441,7 @@ fn range_error(e: RangeError, size: u64) -> Response {
 }
 
 /// A `multipart/byteranges` body laid out as Go's `mime/multipart` writes it.
+#[allow(clippy::expect_used, reason = "response parts and validated values are constant or checked just above")]
 fn multipart(base: axum::http::response::Builder, file: std::fs::File, ranges: &[ByteRange], size: u64) -> Response {
     let mut boundary = [0u8; 30];
     // A boundary that happens to repeat only makes the body ambiguous to
@@ -659,6 +665,7 @@ fn parse_range(spec: &[u8], size: u64) -> Result<Vec<ByteRange>, RangeError> {
     Ok(out)
 }
 
+#[allow(clippy::expect_used, reason = "response parts and validated values are constant or checked just above")]
 fn parse_mode(v: Option<&str>, default: u32) -> Result<u32, ApiError> {
     let Some(v) = v else { return Ok(default) };
     let b = v.as_bytes();

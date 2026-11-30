@@ -7,11 +7,14 @@
 # privileged container: runsc's sandbox processes must not share a process
 # with the test driver's shell.
 #
-# Env: GVISOR_RELEASE (default in fetch.sh), FREEZE_SECONDS (default 15).
+# Env: GVISOR_RELEASE (default in tests/pins.sh), FREEZE_SECONDS (default 15).
 set -euo pipefail
+shopt -s inherit_errexit
 repo="$(cd "$(dirname "$0")/../.." && pwd)"
 # shellcheck source=tests/gvisor/fetch.sh
 . "$repo/tests/gvisor/fetch.sh"
+# shellcheck source=tests/lib/checks.sh
+. "$repo/tests/lib/checks.sh"
 freeze="${FREEZE_SECONDS:-15}"
 cache="$repo/tests/.cache"
 gv="$cache/gvisor-$gvisor_release"
@@ -19,56 +22,41 @@ arch="$(docker info --format '{{.Architecture}}')"
 case "$arch" in arm64|aarch64) arch=aarch64 ;; *) arch=x86_64 ;; esac
 fetch_gvisor "$gv" "$arch"
 if [ ! -d "$cache/rootfs/usr" ]; then
-  mkdir -p "$cache/rootfs"
+  tmp="$(mktemp -d "$cache/.rootfs.XXXXXX")"
   cid=$(docker create debian:bookworm-slim)
-  docker export "$cid" | tar xf - -C "$cache/rootfs"
+  docker export "$cid" | tar xf - -C "$tmp"
   docker rm "$cid" >/dev/null
+  rm -rf "$cache/rootfs"
+  mv "$tmp" "$cache/rootfs"
 fi
-"$repo/scripts/dev" cargo build -q -p axed -p axectl
+"$repo/scripts/dev" cargo build -q --locked --profile e2e -p axed -p axectl
 
 c="axe-cr-$$"
-docker run -d --rm --name "$c" --privileged -v "$gv:/gv" -v "$cache/rootfs:/rootfs-src:ro" -v axe-target:/t \
-  axe-dev sleep infinity >/dev/null
+docker run -d --rm --name "$c" --privileged -v "$gv:/gv" -v "$cache/rootfs:/rootfs-src:ro" \
+  -v "$("$repo/scripts/dev" --target-volume)":/t "$("$repo/scripts/dev" --image)" sleep infinity >/dev/null
 trap 'docker stop -t 1 "$c" >/dev/null 2>&1 || true' EXIT
 inside() { docker exec "$c" bash -c "$1"; }
 k() { docker exec "$c" /gv/runsc --platform=systrap --network=none --ignore-cgroups --root=/run/runsc exec axe /usr/local/bin/axectl "$@"; }
-fail() { echo "FAIL: $*"; exit 1; }
+on_fail() {
+  echo "--- runsc run / restore logs ---"
+  inside 'tail -50 /tmp/run.log /tmp/restore.log 2>/dev/null; r list 2>&1' || true
+}
 
 inside 'printf "#!/bin/sh\nexec /gv/runsc --platform=systrap --network=none --ignore-cgroups --root=/run/runsc \"\$@\"\n" > /usr/local/bin/r
     chmod +x /usr/local/bin/r
     b=/bundle; mkdir -p $b; cp -a /rootfs-src $b/rootfs; mkdir -p $b/rootfs/ws
-    cp /t/debug/axed /t/debug/axectl $b/rootfs/usr/local/bin/
+    cp /t/e2e/axed /t/e2e/axectl $b/rootfs/usr/local/bin/
     cd $b && r spec -- /usr/local/bin/axed --root-dir /ws --listen-host 127.0.0.1 --cgroups off --log-format text
     sed -i "s/\"terminal\": true/\"terminal\": false/; s/\"readonly\": true/\"readonly\": false/" config.json'
 docker exec -d "$c" bash -c 'r run -detach -bundle /bundle axe > /tmp/run.log 2>&1'
-for _ in $(seq 50); do k info >/dev/null 2>&1 && break; sleep 0.2; done
+up
 echo "runsc: $(inside 'r --version | head -1')"
 
-id=$(k run --timeout 20s -- sh -c 'i=0; while true; do echo tick $i; i=$((i+1)); sleep 1; done')
-sleep 3
-before=$(k logs "$id" | wc -l)
-echo "before checkpoint: process $id printed $before lines"
-
-inside 'mkdir -p /ck && r checkpoint --image-path /ck axe && r delete -force axe'
+snapshot_start
+inside 'mkdir -p /ck && r checkpoint --image-path /ck axe && r delete -force axe' || fail "checkpoint failed"
 echo "checkpointed; frozen for ${freeze}s"
 sleep "$freeze"
 docker exec -d "$c" bash -c 'r restore -detach -image-path /ck -bundle /bundle axe > /tmp/restore.log 2>&1'
-for _ in $(seq 50); do k info >/dev/null 2>&1 && break; sleep 0.2; done
-sleep 2
-
-gen=$(k info | awk '/generation/{print $2}')
-echo "after restore: generation $gen"
-[ "$gen" -ge 1 ] || fail "resume was not detected"
-grep -q "^$id .*running" <<<"$(k ps)" || fail "detached process did not survive"
-after=$(k logs "$id" | wc -l)
-[ "$after" -gt "$before" ] || fail "process stopped producing output ($before -> $after lines)"
-first=$(k logs --from 0 "$id" | sed -n 1p)
-[ "$first" = "tick 0" ] || fail "replay from offset 0 returned '$first'"
-echo "after restore: still running, $after lines, replay from offset 0 intact"
-
-for _ in $(seq 40); do grep -q "^$id .*timed-out" <<<"$(k ps)" && break; sleep 1; done
-grep -q "^$id .*timed-out" <<<"$(k ps)" || fail "timeout never fired"
-ticks=$(k logs "$id" | wc -l)
-echo "timed out after $ticks one-second ticks of a 20s limit, with ${freeze}s frozen"
-[ "$ticks" -ge 18 ] || fail "frozen time counted against the timeout"
+up
+snapshot_verify "$freeze"
 echo PASS

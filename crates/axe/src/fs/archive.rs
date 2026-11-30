@@ -142,6 +142,7 @@ impl Root {
 /// symlink on the way: archive contents must not redirect later entries.
 fn locate_in(dest: &OwnedFd, rel: &Path) -> Result<(OwnedFd, OsString)> {
     let mut comps: Vec<&OsStr> = rel.components().map(|c| c.as_os_str()).collect();
+    #[allow(clippy::expect_used, reason = "the caller skips empty paths")]
     let leaf = comps.pop().expect("non-empty path").to_os_string();
     let mut dir = dest.try_clone().map_err(|e| Error::io("dup", e))?;
     for c in comps {

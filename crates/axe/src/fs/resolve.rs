@@ -74,6 +74,7 @@ impl Root {
     }
 
     /// Splits a request path into components below the root.
+    #[allow(clippy::expect_used, reason = "strip_prefix(\"/\") runs only on absolute paths")]
     fn components(&self, request: &str) -> Result<VecDeque<OsString>> {
         self.reject_outside(request)?;
         let p = clean(Path::new(request));
@@ -97,6 +98,7 @@ impl Root {
     /// Resolves `request`. With `create_parents`, missing intermediate
     /// directories are created (mode 0755). A missing final component is
     /// returned as a location, not an error.
+    #[allow(clippy::expect_used, reason = "the root descriptor never leaves the stack until the final return")]
     pub(super) fn locate(&self, request: &str, last: Final, create_parents: bool) -> Result<Located> {
         let queue = self.components(request)?;
         self.resolve(self.dup_fd()?, &[], queue, last, create_parents)
@@ -106,6 +108,7 @@ impl Root {
     /// in the root whose ancestors up to and including the root have the
     /// identities `ancestors`, nearest first. Climbing above `base` reopens
     /// `..` and checks it against them.
+    #[allow(clippy::expect_used, reason = "the base descriptor never leaves the stack until the final return")]
     pub(super) fn resolve(
         &self,
         base: OwnedFd,
