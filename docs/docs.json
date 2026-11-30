@@ -85,5 +85,19 @@
     "socials": {
       "github": "https://github.com/vincent0426/axe"
     }
+  },
+  "background": {
+    "color": {
+      "light": "#FFFFFF",
+      "dark": "#0D1117"
+    }
+  },
+  "styling": {
+    "codeblocks": {
+      "theme": {
+        "light": "github-light",
+        "dark": "github-dark"
+      }
+    }
   }
 }
