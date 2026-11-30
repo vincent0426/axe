@@ -6,6 +6,10 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
+homepage = "https://axe-engine.mintlify.site"
+readme = "../../README.md"
+keywords = ["sandbox", "agent", "grpc", "protobuf"]
+categories = ["api-bindings", "network-programming"]
 
 [dependencies]
 prost.workspace = true

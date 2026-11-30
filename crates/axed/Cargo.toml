@@ -6,6 +6,10 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
+homepage = "https://axe-engine.mintlify.site"
+readme = "../../README.md"
+keywords = ["sandbox", "agent", "daemon", "grpc", "sandboxd"]
+categories = ["os::linux-apis", "network-programming", "command-line-utilities"]
 
 [dependencies]
 axum = { version = "0.8", default-features = false, features = ["multipart"] }
