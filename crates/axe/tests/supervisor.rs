@@ -42,17 +42,17 @@ async fn detached_process_outlives_its_reader_and_replays_on_reattach() {
     let opts = SpawnOptions { keep: true, ..SpawnOptions::default() };
     let (p, _) = sup.spawn(sh("echo one; sleep 0.2; echo two"), opts).unwrap();
 
-    let mut first = p.reader(None, false);
+    let mut first = p.reader(None, false).unwrap();
     let Some(Item::Chunk(c)) = first.next().await else { panic!("expected output") };
     assert_eq!(&c.data[..], b"one\n");
     drop(first);
 
     p.wait().await;
     let again = sup.get(p.id()).expect("finished process is retained");
-    let (out, _) = collect(again.reader(Some(0), false)).await;
+    let (out, _) = collect(again.reader(Some(0), false).unwrap()).await;
     assert_eq!(out, b"one\ntwo\n");
 
-    let (tail, _) = collect(again.reader(Some(4), false)).await;
+    let (tail, _) = collect(again.reader(Some(4), false).unwrap()).await;
     assert_eq!(tail, b"two\n");
 }
 
@@ -146,7 +146,9 @@ async fn timeout_kills_the_tree_and_is_reported() {
 async fn background_child_holding_stdout_does_not_hang_exit() {
     let sup = supervisor();
     let started = Instant::now();
-    let (p, reader) = sup.spawn(sh("echo hi; sleep 30 &"), ATTACHED).unwrap();
+    // Not kept, so the background child is killed with the record.
+    let opts = SpawnOptions { attach: Some(true), ..Default::default() };
+    let (p, reader) = sup.spawn(sh("echo hi; sleep 30 &"), opts).unwrap();
     let (out, _) = collect(reader.unwrap()).await;
     assert_eq!(out, b"hi\n");
     assert_eq!(p.wait().await.status, ExitStatus::Exited(0));
@@ -175,8 +177,10 @@ async fn shutdown_terminates_then_kills() {
     let sup = supervisor();
     let opts = SpawnOptions { keep: true, ..Default::default() };
     let (polite, _) = sup.spawn(sh("sleep 30"), opts).unwrap();
-    let (stubborn, _) = sup.spawn(sh("trap '' TERM; sleep 30"), opts).unwrap();
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    let ready = SpawnOptions { attach: Some(false), ..opts };
+    let (stubborn, reader) = sup.spawn(sh("trap '' TERM; echo ready; sleep 30"), ready).unwrap();
+    let Some(Item::Chunk(c)) = reader.unwrap().next().await else { panic!("expected output") };
+    assert_eq!(&c.data[..], b"ready\n", "SIGTERM is ignored from here on");
     sup.shutdown(Duration::from_millis(200)).await;
     assert_eq!(polite.wait().await.status, ExitStatus::Signaled(libc::SIGTERM));
     assert_eq!(stubborn.wait().await.status, ExitStatus::Signaled(libc::SIGKILL));
@@ -220,8 +224,10 @@ async fn output_budget_evicts_finished_records_then_refuses() {
     assert!(matches!(err, Error::ResourceExhausted(_)), "{err:?}");
 
     sup.remove(second.id(), true).await.unwrap();
-    sup.spawn(sh("true"), opts).expect("removal returned the reservation");
+    let (last, _) = sup.spawn(sh("true"), opts).expect("removal returned the reservation");
     running.kill_tree();
+    running.wait().await;
+    last.wait().await;
 }
 
 #[tokio::test]
@@ -235,23 +241,27 @@ async fn request_id_makes_spawn_idempotent() {
     assert_eq!(first.handle(), again.handle());
     assert_eq!(sup.list().len(), 1);
     first.kill_tree();
+    first.wait().await;
 }
 
 #[tokio::test]
 async fn names_are_unique_among_running_processes_only() {
     let sup = supervisor();
-    let mut cmd = sh("sleep 0.2");
+    let mut cmd = sh("sleep 30");
     cmd.name = Some("build".into());
     let opts = SpawnOptions { keep: true, ..Default::default() };
     let (first, _) = sup.spawn(cmd.clone(), opts).unwrap();
     assert!(matches!(sup.spawn(cmd.clone(), opts), Err(Error::Conflict(_))));
     assert_eq!(sup.get_by_name("build").unwrap().handle(), first.handle());
+    first.kill_tree();
     first.wait().await;
     assert_eq!(sup.get_by_name("build").unwrap().handle(), first.handle(), "a finished process keeps its name");
     let (second, _) = sup.spawn(cmd, opts).expect("the name is free once its process exits");
     assert_ne!(second.handle(), first.handle());
     assert_eq!(sup.get_by_name("build").unwrap().handle(), second.handle(), "the running process wins");
     assert_eq!(sup.get_by_handle(first.handle()).unwrap().id(), first.id(), "finished records stay addressable");
+    second.kill_tree();
+    second.wait().await;
 }
 
 #[tokio::test]
@@ -267,4 +277,84 @@ async fn stdin_offsets_make_retried_writes_safe() {
     p.close_stdin().await.unwrap();
     let (out, _) = collect(reader.unwrap()).await;
     assert_eq!(out, b"abcde");
+}
+
+#[tokio::test]
+async fn stdin_offset_overflow_is_refused() {
+    let sup = supervisor();
+    let mut cmd = Command::new(["cat"], "/");
+    cmd.stdio = Stdio::Pipes { stdin: true };
+    let (p, _) = sup.spawn(cmd, SpawnOptions { keep: true, ..Default::default() }).unwrap();
+    assert!(matches!(p.write_stdin(b"x", Some(u64::MAX)).await, Err(Error::InvalidArgument(_))));
+    p.close_stdin().await.unwrap();
+    p.wait().await;
+}
+
+#[tokio::test]
+async fn stdin_offset_counts_bytes_accepted_before_a_failed_write() {
+    let sup = supervisor();
+    let mut cmd = Command::new(["head", "-c", "100000"], "/");
+    cmd.stdio = Stdio::Pipes { stdin: true };
+    let (p, _) = sup.spawn(cmd, SpawnOptions { keep: true, ..Default::default() }).unwrap();
+    let data = vec![b'x'; 8 << 20];
+    assert!(p.write_stdin(&data, Some(0)).await.is_err(), "the reader went away mid-write");
+    let accepted = p.stdin_offset().await;
+    assert!((100_000..data.len() as u64).contains(&accepted), "offset {accepted}");
+    p.wait().await;
+}
+
+#[tokio::test]
+async fn a_blocked_stdin_writer_does_not_hold_back_the_exit() {
+    let sup = supervisor();
+    // The background child keeps stdin open without reading it; the leader
+    // exits at once. An asynchronous list starts with stdin on /dev/null, so
+    // it gets the pipe through another descriptor.
+    let mut cmd = sh("exec 3<&0; sleep 30 <&3 3<&- >/dev/null 2>&1 & exit 0");
+    cmd.stdio = Stdio::Pipes { stdin: true };
+    let (p, _) = sup.spawn(cmd, SpawnOptions::default()).unwrap();
+    let writer = {
+        let p = Arc::clone(&p);
+        tokio::spawn(async move { p.write_stdin(&vec![0u8; 8 << 20], None).await })
+    };
+    let exit = tokio::time::timeout(Duration::from_secs(10), p.wait()).await.expect("exit published");
+    assert_eq!(exit.status, ExitStatus::Exited(0));
+    let written = tokio::time::timeout(Duration::from_secs(10), writer).await.expect("writer released").unwrap();
+    assert!(matches!(written, Err(Error::FailedPrecondition(_))), "{written:?}");
+}
+
+#[tokio::test]
+async fn signals_never_target_a_reaped_leader_pid() {
+    let sup = Supervisor::new(Config { drain_grace: Duration::from_secs(30), ..Config::default() }, None);
+    // The background child holds stdout, so output keeps draining (and the
+    // status stays Running) after the leader is reaped.
+    let opts = SpawnOptions { attach: Some(false), ..Default::default() };
+    let (p, reader) = sup.spawn(sh("sleep 30 & echo $!"), opts).unwrap();
+    let Some(Item::Chunk(c)) = reader.unwrap().next().await else { panic!("expected pid") };
+    let holder: i32 = String::from_utf8_lossy(&c.data).trim().parse().unwrap();
+    let leader = std::path::PathBuf::from(format!("/proc/{}", p.pid()));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while leader.exists() {
+        assert!(Instant::now() < deadline, "leader was not reaped");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(matches!(p.status(), Status::Running));
+
+    // The leader's pid, and with it the group id, may already name another
+    // process.
+    p.signal(libc::SIGTERM, false).unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(alive(holder), "a signal after the leader was reaped went to its old group");
+
+    p.kill_tree();
+    let exit = tokio::time::timeout(Duration::from_secs(10), p.wait()).await.expect("exit published");
+    assert_eq!(exit.status, ExitStatus::Exited(0));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while alive(holder) {
+        assert!(Instant::now() < deadline, "kill_tree left the group running");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+fn alive(pid: i32) -> bool {
+    std::path::Path::new(&format!("/proc/{pid}")).exists() && !is_zombie(pid)
 }

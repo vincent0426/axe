@@ -114,7 +114,7 @@ pub struct Lifecycle {
 
 /// A point on the running clock: monotonic time minus detected freezes.
 #[derive(Debug, Clone, Copy)]
-pub struct RunInstant {
+pub(crate) struct RunInstant {
     monotonic: Duration,
     frozen: Duration,
 }
@@ -172,8 +172,8 @@ impl Lifecycle {
     /// Samples the clocks now and records a resume if they jumped. Callers
     /// about to act on elapsed time call this first, so a timer that fires
     /// the instant a VM resumes still sees the freeze.
-    pub fn observe(&self) -> Option<Resume> {
-        // Sampled under the lock, so a step made by `step_wall_clock` lands
+    pub(crate) fn observe(&self) -> Option<Resume> {
+        // Sampled under the lock, so a step made by `set_wall_clock` lands
         // wholly before or after this sample.
         let mut s = self.lock();
         let now = Sample::now();
@@ -235,12 +235,12 @@ impl Lifecycle {
         Ok(Some(step))
     }
 
-    pub fn run_now(&self) -> RunInstant {
+    pub(crate) fn run_now(&self) -> RunInstant {
         RunInstant { monotonic: clock(libc::CLOCK_MONOTONIC), frozen: self.lock().frozen }
     }
 
     /// Time the sandbox ran since `since`, excluding detected freezes.
-    pub fn ran_since(&self, since: RunInstant) -> Duration {
+    pub(crate) fn ran_since(&self, since: RunInstant) -> Duration {
         self.observe();
         let now = self.run_now();
         now.monotonic.saturating_sub(since.monotonic).saturating_sub(now.frozen.saturating_sub(since.frozen))

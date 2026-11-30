@@ -7,6 +7,7 @@ use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Stdio as StdStdio;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 use rustix::fs::{OFlags, fcntl_setfl};
@@ -61,8 +62,10 @@ pub struct Limits {
     pub timeout: Option<Duration>,
 }
 
-/// What to run. `cwd` is used as given; resolve a client's directory with
-/// [`Root::dir_path`](crate::fs::Root::dir_path) so it cannot leave the root.
+/// What to run. `cwd` is a host path, used as given and resolved again by
+/// the kernel at spawn. [`Root::dir_path`](crate::fs::Root::dir_path) checks
+/// that a client's directory lies inside the root, but a symlink swapped in
+/// after that check can still redirect the working directory.
 #[derive(Debug, Clone)]
 pub struct Command {
     pub argv: Vec<String>,
@@ -139,6 +142,9 @@ pub struct Process {
     pty: std::sync::Mutex<Option<Arc<AsyncFd<OwnedFd>>>>,
     terminal: bool,
     status: watch::Receiver<Status>,
+    /// Set as soon as the reaper collects the leader, while its output may
+    /// still be draining. From then on its pid may name another process.
+    reaped: AtomicBool,
     pub(crate) cgroup: Option<crate::cgroup::Cgroup>,
 }
 
@@ -191,7 +197,9 @@ impl Process {
     /// A reader of this process's output from byte offset `from`, or from
     /// the oldest retained byte with `None`. A `lossless` reader holds back
     /// the process instead of missing output; a lossy one gets gap items.
-    pub fn reader(&self, from: Option<u64>, lossless: bool) -> Reader {
+    /// Fails once the process has [`MAX_LOSSLESS_READERS`](crate::output::MAX_LOSSLESS_READERS)
+    /// lossless readers.
+    pub fn reader(&self, from: Option<u64>, lossless: bool) -> Result<Reader> {
         self.output.reader(from, lossless)
     }
 
@@ -222,12 +230,16 @@ impl Process {
     /// Writes `data` to stdin and returns the new stdin offset. With
     /// `expected`, the bytes are taken to start at that offset: a retry of a
     /// write that already landed is acknowledged without writing twice, and
-    /// a write that would leave a hole is refused.
+    /// a write that would leave a hole is refused. Bytes the child accepted
+    /// count toward the offset even when the write then fails, is cancelled,
+    /// or is cut short by the process exiting.
     pub async fn write_stdin(&self, data: &[u8], expected: Option<u64>) -> Result<u64> {
         let mut stdin = self.stdin.lock().await;
         let mut data = data;
         if let Some(at) = expected {
-            let end = at + data.len() as u64;
+            let end = at
+                .checked_add(data.len() as u64)
+                .ok_or_else(|| Error::InvalidArgument(format!("stdin offset {at} plus the write overflows")))?;
             if at > stdin.offset {
                 return Err(Error::FailedPrecondition(format!(
                     "stdin offset {at} is past the {} bytes accepted so far",
@@ -239,13 +251,23 @@ impl Process {
             }
             data = &data[(stdin.offset - at) as usize..];
         }
-        let written = match stdin.sink.as_mut() {
-            None => return Err(Error::FailedPrecondition("the process has no stdin".into())),
-            Some(Stdin::Pipe(tx)) => tx.write_all(data).await,
-            Some(Stdin::Pty(master)) => write_all_fd(master, data).await,
-        };
-        written.context(|| "write stdin".into())?;
-        stdin.offset += data.len() as u64;
+        let mut status = self.status.clone();
+        while !data.is_empty() {
+            let sink =
+                stdin.sink.as_mut().ok_or_else(|| Error::FailedPrecondition("the process has no stdin".into()))?;
+            // A child that stops reading must not keep this write, and the
+            // stdin lock, from noticing that the process has exited.
+            let written = tokio::select! {
+                biased;
+                () = exited(&mut status) => {
+                    return Err(Error::FailedPrecondition("the process exited before reading all of stdin".into()));
+                }
+                n = write_some(sink, data) => n,
+            };
+            let n = written.context(|| "write stdin".into())?;
+            stdin.offset += n as u64;
+            data = &data[n..];
+        }
         Ok(stdin.offset)
     }
 
@@ -276,23 +298,32 @@ impl Process {
     }
 
     /// Delivers `signal` to the process group, or to the leader alone.
-    /// Signalling a finished process is a no-op.
+    /// Signalling a process whose leader has exited is a no-op.
     pub fn signal(&self, signal: i32, leader_only: bool) -> Result<()> {
-        if !matches!(self.status(), Status::Running) {
+        if self.reaped.load(Ordering::Acquire) || !matches!(self.status(), Status::Running) {
             return Ok(());
         }
+        let pidfd = self.pidfd.lock().unwrap_or_else(|e| e.into_inner());
+        // The pidfd names the leader even once its pid is free again; the
+        // raw pid is the fallback for kernels without pidfds.
+        let to_leader = |signal: i32| match pidfd.as_ref() {
+            Some(fd) => pidfd_send_signal(fd, signal),
+            // SAFETY: plain kill syscall on our own child.
+            None => unsafe { libc::kill(self.pid, signal) },
+        };
         let rc = if leader_only {
-            match self.pidfd.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                // SAFETY: pidfd_send_signal with a null siginfo.
-                Some(fd) => unsafe {
-                    libc::syscall(libc::SYS_pidfd_send_signal, fd.as_raw_fd(), signal, std::ptr::null::<u8>(), 0) as i32
-                },
-                None => unsafe { libc::kill(self.pid, signal) },
-            }
+            to_leader(signal)
         } else {
-            // SAFETY: plain syscall on our own child's process group.
-            let rc = unsafe { libc::kill(-self.pid, signal) };
-            if rc != 0 { unsafe { libc::kill(self.pid, signal) } } else { rc }
+            // The group id is the leader's pid: probe the leader first so a
+            // reaped leader's group id is never used.
+            match to_leader(0) {
+                // SAFETY: plain kill syscall on our own child's process group.
+                0 => match unsafe { libc::kill(-self.pid, signal) } {
+                    0 => 0,
+                    _ => to_leader(signal),
+                },
+                rc => rc,
+            }
         };
         match rc {
             0 => Ok(()),
@@ -309,16 +340,20 @@ impl Process {
 
     /// Kills the whole process tree: the cgroup when there is one, otherwise
     /// the process group plus every descendant still reachable through /proc.
+    /// Once the leader has been reaped only its process group is left to
+    /// kill, as [`Process::kill_leftover_group`] does.
     pub fn kill_tree(&self) {
         if let Some(cg) = &self.cgroup
             && cg.kill().is_ok()
         {
             return;
         }
-        let mut tree = Vec::new();
-        if matches!(self.status(), Status::Running) {
-            collect_descendants(self.pid, &mut tree);
+        if self.reaped.load(Ordering::Acquire) || !matches!(self.status(), Status::Running) {
+            self.kill_leftover_group();
+            return;
         }
+        let mut tree = Vec::new();
+        collect_descendants(self.pid, &mut tree);
         // SAFETY: plain kill syscalls; ESRCH for vanished pids is harmless.
         unsafe {
             libc::kill(-self.pid, libc::SIGKILL);
@@ -365,16 +400,33 @@ fn collect_descendants(root: i32, out: &mut Vec<i32>) {
     }
 }
 
-async fn write_all_fd(fd: &AsyncFd<OwnedFd>, mut data: &[u8]) -> io::Result<()> {
-    while !data.is_empty() {
-        let mut guard = fd.writable().await?;
-        match guard.try_io(|inner| rustix::io::write(inner.get_ref(), data).map_err(io::Error::from)) {
-            Ok(Ok(n)) => data = &data[n..],
-            Ok(Err(e)) => return Err(e),
-            Err(_would_block) => continue,
-        }
+/// Resolves once the process has published its exit, or its monitor is gone.
+async fn exited(status: &mut watch::Receiver<Status>) {
+    let _ = status.wait_for(|s| matches!(s, Status::Exited(_))).await;
+}
+
+/// Writes some of `data`, returning how many bytes the child accepted.
+/// Cancel-safe: nothing is written unless it returns.
+async fn write_some(sink: &mut Stdin, data: &[u8]) -> io::Result<usize> {
+    let n = match sink {
+        Stdin::Pipe(tx) => tx.write(data).await?,
+        Stdin::Pty(master) => loop {
+            let mut guard = master.writable().await?;
+            match guard.try_io(|inner| rustix::io::write(inner.get_ref(), data).map_err(io::Error::from)) {
+                Ok(r) => break r?,
+                Err(_would_block) => continue,
+            }
+        },
+    };
+    if n == 0 {
+        return Err(io::ErrorKind::WriteZero.into());
     }
-    Ok(())
+    Ok(n)
+}
+
+fn pidfd_send_signal(fd: &OwnedFd, signal: i32) -> i32 {
+    // SAFETY: pidfd_send_signal on a pidfd we own, with a null siginfo.
+    unsafe { libc::syscall(libc::SYS_pidfd_send_signal, fd.as_raw_fd(), signal, std::ptr::null::<u8>(), 0) as i32 }
 }
 
 /// Parameters the supervisor fixes for every launch.
@@ -409,7 +461,7 @@ pub(crate) fn launch(
     }
 
     let output = OutputLog::new(retain_bytes);
-    let reader = attach.map(|lossless| output.reader(Some(0), lossless));
+    let reader = attach.map(|lossless| output.reader(Some(0), lossless)).transpose()?;
 
     let rlimits = rlimits(&command.limits, cgroup.is_some());
     let cgroup_procs = cgroup.as_ref().map(|cg| cg.procs_fd()).transpose()?;
@@ -447,9 +499,9 @@ pub(crate) fn launch(
     // A pre_exec hook forces std to fork. Without one it can use
     // posix_spawn (vfork-style), which is several times cheaper per spawn.
     let needs_hook = pty || cgroup_procs_raw.is_some() || !rlimits.is_empty();
-    // SAFETY: the closure only makes async-signal-safe syscalls on values
-    // prepared before fork.
     if needs_hook {
+        // SAFETY: the closure only makes async-signal-safe syscalls on values
+        // prepared before fork.
         unsafe { install_hook(&mut cmd, pty, cgroup_procs_raw, rlimits) };
     }
 
@@ -498,6 +550,7 @@ pub(crate) fn launch(
         terminal: pty_master.is_some(),
         pty: std::sync::Mutex::new(pty_master),
         status: status_rx,
+        reaped: AtomicBool::new(false),
         cgroup,
     });
 
@@ -514,6 +567,7 @@ unsafe fn install_hook(
     cgroup_procs_raw: Option<RawFd>,
     rlimits: Vec<(rustix::process::Resource, u64)>,
 ) {
+    // SAFETY: the caller upholds the contract above.
     unsafe {
         cmd.pre_exec(move || {
             if pty && (libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0) {
@@ -618,8 +672,9 @@ fn open_pty(size: Option<WinSize>) -> Result<(OwnedFd, OwnedFd)> {
 }
 
 fn pidfd_open(pid: i32) -> Option<OwnedFd> {
-    // SAFETY: pidfd_open returns a new fd we take ownership of.
+    // SAFETY: pidfd_open takes plain integers and returns a new descriptor.
     let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) } as RawFd;
+    // SAFETY: a non-negative result is a descriptor nothing else owns.
     (fd >= 0).then(|| unsafe { std::os::fd::FromRawFd::from_raw_fd(fd) })
 }
 
@@ -670,6 +725,7 @@ async fn monitor(
         None => exited.await,
     }
     .expect("reaper outlives every child");
+    process.reaped.store(true, Ordering::Release);
 
     let drained = tokio::time::timeout(config.drain_grace, async { while pumps.join_next().await.is_some() {} }).await;
     if drained.is_err() {
@@ -683,12 +739,17 @@ async fn monitor(
         usage = stats.usage.unwrap_or(usage);
         oom_killed = stats.oom_killed;
     }
-    process.stdin.lock().await.sink.take();
+    // A writer blocked on a full pipe holds the stdin lock until it sees the
+    // exit, so the exit cannot wait for it.
+    let stdin_closed = process.stdin.try_lock().map(|mut s| s.sink.take()).is_ok();
     process.pidfd.lock().unwrap_or_else(|e| e.into_inner()).take();
     process.pty.lock().unwrap_or_else(|e| e.into_inner()).take();
     let exit = Exit { status: reaped.status, usage, at: SystemTime::now(), timed_out, oom_killed };
     status.send_replace(Status::Exited(exit));
     log.close();
+    if !stdin_closed {
+        process.stdin.lock().await.sink.take();
+    }
     if let Some(cg) = &process.cgroup {
         cg.remove_if_empty();
     }

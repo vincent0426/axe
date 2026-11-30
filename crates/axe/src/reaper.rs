@@ -94,7 +94,7 @@ impl Reaper {
     }
 
     /// Spawns `cmd` and returns its pid with a receiver for its exit.
-    pub fn spawn(&self, cmd: &mut Command) -> io::Result<(i32, oneshot::Receiver<Reaped>)> {
+    pub(crate) fn spawn(&self, cmd: &mut Command) -> io::Result<(i32, oneshot::Receiver<Reaped>)> {
         let mut waiters = self.lock();
         #[allow(clippy::zombie_processes, reason = "the reaper thread waits for every child")]
         let child = cmd.spawn()?;
@@ -111,10 +111,16 @@ impl Reaper {
     }
 
     fn run(&self) {
+        const MIN_BACKOFF: Duration = Duration::from_millis(10);
+        const MAX_BACKOFF: Duration = Duration::from_secs(1);
+        let mut backoff = MIN_BACKOFF;
         loop {
             let seen = self.lock().spawned;
             match wait_any_exited() {
-                Ok(()) => self.reap(),
+                Ok(()) => {
+                    backoff = MIN_BACKOFF;
+                    self.reap();
+                }
                 Err(e) if e.raw_os_error() == Some(libc::ECHILD) => {
                     let mut waiters = self.lock();
                     while waiters.spawned == seen {
@@ -122,9 +128,12 @@ impl Reaper {
                     }
                 }
                 Err(e) if e.raw_os_error() == Some(libc::EINTR) => {}
+                // Stopping would leave every child unreaped and every waiter
+                // hanging; nothing else can take over, so keep trying.
                 Err(e) => {
-                    tracing::error!(error = %e, "waitid failed; reaper stopping");
-                    return;
+                    tracing::error!(error = %e, retry_ms = backoff.as_millis() as u64, "waitid failed; retrying");
+                    std::thread::sleep(backoff);
+                    backoff = (backoff * 2).min(MAX_BACKOFF);
                 }
             }
         }
@@ -134,8 +143,9 @@ impl Reaper {
         let mut waiters = self.lock();
         loop {
             let mut status = 0;
-            // SAFETY: wait4 writes only into the provided status and rusage.
+            // SAFETY: rusage is plain data; all zeroes is a valid value.
             let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+            // SAFETY: wait4 writes only into the provided status and rusage.
             let pid = unsafe { libc::wait4(-1, &mut status, libc::WNOHANG, &mut ru) };
             if pid <= 0 {
                 if pid < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
@@ -167,8 +177,9 @@ impl Reaper {
 
 /// Blocks until some child has exited, without reaping it.
 fn wait_any_exited() -> io::Result<()> {
-    // SAFETY: siginfo_t is plain data that waitid fills in.
+    // SAFETY: siginfo_t is plain data; all zeroes is a valid value.
     let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    // SAFETY: waitid writes only into the provided siginfo_t.
     let rc = unsafe { libc::waitid(libc::P_ALL, 0, &mut info, libc::WEXITED | libc::WNOWAIT) };
     if rc == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
 }

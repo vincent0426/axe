@@ -373,3 +373,93 @@ fn paths_nested_past_the_resolution_limit_are_refused() {
     let deepest = (1..=300).take_while(|d| sb.host(&path(*d)).is_dir()).last().unwrap();
     assert_eq!(deepest, 256, "levels created before refusing");
 }
+
+#[test]
+fn extract_bounds_metadata_records_not_just_file_data() {
+    let sb = Sandbox::new();
+    let value = "x".repeat(4 << 20);
+    let body = format!(" comment={value}\n");
+    let mut len = body.len();
+    while format!("{len}{body}").len() != len {
+        len = format!("{len}{body}").len();
+    }
+    let record = format!("{len}{body}");
+    let archive = tar_with(|b| {
+        let mut pax = tar::Header::new_ustar();
+        pax.set_path("pax").unwrap();
+        pax.set_size(record.len() as u64);
+        pax.set_entry_type(tar::EntryType::XHeader);
+        pax.set_cksum();
+        b.append(&pax, record.as_bytes()).unwrap();
+        b.append(&file_header("small", 1), &b"x"[..]).unwrap();
+    });
+    assert!(matches!(sb.root.extract_tar("out", 0o755, &archive[..], LIMITS), Err(Error::ResourceExhausted(_))));
+    assert!(!sb.host("out/small").exists());
+
+    let roomy = ExtractLimits { max_entries: 100, max_bytes: 8 << 20 };
+    sb.root.extract_tar("roomy", 0o755, &archive[..], roomy).unwrap();
+    assert_eq!(sb.read("roomy/small"), b"x");
+}
+
+#[test]
+fn copies_and_extracted_files_drop_setuid_and_setgid() {
+    let sb = Sandbox::new();
+    sb.put("tool", b"#!/bin/sh\n");
+    std::fs::set_permissions(sb.host("tool"), std::fs::Permissions::from_mode(0o6755)).unwrap();
+    std::fs::create_dir(sb.host("dir")).unwrap();
+    std::fs::set_permissions(sb.host("dir"), std::fs::Permissions::from_mode(0o3775)).unwrap();
+    let mode = |rel: &str| std::fs::metadata(sb.host(rel)).unwrap().permissions().mode() & 0o7777;
+    assert_eq!(mode("tool"), 0o6755, "the test needs a setuid source");
+
+    sb.root.transfer("tool", "tool-copy", Transfer::Copy, false).unwrap();
+    assert_eq!(mode("tool-copy"), 0o755);
+    sb.root.transfer("tool", "dir/tool", Transfer::Copy, false).unwrap();
+    sb.root.transfer("dir", "dir-copy", Transfer::Copy, false).unwrap();
+    assert_eq!(mode("dir-copy"), 0o1775, "the sticky bit is kept");
+    assert_eq!(mode("dir-copy/tool"), 0o755);
+
+    let archive = tar_with(|b| {
+        let mut h = file_header("suid", 1);
+        h.set_mode(0o4755);
+        h.set_cksum();
+        b.append(&h, &b"x"[..]).unwrap();
+    });
+    sb.root.extract_tar("out", 0o755, &archive[..], LIMITS).unwrap();
+    assert_eq!(mode("out/suid"), 0o755);
+}
+
+#[test]
+fn listing_direct_children_is_capped_too() {
+    let sb = Sandbox::new();
+    for name in ["a", "b", "c"] {
+        sb.put(name, b"");
+    }
+    assert_eq!(sb.root.list("", Some(1), 3).unwrap().len(), 3);
+    assert!(matches!(sb.root.list("", Some(1), 2), Err(Error::InvalidArgument(_))));
+}
+
+#[test]
+fn absolute_symlinks_through_the_roots_given_path_are_followed() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::create_dir(tmp.path().join("real")).unwrap();
+    symlink("real", tmp.path().join("alias")).unwrap();
+    let given = tmp.path().join("alias");
+    let root = Root::new(&given).unwrap();
+    std::fs::write(given.join("file"), "data").unwrap();
+    symlink(given.join("file"), given.join("link")).unwrap();
+    assert_eq!(root.stat("link").unwrap().size, 4);
+    symlink(tmp.path().join("real"), given.join("up")).unwrap();
+    assert!(matches!(root.stat("up/file"), Ok(e) if e.kind == Kind::File));
+}
+
+#[test]
+fn a_refused_transfer_creates_no_destination_parents() {
+    let sb = Sandbox::new();
+    sb.put("src/f", b"");
+    let r = sb.root.transfer("src", "src/new/deeper/inside", Transfer::Move, false);
+    assert!(matches!(r, Err(Error::InvalidArgument(_))), "{r:?}");
+    assert!(!sb.host("src/new").exists());
+
+    sb.root.transfer("src", "elsewhere/new/dst", Transfer::Copy, false).unwrap();
+    assert!(sb.host("elsewhere/new/dst/f").exists());
+}

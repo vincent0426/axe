@@ -27,7 +27,7 @@ pub struct Cgroups {
 
 impl Cgroups {
     /// Takes over the cgroup this process runs in. The daemon moves itself
-    /// into a `axed` leaf so the base can delegate controllers to per-process
+    /// into an `axed` leaf so the base can delegate controllers to per-process
     /// children. Refuses when other processes share the cgroup, unless this
     /// is PID 1, because moving them would surprise their owner.
     pub fn setup(mount: &Path) -> Result<Self> {
@@ -48,6 +48,7 @@ impl Cgroups {
             )));
         }
         mkdir(&leaf)?;
+        remove_stale(&base);
         for pid in procs {
             // Kernel threads and exiting tasks cannot move; ignore them.
             let _ = fs::write(leaf.join("cgroup.procs"), pid.to_string());
@@ -72,7 +73,8 @@ impl Cgroups {
 
     pub(crate) fn create(&self, id: ProcessId, limits: &Limits) -> Result<Cgroup> {
         let path = self.base.join(format!("p{id}"));
-        mkdir(&path)?;
+        // A directory already there carries someone else's limits and tasks.
+        fs::create_dir(&path).context(|| format!("create cgroup {}", path.display()))?;
         let cg = Cgroup { path };
         let apply = || -> Result<()> {
             if let Some(m) = limits.memory_bytes {
@@ -103,7 +105,7 @@ pub(crate) struct Cgroup {
     path: PathBuf,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct Stats {
     pub usage: Option<Usage>,
     pub oom_killed: bool,
@@ -123,8 +125,8 @@ impl Cgroup {
         Ok(f.into())
     }
 
-    pub fn request_frozen(&self, frozen: bool) -> Result<()> {
-        self.set("cgroup.freeze", if frozen { "1" } else { "0" })
+    fn request_frozen(&self, frozen: bool) -> io::Result<()> {
+        fs::write(self.path.join("cgroup.freeze"), if frozen { "1" } else { "0" })
     }
 
     pub fn is_frozen(&self) -> bool {
@@ -181,6 +183,45 @@ impl Drop for Cgroup {
     }
 }
 
+/// Asks each cgroup to freeze or thaw and returns those that took the
+/// request. A cgroup that is gone, because its process just exited, is
+/// skipped. On any other failure the cgroups this call froze are thawed.
+pub(crate) fn request_frozen_all<'a>(cgroups: &[&'a Cgroup], frozen: bool) -> Result<Vec<&'a Cgroup>> {
+    let mut done = Vec::new();
+    for cg in cgroups {
+        match cg.request_frozen(frozen) {
+            Ok(()) => done.push(*cg),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => {
+                if frozen {
+                    for cg in &done {
+                        let _ = cg.request_frozen(false);
+                    }
+                }
+                return Err(Error::io(format!("write {}/cgroup.freeze", cg.path.display()), e));
+            }
+        }
+    }
+    Ok(done)
+}
+
+/// Removes per-process cgroups left by an earlier run, with whatever still
+/// runs in them.
+fn remove_stale(base: &Path) {
+    let Ok(entries) = fs::read_dir(base) else { return };
+    for e in entries.flatten() {
+        let name = e.file_name();
+        let stale = name
+            .to_str()
+            .and_then(|n| n.strip_prefix('p'))
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+        if stale && e.file_type().is_ok_and(|t| t.is_dir()) {
+            tracing::warn!(cgroup = %e.path().display(), "removing a stale per-process cgroup");
+            Cgroup { path: e.path() }.destroy();
+        }
+    }
+}
+
 fn mkdir(path: &Path) -> Result<()> {
     match fs::create_dir(path) {
         Err(e) if e.kind() != io::ErrorKind::AlreadyExists => Err(Error::io(format!("mkdir {}", path.display()), e)),
@@ -191,4 +232,49 @@ fn mkdir(path: &Path) -> Result<()> {
 fn read_pids(path: &Path) -> Result<Vec<u32>> {
     let text = fs::read_to_string(path).context(|| format!("read {}", path.display()))?;
     Ok(text.lines().filter_map(|l| l.trim().parse().ok()).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_existing_per_process_cgroup_is_never_reused() {
+        let base = tempfile::tempdir().unwrap();
+        fs::create_dir(base.path().join("p1")).unwrap();
+        let cgroups = Cgroups { base: base.path().to_path_buf() };
+        assert!(cgroups.create(ProcessId(1), &Limits::default()).is_err());
+        cgroups.create(ProcessId(2), &Limits::default()).expect("a fresh id gets a fresh cgroup");
+    }
+
+    #[test]
+    fn setup_removes_only_stale_per_process_cgroups() {
+        let base = tempfile::tempdir().unwrap();
+        for d in ["p1", "p23", "axed", "p", "px1", "other"] {
+            fs::create_dir(base.path().join(d)).unwrap();
+        }
+        remove_stale(base.path());
+        let mut left: Vec<_> =
+            fs::read_dir(base.path()).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        left.sort();
+        assert_eq!(left, ["axed", "other", "p", "px1"]);
+    }
+
+    #[test]
+    fn freezing_skips_vanished_cgroups_and_thaws_on_failure() {
+        let base = tempfile::tempdir().unwrap();
+        let cg = |name: &str| Cgroup { path: base.path().join(name) };
+        let (live, gone, broken) = (cg("live"), cg("gone"), cg("broken"));
+        fs::create_dir(&live.path).unwrap();
+        fs::create_dir_all(broken.path.join("cgroup.freeze")).unwrap();
+        let freeze_state = || fs::read_to_string(live.path.join("cgroup.freeze")).unwrap();
+
+        let done = request_frozen_all(&[&live, &gone], true).unwrap();
+        assert_eq!(done.len(), 1);
+        assert_eq!(freeze_state(), "1");
+
+        fs::write(live.path.join("cgroup.freeze"), "0").unwrap();
+        assert!(request_frozen_all(&[&live, &broken], true).is_err());
+        assert_eq!(freeze_state(), "0", "a failed freeze thaws what it froze");
+    }
 }

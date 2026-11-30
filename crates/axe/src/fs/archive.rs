@@ -1,20 +1,39 @@
 //! Unpacking tar archives into a confined directory.
 
+use std::cell::Cell;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read};
 use std::os::fd::OwnedFd;
 use std::path::{Component, Path};
+use std::rc::Rc;
 
 use rustix::fs::{AtFlags, FileType, Mode, OFlags};
 use rustix::io::Errno;
 
-use super::{Final, PendingWrite, Root, WriteMode, chmod_path_fd, clean, errno, open_dir};
+use super::{Final, PendingWrite, Root, SAFE_PERM, WriteMode, chmod_path_fd, clean, errno, open_dir};
 use crate::error::{Error, Result};
 
+/// Archive bytes allowed per entry beyond its file data: its header, block
+/// padding, and the long-name or PAX records that describe it.
+const ENTRY_OVERHEAD: u64 = 8 << 10;
+/// Archive bytes allowed beyond every entry: end-of-archive blocks and the
+/// record padding writers add.
+const ARCHIVE_OVERHEAD: u64 = 64 << 10;
+
+/// Limits on one archive. Besides the entry count and file data, the
+/// (decompressed) archive as a whole may not exceed `max_bytes` plus a
+/// small allowance per entry, which bounds the long-name and PAX records
+/// the tar reader holds in memory.
 #[derive(Debug, Clone, Copy)]
 pub struct ExtractLimits {
     pub max_entries: u64,
     pub max_bytes: u64,
+}
+
+impl ExtractLimits {
+    fn max_archive_bytes(&self) -> u64 {
+        self.max_bytes.saturating_add(self.max_entries.saturating_mul(ENTRY_OVERHEAD)).saturating_add(ARCHIVE_OVERHEAD)
+    }
 }
 
 impl Root {
@@ -28,22 +47,28 @@ impl Root {
         }
         let dest = self.locate(request, Final::Follow, false)?;
         let dest = open_dir(&dest)?;
-        let reader = MaybeGzip::new(archive).map_err(archive_error)?;
+        let too_big = || {
+            Error::ResourceExhausted(format!(
+                "archive exceeds {} entries or {} bytes of file data",
+                limits.max_entries, limits.max_bytes
+            ))
+        };
+        let exceeded = Rc::new(Cell::new(false));
+        let fail = |e: io::Error| if exceeded.get() { too_big() } else { archive_error(e) };
+        let reader = Capped {
+            inner: MaybeGzip::new(archive).map_err(fail)?,
+            left: limits.max_archive_bytes(),
+            exceeded: Rc::clone(&exceeded),
+        };
         let mut tar = tar::Archive::new(reader);
         let (mut entries, mut bytes) = (0u64, 0u64);
-        for item in tar.entries().map_err(archive_error)? {
-            let mut item = item.map_err(archive_error)?;
+        for item in tar.entries().map_err(fail)? {
+            let mut item = item.map_err(fail)?;
             let header = item.header();
             let kind = header.entry_type();
             if kind.is_pax_global_extensions() {
                 continue;
             }
-            let too_big = || {
-                Error::ResourceExhausted(format!(
-                    "archive exceeds {} entries or {} bytes of file data",
-                    limits.max_entries, limits.max_bytes
-                ))
-            };
             entries += 1;
             if kind.is_file() {
                 // The entry's size, not the header's: a PAX record overrides the latter.
@@ -52,8 +77,8 @@ impl Root {
             if entries > limits.max_entries || bytes > limits.max_bytes {
                 return Err(too_big());
             }
-            let perm = header.mode().map_err(archive_error)? & 0o7777;
-            let path = item.path().map_err(archive_error)?.into_owned();
+            let perm = header.mode().map_err(fail)? & SAFE_PERM;
+            let path = item.path().map_err(fail)?.into_owned();
             let clean = clean(&path);
             if clean.as_os_str().is_empty() || clean == Path::new(".") {
                 continue;
@@ -89,12 +114,12 @@ impl Root {
                     return Err(Error::Conflict("archive file conflicts with an existing directory".into()));
                 }
                 let mut w = PendingWrite::start(parent, leaf, perm, WriteMode::Replace)?;
-                io::copy(&mut item, w.file()).map_err(archive_error)?;
+                io::copy(&mut item, w.file()).map_err(fail)?;
                 w.commit()?;
             } else if kind.is_symlink() {
                 let target = item
                     .link_name()
-                    .map_err(archive_error)?
+                    .map_err(fail)?
                     .ok_or_else(|| Error::InvalidArgument("symlink entry without target".into()))?;
                 if existing == Some(FileType::Directory) {
                     return Err(Error::Conflict("archive symlink conflicts with an existing directory".into()));
@@ -153,6 +178,32 @@ fn archive_error(e: io::Error) -> Error {
         | io::ErrorKind::InvalidInput
         | io::ErrorKind::Other => Error::InvalidArgument(format!("invalid archive: {e}")),
         _ => Error::io("extract archive", e),
+    }
+}
+
+/// Fails reads past `left` bytes, recording that it did.
+struct Capped<R> {
+    inner: R,
+    left: u64,
+    exceeded: Rc<Cell<bool>>,
+}
+
+impl<R: Read> Read for Capped<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.left == 0 && !buf.is_empty() {
+            // Only data past the cap is an error; an archive that ends
+            // exactly at it reads EOF next.
+            let mut probe = [0u8; 1];
+            if self.inner.read(&mut probe)? == 0 {
+                return Ok(0);
+            }
+            self.exceeded.set(true);
+            return Err(io::Error::other("archive exceeds its size limit"));
+        }
+        let max = buf.len().min(usize::try_from(self.left).unwrap_or(usize::MAX));
+        let n = self.inner.read(&mut buf[..max])?;
+        self.left -= n as u64;
+        Ok(n)
     }
 }
 

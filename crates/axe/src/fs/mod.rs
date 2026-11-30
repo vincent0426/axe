@@ -37,6 +37,12 @@ const MAX_SYMLINKS: usize = 40;
 /// could take the descriptors every other operation needs.
 const MAX_PATH_DEPTH: usize = 256;
 const MAX_ANCESTORS: usize = 1 << 16;
+/// Most names read from one directory at once. Walks hold every unvisited
+/// name of each open level in memory.
+pub(crate) const MAX_DIR_ENTRIES: usize = 1 << 20;
+/// Permission bits copies and extracted files keep: never setuid or setgid,
+/// which would hand the file's owner's or group's rights to whoever runs it.
+const SAFE_PERM: u32 = 0o1777;
 pub(crate) const TEMP_PREFIX: &str = ".axe-tmp-";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -225,7 +231,10 @@ impl Root {
                     let target = rustix::fs::readlinkat(&fd, "", Vec::new()).map_err(|e| errno("readlink", e))?;
                     let target = PathBuf::from(OsString::from_vec(target.into_bytes()));
                     if target.is_absolute() {
-                        let rel = target.strip_prefix(&self.path).map_err(|_| escape())?;
+                        let rel = [&self.path, &self.lexical]
+                            .into_iter()
+                            .find_map(|r| target.strip_prefix(r).ok())
+                            .ok_or_else(escape)?;
                         stack.truncate(1);
                         prepend(&mut queue, rel);
                     } else {
@@ -283,7 +292,7 @@ impl Root {
     }
 
     /// Lists a directory. `max_depth` 1 lists direct children; `None` is
-    /// unlimited. Deeper listings fail beyond `max_entries`. Names are
+    /// unlimited. Listings fail beyond `max_entries`. Names are
     /// relative to the listed directory, in lexical order with each
     /// directory before its contents. Symlinks are reported with their
     /// target's metadata and never descended into; broken or escaping ones
@@ -294,8 +303,16 @@ impl Root {
             names: std::vec::IntoIter<OsString>,
             prefix: String,
         }
+        let too_many = || {
+            Error::InvalidArgument(format!(
+                "listing exceeds {max_entries} entries; limit the depth or list a subdirectory"
+            ))
+        };
         let sorted_names = |dir: &OwnedFd| -> Result<_> {
-            let mut names = read_dir_names(dir)?;
+            let (mut names, complete) = read_dir_names_upto(dir, max_entries.min(MAX_DIR_ENTRIES))?;
+            if !complete {
+                return Err(too_many());
+            }
             names.sort();
             Ok(names.into_iter())
         };
@@ -303,7 +320,6 @@ impl Root {
         let mut dir = open_dir(&loc)?;
         let mut out = Vec::new();
         let base = request.trim_end_matches('/');
-        let cap = (max_depth != Some(1)).then_some(max_entries);
         let mut stack = vec![Level { id: dir_identity(&dir)?, names: sorted_names(&dir)?, prefix: String::new() }];
         while let Some(level) = stack.last_mut() {
             let Some(name) = level.names.next() else {
@@ -326,10 +342,8 @@ impl Root {
                 },
                 _ => (st, false),
             };
-            if cap.is_some_and(|c| out.len() >= c) {
-                return Err(Error::InvalidArgument(format!(
-                    "listing exceeds {max_entries} entries; limit the depth or list a subdirectory"
-                )));
+            if out.len() >= max_entries {
+                return Err(too_many());
             }
             let e = entry(rel.clone(), &st);
             let descend = e.kind == Kind::Directory && !symlink && max_depth.is_none_or(|m| stack.len() < m);
@@ -521,7 +535,18 @@ impl Root {
         })?;
         let src_is_dir = FileType::from_raw_mode(src_st.st_mode) == FileType::Directory;
 
-        let to = self.locate(dst, Final::NoFollow, true)?;
+        let to = match self.locate(dst, Final::NoFollow, false) {
+            Ok(to) => to,
+            Err(Error::NotFound(_)) => {
+                // Check before creating the missing parents, so a refused
+                // transfer leaves nothing behind.
+                if src_is_dir && self.nearest_existing_is_within(dst, &from.dir, from_name)? {
+                    return Err(Error::InvalidArgument("cannot move or copy a directory into itself".into()));
+                }
+                self.locate(dst, Final::NoFollow, true)?
+            }
+            Err(e) => return Err(e),
+        };
         let Some(to_name) = to.name.as_deref() else {
             return Err(Error::Conflict("destination exists; pass overwrite=true to replace a file".into()));
         };
@@ -560,6 +585,26 @@ impl Root {
             },
             Transfer::Copy => copy_entry(&from.dir, from_name, &to.dir, to_name),
         }
+    }
+
+    /// Whether the nearest existing directory above `request` is
+    /// `parent/name` or below it.
+    fn nearest_existing_is_within(&self, request: &str, parent: &OwnedFd, name: &OsStr) -> Result<bool> {
+        for ancestor in Path::new(request).ancestors().skip(1) {
+            let loc = match self.locate(&ancestor.to_string_lossy(), Final::Follow, false) {
+                Ok(loc) => loc,
+                Err(Error::NotFound(_)) => continue,
+                Err(e) => return Err(e),
+            };
+            return match stat_located(&loc)? {
+                Some(st) if FileType::from_raw_mode(st.st_mode) == FileType::Directory => {
+                    self.is_within(&open_dir(&loc)?, parent, name)
+                }
+                Some(_) => Ok(false),
+                None => continue,
+            };
+        }
+        Ok(false)
     }
 
     /// Whether directory `dir` is `parent/name` or below it.
@@ -709,7 +754,7 @@ fn copy_entry(from: &OwnedFd, from_name: &OsStr, to: &OwnedFd, to_name: &OsStr) 
     }
     let temp = temp_name();
     rustix::fs::mkdirat(to, &temp, Mode::from_raw_mode(0o700)).map_err(|e| errno("mkdir", e))?;
-    let result = copy_tree(from, from_name, to, &temp, st.st_mode & 0o7777)
+    let result = copy_tree(from, from_name, to, &temp, st.st_mode & SAFE_PERM)
         .and_then(|()| rustix::fs::renameat(to, &temp, to, to_name).map_err(|e| errno("rename", e)));
     if result.is_err() {
         let _ = remove_tree(to, &temp);
@@ -760,7 +805,7 @@ fn copy_tree(from: &OwnedFd, from_name: &OsStr, to: &OwnedFd, to_name: &OsStr, p
             names: read_dir_names(&child_src)?.into_iter(),
             src: dir_identity(&child_src)?,
             dst: dir_identity(&child_dst)?,
-            perm: st.st_mode & 0o7777,
+            perm: st.st_mode & SAFE_PERM,
         });
         (src, dst) = (child_src, child_dst);
     }
@@ -784,7 +829,8 @@ fn copy_leaf(from: &OwnedFd, from_name: &OsStr, st: &rustix::fs::Stat, to: &Owne
                 return Err(Error::InvalidArgument("unsupported file type".into()));
             }
             let to_dup = to.try_clone().map_err(|e| Error::io("dup", e))?;
-            let mut w = PendingWrite::start(to_dup, to_name.to_os_string(), st.st_mode & 0o7777, WriteMode::Replace)?;
+            let mut w =
+                PendingWrite::start(to_dup, to_name.to_os_string(), st.st_mode & SAFE_PERM, WriteMode::Replace)?;
             io::copy(&mut File::from(src), w.file()).map_err(|e| Error::io("copy", e))?;
             w.commit()
         }
@@ -814,14 +860,30 @@ fn remove_tree(parent: &OwnedFd, name: &OsStr) -> Result<()> {
 }
 
 fn clear_dir(top: &OwnedFd) -> Result<()> {
-    // Each level: the directory's identity, its unvisited names, and its name in its parent.
+    struct Level {
+        id: (u64, u64),
+        names: std::vec::IntoIter<OsString>,
+        /// More names than one read returns: read again once these are gone.
+        more: bool,
+        /// The directory's name in its parent.
+        name: OsString,
+    }
+    let level = |dir: &OwnedFd, name: OsString| -> Result<Level> {
+        let (names, complete) = read_dir_names_upto(dir, MAX_DIR_ENTRIES)?;
+        Ok(Level { id: dir_identity(dir)?, names: names.into_iter(), more: !complete, name })
+    };
     let mut dir = top.try_clone().map_err(|e| Error::io("dup", e))?;
-    let mut stack = vec![(dir_identity(&dir)?, read_dir_names(&dir)?.into_iter(), OsString::new())];
-    while let Some((_, names, _)) = stack.last_mut() {
-        let Some(name) = names.next() else {
-            let (_, _, name) = stack.pop().expect("non-empty");
-            let Some((parent, _, _)) = stack.last() else { break };
-            dir = reopen_parent(&dir, *parent)?;
+    let mut stack = vec![level(&dir, OsString::new())?];
+    while let Some(current) = stack.last_mut() {
+        let Some(name) = current.names.next() else {
+            if current.more {
+                let name = std::mem::take(&mut current.name);
+                *current = level(&dir, name)?;
+                continue;
+            }
+            let Level { name, .. } = stack.pop().expect("non-empty");
+            let Some(parent) = stack.last() else { break };
+            dir = reopen_parent(&dir, parent.id)?;
             match rustix::fs::unlinkat(&dir, &name, AtFlags::REMOVEDIR) {
                 Ok(()) | Err(Errno::NOENT) => {}
                 Err(e) => return Err(errno("remove directory", e)),
@@ -832,7 +894,7 @@ fn clear_dir(top: &OwnedFd) -> Result<()> {
             Ok(()) | Err(Errno::NOENT) => {}
             Err(Errno::ISDIR) => match open_subdir(&dir, &name) {
                 Ok(child) => {
-                    stack.push((dir_identity(&child)?, read_dir_names(&child)?.into_iter(), name));
+                    stack.push(level(&child, name)?);
                     dir = child;
                 }
                 Err(Errno::NOTDIR | Errno::LOOP) => {
@@ -869,7 +931,16 @@ pub(crate) fn reopen_parent(dir: &OwnedFd, expected: (u64, u64)) -> Result<Owned
     Ok(parent)
 }
 
+/// The names in a directory, failing past [`MAX_DIR_ENTRIES`].
 pub(crate) fn read_dir_names(dir: &OwnedFd) -> Result<Vec<OsString>> {
+    match read_dir_names_upto(dir, MAX_DIR_ENTRIES)? {
+        (names, true) => Ok(names),
+        _ => Err(Error::ResourceExhausted(format!("a directory holds more than {MAX_DIR_ENTRIES} entries"))),
+    }
+}
+
+/// Up to `limit` names from a directory, and whether that was all of them.
+fn read_dir_names_upto(dir: &OwnedFd, limit: usize) -> Result<(Vec<OsString>, bool)> {
     let fd = rustix::fs::openat(dir, ".", OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())
         .map_err(|e| errno("open directory", e))?;
     let mut names = Vec::new();
@@ -877,10 +948,13 @@ pub(crate) fn read_dir_names(dir: &OwnedFd) -> Result<Vec<OsString>> {
         let e = e.map_err(|e| errno("read directory", e))?;
         let name = e.file_name().to_bytes();
         if name != b"." && name != b".." {
+            if names.len() >= limit {
+                return Ok((names, false));
+            }
             names.push(OsStr::from_bytes(name).to_os_string());
         }
     }
-    Ok(names)
+    Ok((names, true))
 }
 
 fn open_dir(loc: &Located) -> Result<OwnedFd> {

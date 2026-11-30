@@ -88,6 +88,10 @@ struct Registry {
 }
 
 impl Registry {
+    fn process_for(&self, index: &HashMap<String, ProcessId>, key: &str) -> Option<Arc<Process>> {
+        index.get(key).and_then(|id| self.processes.get(id)).map(|e| Arc::clone(&e.process))
+    }
+
     fn insert(&mut self, entry: Entry) {
         let p = &entry.process;
         let id = p.id();
@@ -172,7 +176,9 @@ impl Supervisor {
     /// `cgroups` is the delegated cgroup v2 tree to place each process in,
     /// from [`Cgroups::setup`]; with `None`, processes run in their own
     /// process groups under rlimits, and CPU limits and freezing are refused.
-    /// Call it from inside a Tokio runtime.
+    /// Creating the supervisor needs no runtime, but [`Supervisor::spawn`]
+    /// must be called from inside a Tokio runtime, which then drives every
+    /// process it starts.
     pub fn new(config: Config, cgroups: Option<Cgroups>) -> Arc<Self> {
         let config = Config {
             default_retain_bytes: config.default_retain_bytes.max(config.chunk_size),
@@ -235,16 +241,15 @@ impl Supervisor {
             if reg.closed {
                 return Err(Error::FailedPrecondition("supervisor is shutting down".into()));
             }
-            if let Some(existing) = command.request_id.as_ref().and_then(|r| reg.by_request.get(r)) {
-                let p = Arc::clone(&reg.processes[existing].process);
-                let reader = opts.attach.map(|lossless| p.reader(Some(0), lossless));
-                return Ok((p, reader));
+            if let Some(existing) = command.request_id.as_ref().and_then(|r| reg.process_for(&reg.by_request, r)) {
+                let reader = opts.attach.map(|lossless| existing.reader(Some(0), lossless)).transpose()?;
+                return Ok((existing, reader));
             }
-            if let Some(owner) = command.name.as_ref().and_then(|n| reg.by_name.get(n)) {
+            if let Some(owner) = command.name.as_ref().and_then(|n| reg.process_for(&reg.by_name, n)) {
                 return Err(Error::Conflict(format!(
                     "name {:?} belongs to running process {}",
                     command.name.as_deref().unwrap_or_default(),
-                    reg.processes[owner].process.handle()
+                    owner.handle()
                 )));
             }
             while reg.reserved_bytes + retain > self.config.output_budget_bytes
@@ -345,16 +350,21 @@ impl Supervisor {
 
     pub fn get_by_handle(&self, handle: &str) -> Option<Arc<Process>> {
         let reg = self.lock();
-        reg.by_handle.get(handle).map(|id| Arc::clone(&reg.processes[id].process))
+        reg.process_for(&reg.by_handle, handle)
     }
 
     /// The running process with this name, or else the most recently
     /// finished one still kept.
     pub fn get_by_name(&self, name: &str) -> Option<Arc<Process>> {
         let reg = self.lock();
-        let named = |id: &&ProcessId| reg.processes[*id].process.command().name.as_deref() == Some(name);
-        let id = reg.by_name.get(name).or_else(|| reg.finished.iter().rev().find(named))?;
-        Some(Arc::clone(&reg.processes[id].process))
+        reg.process_for(&reg.by_name, name).or_else(|| {
+            reg.finished
+                .iter()
+                .rev()
+                .filter_map(|id| reg.processes.get(id))
+                .find(|e| e.process.command().name.as_deref() == Some(name))
+                .map(|e| Arc::clone(&e.process))
+        })
     }
 
     /// Freezes (or thaws) every running process tree through its cgroup, as
@@ -364,15 +374,13 @@ impl Supervisor {
         if self.cgroups.is_none() {
             return Err(Error::FailedPrecondition("freezing processes requires cgroup v2 delegation".into()));
         }
-        let running: Vec<_> =
-            self.list().into_iter().filter(|p| matches!(p.status(), Status::Running) && p.cgroup.is_some()).collect();
-        for p in &running {
-            p.cgroup.as_ref().expect("filtered").request_frozen(frozen)?;
-        }
+        let running: Vec<_> = self.list().into_iter().filter(|p| matches!(p.status(), Status::Running)).collect();
+        let cgroups: Vec<_> = running.iter().filter_map(|p| p.cgroup.as_ref()).collect();
+        let requested = crate::cgroup::request_frozen_all(&cgroups, frozen)?;
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
-            let done = running.iter().filter(|p| p.cgroup.as_ref().expect("filtered").is_frozen() == frozen).count();
-            if done == running.len() || tokio::time::Instant::now() >= deadline {
+            let done = requested.iter().filter(|cg| cg.is_frozen() == frozen).count();
+            if done == requested.len() || tokio::time::Instant::now() >= deadline {
                 return Ok(done);
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
