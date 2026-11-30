@@ -1,0 +1,254 @@
+name: release
+
+# Pushing a v* tag publishes a release: multi-arch images on ghcr.io, static
+# binaries on a GitHub Release, signatures, provenance and SBOMs. The tag's
+# commit must already have a successful `ci` run. Running this workflow by
+# hand is a dry run: it builds everything and publishes nothing.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      minor: ${{ steps.version.outputs.minor }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Version
+        id: version
+        run: |
+          cargo="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)"
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            version="${GITHUB_REF_NAME#v}"
+            if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+              echo "::error::tag $GITHUB_REF_NAME is not v followed by a semantic version"; exit 1
+            fi
+            if [ "$version" != "$cargo" ]; then
+              echo "::error::tag $GITHUB_REF_NAME does not match the workspace version $cargo in Cargo.toml"; exit 1
+            fi
+          else
+            version="$cargo"
+          fi
+          prerelease=false
+          [[ "$version" == *-* ]] && prerelease=true
+          {
+            echo "version=$version"
+            echo "minor=$(cut -d. -f1,2 <<<"${version%%-*}")"
+            echo "prerelease=$prerelease"
+          } >>"$GITHUB_OUTPUT"
+      - name: Require a CHANGELOG section
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          if ! grep -q "^## \[$VERSION\]" CHANGELOG.md; then
+            msg="CHANGELOG.md has no section for $VERSION"
+            if [ "$GITHUB_EVENT_NAME" = push ]; then echo "::error::$msg"; exit 1; fi
+            echo "::warning::$msg"
+          fi
+      - name: Require a successful ci run on this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          runs="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&status=success&per_page=1" --jq .total_count)"
+          if [ "$runs" -eq 0 ]; then
+            msg="no successful ci run for $GITHUB_SHA; run 'gh workflow run ci --ref <branch>' on this commit first"
+            if [ "$GITHUB_EVENT_NAME" = push ]; then echo "::error::$msg"; exit 1; fi
+            echo "::warning::$msg"
+          fi
+
+  build:
+    needs: gate
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: amd64
+            triple: x86_64-unknown-linux-musl
+            runner: ubuntu-24.04
+          - arch: arm64
+            triple: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.gate.outputs.version }}
+      PLATFORM: linux/${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      # Provenance and SBOMs are attached after the push, by the images job,
+      # so each archive holds one plain image manifest.
+      - name: Build the images
+        run: |
+          DIST="$RUNNER_TEMP/dist"
+          mkdir -p "$DIST"
+          docker buildx build --platform "$PLATFORM" --provenance=false --sbom=false \
+            --target static --output "type=oci,dest=$DIST/image-static-${{ matrix.arch }}.tar" .
+          docker buildx build --platform "$PLATFORM" --provenance=false --sbom=false \
+            --output "type=oci,dest=$DIST/image-default-${{ matrix.arch }}.tar" .
+      - name: Package the static binaries
+        run: |
+          name="axe-$VERSION-${{ matrix.triple }}"
+          docker buildx build --platform "$PLATFORM" --target static --output "type=local,dest=$RUNNER_TEMP/$name" .
+          cp LICENSE README.md "$RUNNER_TEMP/$name/"
+          file "$RUNNER_TEMP/$name/axed" "$RUNNER_TEMP/$name/axectl"
+          "$RUNNER_TEMP/$name/axed" --version
+          tar -C "$RUNNER_TEMP" -czf "$RUNNER_TEMP/dist/$name.tar.gz" "$name"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-${{ matrix.arch }}
+          path: ${{ runner.temp }}/dist
+          if-no-files-found: error
+          retention-days: 7
+
+  images:
+    if: github.event_name == 'push'
+    needs: [gate, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    env:
+      VERSION: ${{ needs.gate.outputs.version }}
+      MINOR: ${{ needs.gate.outputs.minor }}
+      PRERELEASE: ${{ needs.gate.outputs.prerelease }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+      # Each architecture goes up under its own tag, then one multi-arch
+      # index per variant points at both.
+      - name: Push
+        id: push
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/axe"
+          echo "image=$image" >>"$GITHUB_OUTPUT"
+          command -v skopeo >/dev/null || { sudo apt-get update -q && sudo apt-get install -yq skopeo; }
+          for variant in default static; do
+            suffix=""; [ "$variant" = static ] && suffix="-static"
+            for arch in amd64 arm64; do
+              skopeo copy --retry-times 3 "oci-archive:dist/image-$variant-$arch.tar" "docker://$image:$VERSION$suffix-$arch"
+            done
+            tags=(-t "$image:$VERSION$suffix")
+            if [ "$variant" = default ] && [ "$PRERELEASE" = false ]; then
+              tags+=(-t "$image:$MINOR" -t "$image:latest")
+            fi
+            docker buildx imagetools create "${tags[@]}" "$image:$VERSION$suffix-amd64" "$image:$VERSION$suffix-arm64"
+            digest="$(docker buildx imagetools inspect "$image:$VERSION$suffix" --format '{{json .Manifest}}' | jq -r .digest)"
+            echo "$variant=$digest" >>"$GITHUB_OUTPUT"
+          done
+      - name: Sign
+        env:
+          IMAGE: ${{ steps.push.outputs.image }}
+          DEFAULT: ${{ steps.push.outputs.default }}
+          STATIC: ${{ steps.push.outputs.static }}
+        run: cosign sign --yes "$IMAGE@$DEFAULT" "$IMAGE@$STATIC"
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ steps.push.outputs.image }}
+          subject-digest: ${{ steps.push.outputs.default }}
+          push-to-registry: true
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ steps.push.outputs.image }}
+          subject-digest: ${{ steps.push.outputs.static }}
+          push-to-registry: true
+      - uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
+        with:
+          image: ${{ steps.push.outputs.image }}@${{ steps.push.outputs.default }}
+          format: spdx-json
+          output-file: ${{ runner.temp }}/image.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+      - name: Attach the image SBOM
+        env:
+          IMAGE: ${{ steps.push.outputs.image }}
+          DEFAULT: ${{ steps.push.outputs.default }}
+        run: cosign attest --yes --type spdxjson --predicate "$RUNNER_TEMP/image.spdx.json" "$IMAGE@$DEFAULT"
+
+  release:
+    if: github.event_name == 'push'
+    needs: [gate, build, images]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      VERSION: ${{ needs.gate.outputs.version }}
+      PRERELEASE: ${{ needs.gate.outputs.prerelease }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dist-*
+          path: ${{ runner.temp }}/dist
+          merge-multiple: true
+      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+      - name: Collect the archives
+        run: |
+          mkdir -p "$RUNNER_TEMP/assets"
+          mv "$RUNNER_TEMP"/dist/*.tar.gz "$RUNNER_TEMP/assets/"
+      # Cargo.lock lists every crate compiled into the binaries.
+      - uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
+        with:
+          path: .
+          format: spdx-json
+          output-file: ${{ runner.temp }}/assets/axe-${{ needs.gate.outputs.version }}.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+      - name: Checksums and signature
+        working-directory: ${{ runner.temp }}/assets
+        run: |
+          sha256sum -- *.tar.gz *.spdx.json >SHA256SUMS
+          cat SHA256SUMS
+          cosign sign-blob --yes --bundle SHA256SUMS.sigstore.json SHA256SUMS
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/assets/*.tar.gz
+      - name: Release notes
+        run: |
+          awk -v v="$VERSION" '
+            /^## \[/ { if (found) exit; if (index($0, "## [" v "]") == 1) { found = 1; next } }
+            found
+          ' CHANGELOG.md >"$RUNNER_TEMP/notes.md"
+          if ! grep -q '[^[:space:]]' "$RUNNER_TEMP/notes.md"; then
+            echo "::error::the CHANGELOG.md section for $VERSION is empty"; exit 1
+          fi
+      - name: Create the release
+        run: |
+          flags=()
+          [ "$PRERELEASE" = true ] && flags+=(--prerelease)
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "AXE $VERSION" \
+            --notes-file "$RUNNER_TEMP/notes.md" "${flags[@]}" "$RUNNER_TEMP"/assets/*

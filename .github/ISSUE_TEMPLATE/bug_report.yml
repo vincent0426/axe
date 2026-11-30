@@ -1,0 +1,71 @@
+name: Bug report
+description: Something in axed, axectl or the engine does not behave as documented.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Report security problems privately through [security advisories](https://github.com/vincent0426/axe/security/advisories/new), not here. Check [Troubleshooting](https://axe-engine.mintlify.site/troubleshooting) first.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead. Include error messages and the relevant axed log lines.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Reproduction
+      description: The smallest set of commands, axed flags and client calls that shows the problem.
+      render: shell
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: axed version or commit
+      description: The output of `axed --version`, or the commit you built from.
+    validations:
+      required: true
+  - type: dropdown
+    id: runtime
+    attributes:
+      label: Runtime
+      options:
+        - Container (runc, crun)
+        - Kubernetes Agent Sandbox
+        - Agent Substrate
+        - gVisor
+        - Firecracker
+        - kind
+        - Kata Containers
+        - Host, no container
+        - Embedded engine (crates/axe)
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: kernel
+    attributes:
+      label: Kernel version
+      description: "`uname -r` where axed runs (the guest kernel for a microVM)."
+    validations:
+      required: true
+  - type: dropdown
+    id: cgroups
+    attributes:
+      label: Cgroups
+      description: "`axectl info` shows the cgroup path on its `cgroup` line when axed uses cgroups, and `-` when it does not."
+      options:
+        - axed uses cgroups
+        - No cgroups (logged "cgroups unavailable")
+        - "--cgroups off"
+        - Not sure
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Anything else
+      description: Whether axed is PID 1, the listeners and auth you use, the client or SDK and its version.
