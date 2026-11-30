@@ -163,7 +163,7 @@ The body is the file's contents: raw, or the part named `file` of a `multipart/f
 </ParamField>
 
 <ParamField query="extract" type="tar">
-  Unpack the body, a tar or gzipped tar archive, into the directory at `{path}`, creating it. Entries may not escape the directory, even through symlinks the archive creates. At most 100,000 entries and 1 GiB of file data; the decompressed archive as a whole, counting headers and long-name or PAX records, may be at most 1 GiB plus 8 KiB per allowed entry plus 64 KiB (1,893,007,360 bytes). Setuid and setgid bits are dropped from extracted modes. Cannot be combined with `append`, `type` or `If-None-Match`.
+  Unpack the body, a tar or gzipped tar archive, into the directory at `{path}`, creating it. Entries may not escape the directory, even through symlinks the archive creates. At most 100,000 entries and 1 GiB of file data, and at most 32 KiB of header, long-name, long-link and PAX records for any one entry. Setuid and setgid bits are dropped from extracted modes. Cannot be combined with `append`, `type` or `If-None-Match`.
 </ParamField>
 
 <ParamField header="If-None-Match" type="*">

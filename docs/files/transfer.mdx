@@ -45,7 +45,7 @@ Missing parent directories are created with mode 0755.
 
 ### Modes
 
-The mode is applied exactly, ignoring the umask.
+The mode is applied exactly, ignoring the umask, except that setuid and setgid are always dropped. The same holds for every mode axed sets: appends, new directories, copies and extracted archives.
 
 | | Native | REST |
 | --- | --- | --- |
@@ -102,7 +102,7 @@ curl -X PUT --data-binary 'more' 'localhost:8080/v1/files/notes/log.txt?append=t
 | Metadata | `Files.Stat` with `path` | `GET /v1/files/{path}?stat=true` |
 | List a directory | `Files.List` with `path` and `depth` (1 for direct children, 0 for unlimited) | `GET /v1/files/{path}` lists direct children; add `?recursive=true`, optionally with `&max_depth=N` |
 
-`FileInfo` has `name`, `kind` (file, directory, or other for FIFOs, sockets and devices), `size`, `mode` and `modified`. Listed names are relative to the listed directory, in lexical order, with each directory before its contents. A symlink is listed with its target's metadata and is never descended into; broken or escaping links are left out. A listing fails with `INVALID_ARGUMENT` (REST 400) past 100,000 entries on the native API and 10,000 on REST, at any depth, including a listing of direct children, so limit the depth or list a subdirectory.
+`FileInfo` has `name`, `kind` (file, directory, or other for FIFOs, sockets and devices), `size`, `mode` and `modified`. Listed names are relative to the listed directory, in lexical order, with each directory before its contents. A symlink is listed with its target's metadata and is never descended into; broken or escaping links are left out. A listing fails with `INVALID_ARGUMENT` (REST 400) past 100,000 entries on the native API and 10,000 on REST, at any depth, including a listing of direct children, so limit the depth or list a subdirectory. It also fails once the names it returns add up to more than 32 MiB. Each name is a path from the listed directory, so a very deep tree reaches that limit long before the entry limit.
 
 ## Make directories
 
@@ -166,7 +166,7 @@ axed refuses, with the status shown:
 | An entry whose parent path component is an existing regular file or other non-directory | 403 `PERMISSION_DENIED` |
 | Hard links, devices, FIFOs and other entry types | 400 `INVALID_ARGUMENT` |
 | More than 100,000 entries or more than 1 GiB of file data | 413 `RESOURCE_EXHAUSTED` |
-| More than 1,893,007,360 bytes of archive after decompression (1 GiB, plus 8 KiB for each of the 100,000 allowed entries, plus 64 KiB), counting headers, padding and long-name or PAX records | 413 `RESOURCE_EXHAUSTED` |
+| More than 32 KiB of header, long-name, long-link and PAX records for one entry | 413 `RESOURCE_EXHAUSTED` |
 | A directory entry where a file exists, or a file or symlink entry where a directory exists | 409 `CONFLICT` |
 | A corrupt archive | 400 `INVALID_ARGUMENT` |
 

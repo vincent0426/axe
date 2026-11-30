@@ -100,7 +100,7 @@ The engine reaps every child of your program from one thread with `wait4(-1)`. I
 | `cwd` | `WorkDir` | Working directory, from `root.dir(path)`. |
 | `stdio` | `Stdio` | `Stdio::Pipes { stdin }` (the default, with `stdin: false`, which gives `/dev/null`) or `Stdio::Pty(Option<WinSize>)`. A PTY reports all output as stdout, and gets `TERM=xterm-256color` when neither your environment nor `env` sets `TERM`. |
 | `limits` | `Limits` | `memory_bytes`, `cpu_millis`, `max_tasks`, `open_files`, `timeout`. See below. |
-| `user` | `Option<User>` | Run as `User { uid, gid }` instead of your program's user. |
+| `user` | `Option<User>` | Run as `User { uid, gid }` instead of your program's user. `User::resolve(spec)` builds one from a name, a uid or `uid:gid` as axed does, reading `/etc/passwd`; it refuses anything but a regular file of at most 1 MiB, and blocks, so call it off the async runtime. |
 
 `Limits` fields:
 
@@ -411,17 +411,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `lenient()` | The same directory, taking absolute paths outside it as relative to it. |
 | `stat(path)` | Metadata, following symlinks. Returns an `Entry` (`name`, `kind`, `size`, `modified`, `mode`). |
 | `open(path)` | `Opened::File(File, Entry)` for a regular file, `Opened::Directory(Entry)` for a directory. Other file types fail with `Error::InvalidArgument`. |
-| `list(path, max_depth, max_entries)` | Entries in lexical order, each directory before its contents. `max_depth` `Some(1)` lists direct children, `None` is unlimited. Listings of any depth fail with `Error::InvalidArgument` past `max_entries`. Symlinks report their target and are never descended into. |
+| `list(path, max_depth, ListLimits)` | Entries in lexical order, each directory before its contents. `max_depth` `Some(1)` lists direct children, `None` is unlimited. Listings of any depth fail with `Error::InvalidArgument` past `max_entries` names read, or past `max_name_bytes` of returned names. Names are paths from the listed directory, so a deep tree costs more name bytes than its entry count suggests. Symlinks report their target, resolved from their own directory, and are never descended into. |
 | `dir(path)` | A `WorkDir` for `Command::cwd`. Fails with `Error::InvalidArgument` if the path is not a directory. |
-| `create(path, mode, write_mode)` | A `PendingWrite`. Write through `file()`, then `commit()`. `WriteMode::Replace` replaces atomically; `WriteMode::CreateOnly` fails with `Error::FailedPrecondition` if the path exists at commit. Missing parents are created. The mode is applied exactly, ignoring the umask. |
+| `create(path, mode, write_mode)` | A `PendingWrite`. Write through `file()`, then `commit()`. `WriteMode::Replace` replaces atomically; `WriteMode::CreateOnly` fails with `Error::FailedPrecondition` if the path exists at commit. Missing parents are created. The mode is applied exactly, ignoring the umask, except that setuid and setgid are dropped, as they are from every mode a `Root` sets. |
 | `append(path, mode)` | A `File` opened for appending, created with `mode` if absent. Not atomic. |
 | `open_write(path, mode)` | A `File` for writing in place, created if absent. Existing content is kept. |
 | `mkdir(path, mode, parents)` | Creates a directory. Succeeds if a directory already exists. |
 | `remove(path, recursive)` | Removes a file, symlink (never its target) or directory. Removing the root with `recursive` empties it. |
 | `transfer(src, dst, Transfer::Move \| Transfer::Copy, overwrite)` | Moves or copies. `overwrite` replaces a file with a file, never a directory. Copies drop setuid and setgid bits. |
-| `extract_tar(path, mode, reader, ExtractLimits)` | Unpacks a tar or gzipped tar into a directory, refusing entries that escape it. Setuid and setgid bits are dropped. Past `max_entries` entries, `max_bytes` of file data, or a decompressed archive larger than `max_bytes` plus 8 KiB per allowed entry plus 64 KiB, it fails with `Error::ResourceExhausted`. |
+| `extract_tar(path, mode, reader, ExtractLimits)` | Unpacks a tar or gzipped tar into a directory, refusing entries that escape it. Setuid and setgid bits are dropped. Past `max_entries` entries, `max_bytes` of entry data, or 32 KiB of header and long-name, long-link or PAX records for one entry, it fails with `Error::ResourceExhausted`. |
 
-`Watcher::new(&root, path, recursive)` arms an inotify watch on a directory. `next_batch(window).await` waits for at least one event, keeps collecting for `window`, and returns the events in order. An empty batch means the watch ended. Paths in events are relative to the root. A rename is reported on the old path, and the new path arrives as a `Create` when it lands inside the watched tree. Uploads in progress through `create` are not reported until they commit.
+`Watcher::new(&root, path, recursive)` arms an inotify watch on a directory. `next_batch(window).await` waits for at least one event, keeps collecting for `window`, and returns the events in order. A batch stops early at about 4,096 events; the rest wait in the kernel's queue, which reports an overflow if it fills. An empty batch means the watch ended. Paths in events are relative to the root. A rename is reported on the old path, and the new path arrives as a `Create` when it lands inside the watched tree. Uploads in progress through `create` are not reported until they commit.
 
 ## Cgroups and the lifecycle
 

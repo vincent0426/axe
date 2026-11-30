@@ -30,12 +30,15 @@ The protos in [`proto/process`](https://github.com/vincent0426/axe/tree/main/pro
 | `DELETE` with an invalid `recursive` value on a missing path | 404 | 400 | Parameters are validated before the filesystem is touched |
 | Path resolution | Resolves symlinks, checks the prefix, then opens the path by name | Resolves one component at a time through held directory descriptors | A symlink swapped in during a request cannot redirect it |
 | `--http-idle-timeout` | Closes idle keep-alive connections | Same, and also closes connections stalled mid-transfer | A stalled client would otherwise hold a connection slot and a file descriptor indefinitely |
+| Listing size | Limited by entry count | Also fails with 400 once the returned names add up to more than 32 MiB | Names are full relative paths, so a deep tree's listing grows with depth squared |
+| Archive metadata on extract | Go's `archive/tar` reads PAX and long-name records up to 1 MiB each | At most 32 KiB of header and metadata records per entry, else 413 | The tar reader holds each record in memory whole |
 
 ## Watcher
 
 | Behavior | sandboxd | axed | Why |
 | --- | --- | --- | --- |
 | Detecting removal of the watched directory | Watches the parent directory | Uses the directory's own `IN_DELETE_SELF` and `IN_MOVE_SELF` | No events from siblings, no parent watch to maintain |
+| Events per batch | Everything read in the window | About 4,096 at most; a flood backs up in the kernel's queue, which reports an overflow error if it fills | Bounds the daemon's memory per watch |
 
 ## Command line
 

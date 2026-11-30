@@ -59,11 +59,11 @@ REMOVE w/g.txt
 
 Uploads through axed stay invisible until they commit, so a watcher never sees their temporary files. A committed upload is reported as a `CREATE` of its path, also when it replaced an existing file.
 
-Events arrive in order, in small batches: the native API gathers events for 50 ms and the Agent Sandbox API for 250 ms after the first one.
+Events arrive in order, in small batches: the native API gathers events for 50 ms and the Agent Sandbox API for 250 ms after the first one. A batch holds about 4,096 events at most. During a flood axed stops reading until the batch is sent, so the backlog waits in the kernel's queue, and if that fills you get the overflow error below.
 
 ## Recursive watches
 
-With `recursive`, axed watches the directory and every subdirectory below it. It does not follow symlinks. When a directory is created inside the tree, axed starts watching it; when one is removed or moved away, axed stops.
+With `recursive`, axed watches the directory and every subdirectory below it. It does not follow symlinks. When a directory is created inside the tree, axed starts watching it; when one is removed or moved away, axed stops. A new directory is watched before its event is reported, so changes made in it afterwards are seen. Its existing contents, such as a tree moved in, are covered in the background.
 
 A file created inside a new directory in the instant before axed starts watching that directory is not reported. If you need every file, list a new directory when you see its `CREATE`.
 
