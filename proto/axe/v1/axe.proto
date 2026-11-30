@@ -294,9 +294,10 @@ service Files {
   // its bytes.
   rpc Read(ReadRequest) returns (stream FileChunk);
 
-  // Write takes a header, data chunks, and a final commit. The file appears
-  // at its path only on commit; a stream that ends without one, for any
-  // reason, leaves nothing behind.
+  // Write takes a header, data chunks, and a final commit. With REPLACE or
+  // CREATE_ONLY the file appears at its path only on commit, and a stream
+  // that ends without one, for any reason, leaves nothing behind. APPEND
+  // writes in place: bytes appended before the stream ended stay in the file.
   rpc Write(stream WriteChunk) returns (FileInfo);
 
   // Watch streams changes under a directory. The first event is Started,
