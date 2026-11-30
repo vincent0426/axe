@@ -116,3 +116,85 @@ async fn recursive_watch_of_a_very_deep_tree_does_not_overflow() {
     // says so; it must not take the process down either way.
     Watcher::new(&root, ".", true).unwrap();
 }
+
+#[tokio::test]
+async fn a_flood_of_events_is_split_into_bounded_batches() {
+    use std::io::Write;
+    const WRITES: usize = 12_000;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = Root::new(tmp.path()).unwrap();
+    let mut a = std::fs::File::create(tmp.path().join("a")).unwrap();
+    let mut b = std::fs::File::create(tmp.path().join("b")).unwrap();
+    let mut w = Watcher::new(&root, "", false).unwrap();
+    // Alternating files, so the kernel cannot merge consecutive events.
+    for _ in 0..WRITES / 2 {
+        a.write_all(b"x").unwrap();
+        b.write_all(b"x").unwrap();
+    }
+    let first = w.next_batch(WINDOW).await.unwrap();
+    assert!(first.len() <= 8192, "one batch held {} events", first.len());
+    let mut writes = first.len();
+    while writes < WRITES {
+        let batch = tokio::time::timeout(Duration::from_secs(3), w.next_batch(WINDOW)).await.expect("events lost");
+        writes += batch.unwrap().iter().filter(|e| matches!(e, Event::Change { kind: ChangeKind::Write, .. })).count();
+    }
+    assert_eq!(writes, WRITES);
+}
+
+#[tokio::test]
+async fn recursive_watch_covers_directories_with_non_utf8_names() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = Root::new(tmp.path()).unwrap();
+    let mut w = Watcher::new(&root, "", true).unwrap();
+
+    let odd = tmp.path().join(OsStr::from_bytes(b"odd-\xff"));
+    std::fs::create_dir(&odd).unwrap();
+    collect_until(&mut w, |e| e.contains(&change(ChangeKind::Create, "odd-\u{fffd}"))).await;
+    std::fs::write(odd.join("file"), "x").unwrap();
+    let events = collect_until(&mut w, |e| e.contains(&change(ChangeKind::Create, "odd-\u{fffd}/file"))).await;
+    assert!(!events.iter().any(|e| matches!(e, Event::Error { .. })), "{events:?}");
+}
+
+#[tokio::test]
+async fn recursive_watch_covers_a_tree_moved_in() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(tmp.path().join("staging/x/y/z")).unwrap();
+    std::fs::create_dir(tmp.path().join("root")).unwrap();
+    let root = Root::new(tmp.path().join("root")).unwrap();
+    let mut w = Watcher::new(&root, "", true).unwrap();
+    std::fs::rename(tmp.path().join("staging/x"), tmp.path().join("root/x")).unwrap();
+    collect_until(&mut w, |e| e.contains(&change(ChangeKind::Create, "x"))).await;
+
+    // The contents are covered in the background; keep touching until they are.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    for i in 0.. {
+        assert!(tokio::time::Instant::now() < deadline, "x/y/z was never watched");
+        let name = format!("x/y/z/f{i}");
+        std::fs::write(tmp.path().join("root").join(&name), "x").unwrap();
+        let batch = w.next_batch(WINDOW).await.unwrap();
+        if batch.contains(&change(ChangeKind::Create, &name)) {
+            break;
+        }
+    }
+}
+
+#[tokio::test]
+async fn removing_a_large_watched_tree_forgets_it_quickly() {
+    let tmp = tempfile::tempdir().unwrap();
+    for i in 0..5000 {
+        std::fs::create_dir_all(tmp.path().join(format!("big/d{i}/e"))).unwrap();
+    }
+    let root = Root::new(tmp.path()).unwrap();
+    let mut w = Watcher::new(&root, "", true).unwrap();
+    std::fs::remove_dir_all(tmp.path().join("big")).unwrap();
+    let started = std::time::Instant::now();
+    collect_until(&mut w, |e| e.contains(&change(ChangeKind::Remove, "big"))).await;
+    assert!(started.elapsed() < Duration::from_secs(2), "took {:?}", started.elapsed());
+
+    std::fs::create_dir(tmp.path().join("big")).unwrap();
+    collect_until(&mut w, |e| e.contains(&change(ChangeKind::Create, "big"))).await;
+    std::fs::write(tmp.path().join("big/again"), "x").unwrap();
+    collect_until(&mut w, |e| e.contains(&change(ChangeKind::Create, "big/again"))).await;
+}
