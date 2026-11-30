@@ -66,7 +66,8 @@ service Processes {
 message ProcessRef {
   oneof ref {
     string id = 1;
-    // Name of a running process.
+    // A name: the running process with that name, or after it exits, the
+    // most recent one still kept.
     string name = 2;
   }
 }
@@ -129,8 +130,8 @@ message RunRequest {
 
 message ExecRequest {
   Spec spec = 1;
-  // Bytes kept from each stream; the rest is read and discarded. 0 selects
-  // the daemon's limit.
+  // Bytes kept from each stream; the rest is read and discarded. 0, or more
+  // than 256 MiB, selects 256 MiB.
   uint64 stdout_limit_bytes = 2;
   uint64 stderr_limit_bytes = 3;
 }

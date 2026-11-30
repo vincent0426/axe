@@ -39,7 +39,7 @@ impl Processes {
     fn command(&self, spec: Option<pb::Spec>) -> Result<Command, Status> {
         let spec =
             spec.filter(|s| !s.command.is_empty()).ok_or_else(|| Status::invalid_argument("command is required"))?;
-        let mut cmd = Command::new(spec.command, exec::cwd(&self.daemon, &spec.cwd)?);
+        let mut cmd = Command::new(spec.command, exec::strict_cwd(&self.daemon, &spec.cwd)?);
         cmd.env = spec.env.into_iter().collect();
         cmd.user = exec::user(&spec.user)?;
         cmd.limits = limits(spec.limits)?;

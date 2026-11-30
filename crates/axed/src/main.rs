@@ -212,7 +212,7 @@ fn init_logging(args: &Args) {
 }
 
 async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
-    if args.grpc_port == args.rest_port && args.rest_port != 0 {
+    if args.listen.is_empty() && args.grpc_port == args.rest_port && args.rest_port != 0 {
         return Err(format!("--grpc-port and --rest-port must differ (both {})", args.grpc_port).into());
     }
     let policy = agent_sandbox::process::ExecutionPolicy {

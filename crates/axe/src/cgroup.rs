@@ -43,7 +43,7 @@ impl Cgroups {
         let procs = read_pids(&base.join("cgroup.procs"))?;
         if me != 1 && procs.iter().any(|&p| p != me) {
             return Err(Error::FailedPrecondition(format!(
-                "cgroup {} is shared with other processes; run axed in its own cgroup or as PID 1",
+                "cgroup {} is shared with other processes; run this process in its own cgroup or as PID 1",
                 base.display()
             )));
         }

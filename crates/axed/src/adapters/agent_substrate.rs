@@ -72,7 +72,7 @@ impl pb::process_service_server::ProcessService for ProcessService {
         if req.command.is_empty() {
             return Err(Status::invalid_argument("command is required"));
         }
-        let mut cmd = Command::new(req.command, exec::cwd(&self.daemon, &req.cwd)?);
+        let mut cmd = Command::new(req.command, exec::strict_cwd(&self.daemon, &req.cwd)?);
         cmd.env = req.env.into_iter().collect();
         cmd.stdio = Stdio::Pipes { stdin: req.stdin };
         let timeout = req.timeout.and_then(|d| Duration::try_from(d).ok()).filter(|d| !d.is_zero());

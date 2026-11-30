@@ -308,6 +308,16 @@ async fn failed_launches_leave_no_cgroup_behind() {
     assert_eq!(cg.process_cgroups(), Vec::<String>::new());
 }
 
+#[tokio::test]
+async fn native_working_directories_outside_the_root_are_refused() {
+    let d = start(&[]).await;
+    std::fs::create_dir_all(d.root.path().join("ws/etc")).unwrap();
+    let mut procs = ProcessesClient::new(d.channel.clone());
+    let spec = pb::Spec { cwd: "/etc".into(), ..spec("pwd") };
+    let err = procs.start(pb::StartRequest { spec: Some(spec), ..Default::default() }).await.unwrap_err();
+    assert_eq!(err.code(), tonic::Code::PermissionDenied, "{err:?}");
+}
+
 async fn exec_with_escaped_child_leaves_nothing(cgroup: Option<&TestCgroup>) {
     let d = start_in(cgroup, &[]).await;
     let mut procs = ProcessesClient::new(d.channel.clone());

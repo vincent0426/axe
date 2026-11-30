@@ -329,9 +329,6 @@ impl Process {
         let _ = self.signal(libc::SIGKILL, true);
     }
 
-    /// Ends what a finished process left behind: its cgroup with everything
-    /// still in it, and with `group`, its process group. Blocks while killed
-    /// tasks leave the cgroup.
     /// Kills what an exited leader left in its process group. Call it right
     /// after the exit, before the leader's pid could name another group.
     /// With a cgroup, [`Process::bury`] reaches those processes instead.

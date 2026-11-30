@@ -22,8 +22,16 @@ use crate::errors::status;
 /// the daemon's memory.
 pub const EXECUTE_HARD_LIMIT: u64 = 256 << 20;
 
+/// Resolves a working directory inside the sandbox root, refusing an
+/// absolute path outside it as the file APIs do.
+pub fn strict_cwd(daemon: &Daemon, cwd: &str) -> Result<PathBuf, Status> {
+    daemon.root.reject_outside(cwd).map_err(|e| Status::permission_denied(format!("cwd: {e}")))?;
+    self::cwd(daemon, cwd)
+}
+
 /// Resolves a working directory inside the sandbox root. Empty means the
-/// root itself.
+/// root itself, and an absolute path outside the root is taken relative to
+/// it, as sandboxd does.
 pub fn cwd(daemon: &Daemon, cwd: &str) -> Result<PathBuf, Status> {
     if cwd.is_empty() {
         return Ok(daemon.root.path().to_path_buf());

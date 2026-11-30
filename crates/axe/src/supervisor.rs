@@ -348,7 +348,6 @@ impl Supervisor {
         reg.by_handle.get(handle).map(|id| Arc::clone(&reg.processes[id].process))
     }
 
-    /// The running process with this name.
     /// The running process with this name, or else the most recently
     /// finished one still kept.
     pub fn get_by_name(&self, name: &str) -> Option<Arc<Process>> {
