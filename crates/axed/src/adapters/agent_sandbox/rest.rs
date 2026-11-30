@@ -7,7 +7,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime};
 
 use axe::Error;
-use axe::fs::{Entry, ExtractLimits, Kind, Opened, Transfer, WriteMode};
+use axe::fs::{Entry, ExtractLimits, Kind, ListLimits, Opened, Transfer, WriteMode};
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, FromRequest, Multipart, Request, State};
@@ -26,7 +26,7 @@ use crate::fileio::{self, Sink, blocking};
 use crate::listen::ConnectionLimit;
 use crate::timefmt::rfc3339;
 
-const MAX_LISTING_ENTRIES: usize = 10_000;
+const LIST_LIMITS: ListLimits = ListLimits { max_entries: 10_000, max_name_bytes: 32 << 20 };
 const DOWNLOAD_CHUNK: usize = 1 << 20;
 const EXTRACT_LIMITS: ExtractLimits = ExtractLimits { max_entries: 100_000, max_bytes: 1 << 30 };
 
@@ -333,8 +333,7 @@ async fn get_file(d: Arc<Daemon>, req: Request) -> ApiResult {
         Opened::Directory(_) => {
             let depth = if recursive { max_depth } else { Some(1) };
             let p = path.clone();
-            let entries =
-                blocking(&d.agent_sandbox.root, move |root| root.list(&p, depth, MAX_LISTING_ENTRIES)).await?;
+            let entries = blocking(&d.agent_sandbox.root, move |root| root.list(&p, depth, LIST_LIMITS)).await?;
             let listing = DirectoryListing {
                 path: if path.starts_with('/') { path } else { format!("/{path}") },
                 entries: entries.into_iter().map(FileEntry::from).collect(),

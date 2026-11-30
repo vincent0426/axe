@@ -9,7 +9,7 @@ use std::path::{Component, Path, PathBuf};
 use rustix::fs::{AtFlags, FileType, Mode, OFlags};
 use rustix::io::Errno;
 
-use super::{MAX_PATH_DEPTH, MAX_SYMLINKS, Root, errno, escape, not_found, too_deep};
+use super::{MAX_PATH_DEPTH, MAX_SYMLINKS, Root, dir_identity, errno, escape, not_found, reopen_parent, too_deep};
 use crate::error::{Error, Result};
 
 /// A resolved location: `name` inside `dir`, or `dir` itself.
@@ -37,14 +37,21 @@ impl Root {
         let path = std::fs::canonicalize(&lexical).map_err(|e| Error::io("canonicalize root", e))?;
         let fd = rustix::fs::open(&path, OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())
             .map_err(|e| errno("open root", e))?;
-        Ok(Root { fd, path, lexical: clean(&lexical), lenient: false })
+        let id = dir_identity(&fd)?;
+        Ok(Root { fd, id, path, lexical: clean(&lexical), lenient: false })
     }
 
     /// The same directory, taking an absolute path outside the root as
     /// relative to it: `/etc/passwd` names `etc/passwd` under the root. This
     /// is the Agent Sandbox convention. Confinement is the same either way.
     pub fn lenient(&self) -> Result<Root> {
-        Ok(Root { fd: self.dup_fd()?, path: self.path.clone(), lexical: self.lexical.clone(), lenient: true })
+        Ok(Root {
+            fd: self.dup_fd()?,
+            id: self.id,
+            path: self.path.clone(),
+            lexical: self.lexical.clone(),
+            lenient: true,
+        })
     }
 
     pub fn path(&self) -> &Path {
@@ -91,21 +98,39 @@ impl Root {
     /// directories are created (mode 0755). A missing final component is
     /// returned as a location, not an error.
     pub(super) fn locate(&self, request: &str, last: Final, create_parents: bool) -> Result<Located> {
-        let mut queue = self.components(request)?;
-        let mut stack = vec![self.dup_fd()?];
+        let queue = self.components(request)?;
+        self.resolve(self.dup_fd()?, &[], queue, last, create_parents)
+    }
+
+    /// Resolves the components in `queue` starting at `base`, a directory
+    /// in the root whose ancestors up to and including the root have the
+    /// identities `ancestors`, nearest first. Climbing above `base` reopens
+    /// `..` and checks it against them.
+    pub(super) fn resolve(
+        &self,
+        base: OwnedFd,
+        ancestors: &[(u64, u64)],
+        mut queue: VecDeque<OsString>,
+        last: Final,
+        create_parents: bool,
+    ) -> Result<Located> {
+        let mut stack = vec![base];
+        let mut up = ancestors.iter();
         let mut links = 0;
         while let Some(name) = queue.pop_front() {
             if name == ".." {
-                if stack.len() == 1 {
-                    return Err(escape());
+                if stack.len() > 1 {
+                    stack.pop();
+                } else {
+                    let &id = up.next().ok_or_else(escape)?;
+                    stack[0] = reopen_parent(&stack[0], id)?;
                 }
-                stack.pop();
                 continue;
             }
             if name == "." {
                 continue;
             }
-            let top = stack.last().expect("root stays on the stack");
+            let top = stack.last().expect("the base stays on the stack");
             let is_last = queue.is_empty();
             if is_last && last == Final::NoFollow {
                 return Ok(Located { dir: stack.pop().expect("non-empty"), name: Some(name), is_root: false });
@@ -145,7 +170,8 @@ impl Root {
                     let target = PathBuf::from(OsString::from_vec(target.into_bytes()));
                     if target.is_absolute() {
                         let rel = self.below(&target).ok_or_else(escape)?;
-                        stack.truncate(1);
+                        stack = vec![self.dup_fd()?];
+                        up = [].iter();
                         prepend(&mut queue, rel);
                     } else {
                         prepend(&mut queue, &target);
@@ -161,7 +187,7 @@ impl Root {
                 _ => return Ok(Located { dir: stack.pop().expect("non-empty"), name: Some(name), is_root: false }),
             }
         }
-        let is_root = stack.len() == 1;
+        let is_root = stack.len() == 1 && up.len() == 0;
         let dir = stack.pop().expect("non-empty");
         Ok(Located { dir, name: None, is_root })
     }

@@ -10,8 +10,8 @@ use rustix::fs::{AtFlags, FileType, Mode, OFlags};
 use rustix::io::Errno;
 
 use super::{
-    Final, MAX_ANCESTORS, PendingWrite, Root, SAFE_PERM, Transfer, Walk, WriteMode, dir_identity, errno, escape,
-    not_found, open_dir, open_subdir, read_dir_names, remove_tree, rename_into_place, reopen_parent, stat_located,
+    Final, MAX_ANCESTORS, PendingWrite, Root, Transfer, Walk, WriteMode, dir_identity, errno, escape, not_found,
+    open_dir, open_subdir, read_dir_names, remove_tree, rename_into_place, reopen_parent, safe_mode, stat_located,
     temp_name,
 };
 use crate::error::{Error, Result};
@@ -140,7 +140,7 @@ fn copy_entry(from: &OwnedFd, from_name: &OsStr, to: &OwnedFd, to_name: &OsStr) 
     }
     let temp = temp_name();
     rustix::fs::mkdirat(to, &temp, Mode::from_raw_mode(0o700)).map_err(|e| errno("mkdir", e))?;
-    let result = copy_tree(from, from_name, to, &temp, st.st_mode & SAFE_PERM)
+    let result = copy_tree(from, from_name, to, &temp, st.st_mode)
         .and_then(|()| rustix::fs::renameat(to, &temp, to, to_name).map_err(|e| errno("rename", e)));
     if result.is_err() {
         let _ = remove_tree(to, &temp);
@@ -163,7 +163,7 @@ fn copy_tree(from: &OwnedFd, from_name: &OsStr, to: &OwnedFd, to_name: &OsStr, p
     let mut walk = Walk::new(src, names, Mirror { dst: dir_identity(&dst)?, perm })?;
     loop {
         let Some(name) = walk.next_name() else {
-            let perm = Mode::from_raw_mode(walk.data().perm);
+            let perm = safe_mode(walk.data().perm);
             if walk.ascend()?.is_none() {
                 return rustix::fs::fchmod(&dst, perm).map_err(|e| errno("chmod", e));
             }
@@ -183,7 +183,7 @@ fn copy_tree(from: &OwnedFd, from_name: &OsStr, to: &OwnedFd, to_name: &OsStr, p
         let child_src = open_subdir(src, &name).map_err(|e| errno("open source", e))?;
         let child_dst = open_subdir(&dst, &name).map_err(|e| errno("open destination", e))?;
         let names = read_dir_names(&child_src)?;
-        walk.descend(child_src, names, Mirror { dst: dir_identity(&child_dst)?, perm: st.st_mode & SAFE_PERM })?;
+        walk.descend(child_src, names, Mirror { dst: dir_identity(&child_dst)?, perm: st.st_mode })?;
         dst = child_dst;
     }
 }
@@ -205,8 +205,7 @@ fn copy_leaf(from: &OwnedFd, from_name: &OsStr, st: &rustix::fs::Stat, to: &Owne
                 return Err(Error::InvalidArgument("unsupported file type".into()));
             }
             let to_dup = to.try_clone().map_err(|e| Error::io("dup", e))?;
-            let mut w =
-                PendingWrite::start(to_dup, to_name.to_os_string(), st.st_mode & SAFE_PERM, WriteMode::Replace)?;
+            let mut w = PendingWrite::start(to_dup, to_name.to_os_string(), st.st_mode, WriteMode::Replace)?;
             io::copy(&mut File::from(src), w.file()).map_err(|e| Error::io("copy", e))?;
             w.commit()
         }

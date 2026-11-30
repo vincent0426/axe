@@ -4,7 +4,7 @@ use std::io::{Seek, SeekFrom};
 use std::sync::Arc;
 use std::time::Duration;
 
-use axe::fs::{Entry, Kind, Opened, Transfer, WriteMode};
+use axe::fs::{Entry, Kind, ListLimits, Opened, Transfer, WriteMode};
 use axe::watch::{ChangeKind, Event};
 use axe_proto::axe::v1 as pb;
 use bytes::Bytes;
@@ -18,7 +18,7 @@ use crate::fileio::{self, Sink, blocking};
 use crate::watching;
 
 const CHUNK: usize = 256 << 10;
-const LIST_LIMIT: usize = 100_000;
+const LIST_LIMITS: ListLimits = ListLimits { max_entries: 100_000, max_name_bytes: 32 << 20 };
 const WATCH_BATCH: Duration = Duration::from_millis(50);
 
 pub struct Files {
@@ -98,7 +98,7 @@ impl pb::files_server::Files for Files {
         let req = req.into_inner();
         let depth = (req.depth != 0).then_some(req.depth as usize);
         let entries =
-            blocking(&self.daemon.root, move |r| r.list(&req.path, depth, LIST_LIMIT)).await.map_err(status)?;
+            blocking(&self.daemon.root, move |r| r.list(&req.path, depth, LIST_LIMITS)).await.map_err(status)?;
         Ok(Response::new(async_stream(move |tx| async move {
             for e in entries {
                 tx.send(info(e)).await?;

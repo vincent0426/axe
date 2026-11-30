@@ -10,30 +10,24 @@ use std::rc::Rc;
 use rustix::fs::{AtFlags, FileType, Mode, OFlags};
 use rustix::io::Errno;
 
-use super::{Final, PendingWrite, Root, SAFE_PERM, WriteMode, chmod_path_fd, clean, errno, open_dir};
+use super::{Final, PendingWrite, Root, WriteMode, chmod_path_fd, clean, errno, open_dir, safe_mode};
 use crate::error::{Error, Result};
 
-/// Archive bytes allowed per entry beyond its file data: its header, block
-/// padding, and the long-name or PAX records that describe it.
-const ENTRY_OVERHEAD: u64 = 8 << 10;
-/// Archive bytes allowed beyond every entry: end-of-archive blocks and the
-/// record padding writers add.
-const ARCHIVE_OVERHEAD: u64 = 64 << 10;
+/// Archive bytes one entry may take before its data: its header blocks and
+/// the long-name, long-link and PAX records that describe it, which the tar
+/// reader holds in memory whole. Enough for a `PATH_MAX` name and link
+/// target in both GNU and PAX form.
+const ENTRY_OVERHEAD: u64 = 32 << 10;
+const BLOCK: u64 = 512;
 
-/// Limits on one archive. Besides the entry count and file data, the
-/// (decompressed) archive as a whole may not exceed `max_bytes` plus a
-/// small allowance per entry, which bounds the long-name and PAX records
-/// the tar reader holds in memory.
+/// Limits on one archive: the entry count, and the bytes of entry data. On
+/// top of its data, each entry may use [`ENTRY_OVERHEAD`] bytes of the
+/// (decompressed) archive for its header and metadata records, which bounds
+/// what the tar reader holds in memory at once.
 #[derive(Debug, Clone, Copy)]
 pub struct ExtractLimits {
     pub max_entries: u64,
     pub max_bytes: u64,
-}
-
-impl ExtractLimits {
-    fn max_archive_bytes(&self) -> u64 {
-        self.max_bytes.saturating_add(self.max_entries.saturating_mul(ENTRY_OVERHEAD)).saturating_add(ARCHIVE_OVERHEAD)
-    }
 }
 
 impl Root {
@@ -49,35 +43,44 @@ impl Root {
         let dest = open_dir(&dest)?;
         let too_big = || {
             Error::ResourceExhausted(format!(
-                "archive exceeds {} entries or {} bytes of file data",
+                "archive exceeds {} entries, {} bytes of data, or {ENTRY_OVERHEAD} bytes of metadata for one entry",
                 limits.max_entries, limits.max_bytes
             ))
         };
         let exceeded = Rc::new(Cell::new(false));
+        let left = Rc::new(Cell::new(0));
         let fail = |e: io::Error| if exceeded.get() { too_big() } else { archive_error(e) };
         let reader = Capped {
             inner: MaybeGzip::new(archive).map_err(fail)?,
-            left: limits.max_archive_bytes(),
+            left: Rc::clone(&left),
             exceeded: Rc::clone(&exceeded),
         };
         let mut tar = tar::Archive::new(reader);
+        let mut items = tar.entries().map_err(fail)?;
         let (mut entries, mut bytes) = (0u64, 0u64);
-        for item in tar.entries().map_err(fail)? {
+        loop {
+            // What is left is the unread data of the previous entry, which
+            // the reader skips first.
+            left.set(left.get().saturating_add(ENTRY_OVERHEAD));
+            let Some(item) = items.next() else { break };
             let mut item = item.map_err(fail)?;
+            // The entry's size, not the header's: a PAX record overrides the latter.
+            let size = item.size();
+            bytes = bytes.checked_add(size).ok_or_else(too_big)?;
+            if bytes > limits.max_bytes {
+                return Err(too_big());
+            }
+            left.set(size.div_ceil(BLOCK).saturating_mul(BLOCK));
             let header = item.header();
             let kind = header.entry_type();
             if kind.is_pax_global_extensions() {
                 continue;
             }
             entries += 1;
-            if kind.is_file() {
-                // The entry's size, not the header's: a PAX record overrides the latter.
-                bytes = bytes.checked_add(item.size()).ok_or_else(too_big)?;
-            }
-            if entries > limits.max_entries || bytes > limits.max_bytes {
+            if entries > limits.max_entries {
                 return Err(too_big());
             }
-            let perm = header.mode().map_err(fail)? & SAFE_PERM;
+            let perm = header.mode().map_err(fail)?;
             let path = item.path().map_err(fail)?.into_owned();
             let clean = clean(&path);
             if clean.as_os_str().is_empty() || clean == Path::new(".") {
@@ -97,8 +100,7 @@ impl Root {
                     Some(FileType::Directory) => {}
                     Some(_) => return Err(Error::Conflict("archive directory conflicts with an existing file".into())),
                     None => {
-                        rustix::fs::mkdirat(&parent, &leaf, Mode::from_raw_mode(perm | 0o700))
-                            .map_err(|e| errno("mkdir", e))?;
+                        rustix::fs::mkdirat(&parent, &leaf, safe_mode(perm | 0o700)).map_err(|e| errno("mkdir", e))?;
                         let fd = rustix::fs::openat(
                             &parent,
                             &leaf,
@@ -184,13 +186,14 @@ fn archive_error(e: io::Error) -> Error {
 /// Fails reads past `left` bytes, recording that it did.
 struct Capped<R> {
     inner: R,
-    left: u64,
+    left: Rc<Cell<u64>>,
     exceeded: Rc<Cell<bool>>,
 }
 
 impl<R: Read> Read for Capped<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.left == 0 && !buf.is_empty() {
+        let left = self.left.get();
+        if left == 0 && !buf.is_empty() {
             // Only data past the cap is an error; an archive that ends
             // exactly at it reads EOF next.
             let mut probe = [0u8; 1];
@@ -200,9 +203,9 @@ impl<R: Read> Read for Capped<R> {
             self.exceeded.set(true);
             return Err(io::Error::other("archive exceeds its size limit"));
         }
-        let max = buf.len().min(usize::try_from(self.left).unwrap_or(usize::MAX));
+        let max = buf.len().min(usize::try_from(left).unwrap_or(usize::MAX));
         let n = self.inner.read(&mut buf[..max])?;
-        self.left -= n as u64;
+        self.left.set(left - n as u64);
         Ok(n)
     }
 }

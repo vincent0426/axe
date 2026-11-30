@@ -32,6 +32,7 @@ mod transfer;
 mod walk;
 
 pub use archive::ExtractLimits;
+pub use list::ListLimits;
 pub use ops::PendingWrite;
 use ops::{remove_tree, rename_into_place, temp_name};
 use resolve::{Final, clean, display_name, open_dir, stat_located};
@@ -46,7 +47,7 @@ const MAX_ANCESTORS: usize = 1 << 16;
 /// Most names read from one directory at once. Walks hold every unvisited
 /// name of each open level in memory.
 const MAX_DIR_ENTRIES: usize = 1 << 20;
-/// Permission bits copies and extracted files keep: never setuid or setgid,
+/// Permission bits a mode set through a root keeps: never setuid or setgid,
 /// which would hand the file's owner's or group's rights to whoever runs it.
 const SAFE_PERM: u32 = 0o1777;
 pub(crate) const TEMP_PREFIX: &str = ".axe-tmp-";
@@ -93,6 +94,8 @@ pub enum Transfer {
 #[derive(Debug)]
 pub struct Root {
     fd: OwnedFd,
+    /// The root directory's device and inode.
+    id: (u64, u64),
     path: PathBuf,
     lexical: PathBuf,
     /// Absolute paths outside the root are taken relative to it.
@@ -115,10 +118,15 @@ fn errno(context: &str, e: Errno) -> Error {
     Error::io(context.to_string(), e.into())
 }
 
+/// The mode every file and directory a root creates gets for `mode`.
+fn safe_mode(mode: u32) -> Mode {
+    Mode::from_raw_mode(mode & SAFE_PERM)
+}
+
 /// `fchmod` refuses `O_PATH` descriptors; go through procfs instead.
 fn chmod_path_fd(fd: &OwnedFd, mode: u32) -> Result<()> {
     let proc = format!("/proc/self/fd/{}", fd.as_raw_fd());
-    rustix::fs::chmod(proc.as_str(), Mode::from_raw_mode(mode)).map_err(|e| errno("chmod", e))
+    rustix::fs::chmod(proc.as_str(), safe_mode(mode)).map_err(|e| errno("chmod", e))
 }
 
 fn entry(name: String, st: &rustix::fs::Stat) -> Entry {
