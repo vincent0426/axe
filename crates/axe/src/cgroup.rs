@@ -6,11 +6,14 @@
 //! delegated cgroup v2 hierarchy; without one AXE falls back to process
 //! groups and rlimits.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+use rustix::process::Pid;
 
 use crate::error::{Error, IoContext, Result};
 use crate::process::{Limits, ProcessId};
@@ -18,11 +21,16 @@ use crate::reaper::Usage;
 
 const CONTROLLERS: [&str; 3] = ["cpu", "memory", "pids"];
 const CPU_PERIOD_USEC: u64 = 100_000;
+/// Passes over `cgroup.procs` a kill without `cgroup.kill` makes, to catch
+/// tasks forked before the freeze took hold.
+const KILL_ROUNDS: usize = 20;
 
 /// The delegated subtree AXE manages.
 #[derive(Debug)]
 pub struct Cgroups {
     base: PathBuf,
+    /// Whether the kernel has `cgroup.kill` (Linux 5.14).
+    has_kill: bool,
 }
 
 impl Cgroups {
@@ -68,7 +76,11 @@ impl Cgroups {
                 tracing::warn!(controller = c, error = %e, "cgroup controller unavailable; limits that need it will fail");
             }
         }
-        Ok(Cgroups { base })
+        let has_kill = leaf_path.join("cgroup.kill").exists();
+        if !has_kill {
+            tracing::info!("no cgroup.kill; trees are killed by freezing them and killing each task");
+        }
+        Ok(Cgroups { base, has_kill })
     }
 
     pub fn base(&self) -> &Path {
@@ -79,7 +91,7 @@ impl Cgroups {
         let path = self.base.join(format!("p{id}"));
         // A directory already there carries someone else's limits and tasks.
         fs::create_dir(&path).context(|| format!("create cgroup {}", path.display()))?;
-        let cg = Cgroup { path };
+        let cg = Cgroup { path, has_kill: self.has_kill };
         let apply = || -> Result<()> {
             if let Some(m) = limits.memory_bytes {
                 cg.set("memory.max", &m.to_string())?;
@@ -107,6 +119,7 @@ impl Cgroups {
 #[derive(Debug)]
 pub(crate) struct Cgroup {
     path: PathBuf,
+    has_kill: bool,
 }
 
 #[derive(Debug)]
@@ -137,8 +150,29 @@ impl Cgroup {
         fs::read_to_string(self.path.join("cgroup.events")).is_ok_and(|e| e.lines().any(|l| l.trim() == "frozen 1"))
     }
 
+    /// Kills every task in the cgroup. Without `cgroup.kill` the cgroup is
+    /// frozen, so nothing forks behind the kill, and each listed task is
+    /// killed once, until the freeze has taken hold and no new task shows
+    /// up, or a few rounds have passed.
     pub fn kill(&self) -> io::Result<()> {
-        fs::write(self.path.join("cgroup.kill"), "1")
+        if self.has_kill {
+            return fs::write(self.path.join("cgroup.kill"), "1");
+        }
+        self.request_frozen(true)?;
+        let mut killed = HashSet::new();
+        for _ in 0..KILL_ROUNDS {
+            let procs = fs::read_to_string(self.path.join("cgroup.procs"))?;
+            let pids: Vec<i32> = procs.lines().filter_map(|l| l.trim().parse().ok()).collect();
+            let fresh: Vec<_> = pids.iter().filter(|&&p| killed.insert(p)).filter_map(|&p| Pid::from_raw(p)).collect();
+            if pids.is_empty() || (fresh.is_empty() && self.is_frozen()) {
+                break;
+            }
+            for pid in fresh {
+                let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        self.request_frozen(false)
     }
 
     pub fn stats(&self) -> Stats {
@@ -222,7 +256,7 @@ fn remove_stale(base: &Path, leaf: &str) {
             .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
         if stale && e.file_type().is_ok_and(|t| t.is_dir()) {
             tracing::warn!(cgroup = %e.path().display(), "removing a stale per-process cgroup");
-            Cgroup { path: e.path() }.destroy();
+            Cgroup { path: e.path(), has_kill: base.join("cgroup.kill").exists() }.destroy();
         }
     }
 }
@@ -248,7 +282,7 @@ mod tests {
         let base = tempfile::tempdir().unwrap();
         let taken = ProcessId::random();
         fs::create_dir(base.path().join(format!("p{taken}"))).unwrap();
-        let cgroups = Cgroups { base: base.path().to_path_buf() };
+        let cgroups = Cgroups { base: base.path().to_path_buf(), has_kill: true };
         assert!(cgroups.create(taken, &Limits::default()).is_err());
         let fresh = ProcessId::random();
         let _cg = cgroups.create(fresh, &Limits::default()).expect("a fresh id gets a fresh cgroup");
@@ -276,7 +310,7 @@ mod tests {
     #[test]
     fn freezing_skips_vanished_cgroups_and_thaws_on_failure() {
         let base = tempfile::tempdir().unwrap();
-        let cg = |name: &str| Cgroup { path: base.path().join(name) };
+        let cg = |name: &str| Cgroup { path: base.path().join(name), has_kill: true };
         let (live, gone, broken) = (cg("live"), cg("gone"), cg("broken"));
         fs::create_dir(&live.path).unwrap();
         fs::create_dir_all(broken.path.join("cgroup.freeze")).unwrap();
@@ -289,5 +323,20 @@ mod tests {
         fs::write(live.path.join("cgroup.freeze"), "0").unwrap();
         assert!(request_frozen_all(&[&live, &broken], true).is_err());
         assert_eq!(freeze_state(), "0", "a failed freeze thaws what it froze");
+    }
+
+    #[test]
+    fn without_cgroup_kill_each_task_is_killed_while_the_cgroup_is_frozen() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut sleep = std::process::Command::new("sleep");
+        sleep.arg("30");
+        let child = crate::reaper::Reaper::global().spawn(&mut sleep).unwrap();
+        fs::write(dir.path().join("cgroup.procs"), format!("{}\n", child.pid)).unwrap();
+        let cg = Cgroup { path: dir.path().to_path_buf(), has_kill: false };
+        cg.kill().unwrap();
+        let exit = child.exit.blocking_recv().unwrap();
+        assert_eq!(exit.status, crate::ExitStatus::Signaled(libc::SIGKILL));
+        assert_eq!(fs::read_to_string(dir.path().join("cgroup.freeze")).unwrap(), "0", "thawed afterwards");
+        assert!(!dir.path().join("cgroup.kill").exists(), "the missing file was never written");
     }
 }
