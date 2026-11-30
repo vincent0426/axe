@@ -123,16 +123,23 @@ impl Waiters {
         }
     }
 
-    /// Keeps an exit a pending spawn may own. Of the exits for one pid only
-    /// the latest can be a spawn's: each earlier one freed the pid for it.
+    /// Keeps an exit a pending spawn may own. A second exit for a pid whose
+    /// first is still kept means the pid was reused while spawns were
+    /// pending, so either exit may be a spawn's and nothing tells which:
+    /// a spawn that claims the pid gets an unknown status rather than
+    /// another child's.
     fn keep_early(&mut self, pid: i32, reaped: Reaped, orphans: &AtomicU64) {
         let seq = self.next_early;
         self.next_early += 1;
+        let mut early = Early { after: self.next_ticket, pid, reaped };
         if let Some(older) = self.early_by_pid.insert(pid, seq) {
-            self.early.remove(&older);
+            if let Some(older) = self.early.remove(&older) {
+                early.after = older.after;
+            }
+            early.reaped = Reaped::lost();
             orphans.fetch_add(1, Ordering::Relaxed);
         }
-        self.early.insert(seq, Early { after: self.next_ticket, pid, reaped });
+        self.early.insert(seq, early);
         if self.early.len() > MAX_EARLY
             && let Some(oldest) = self.early.pop_first()
         {
@@ -573,5 +580,73 @@ mod tests {
         rustix::process::kill_process(rustix::process::Pid::from_raw(pid).unwrap(), rustix::process::Signal::KILL)
             .unwrap();
         assert_eq!(spawned.exit.blocking_recv().unwrap().status, ExitStatus::Signaled(libc::SIGKILL));
+    }
+    /// Starts a child at exactly `pid` that exits with `code` at once, and
+    /// returns its pidfd, or `None` without the privilege to pick a pid.
+    fn start_at(pid: i32, code: i32) -> Option<OwnedFd> {
+        #[repr(C)]
+        #[derive(Default)]
+        struct CloneArgs {
+            flags: u64,
+            pidfd: u64,
+            child_tid: u64,
+            parent_tid: u64,
+            exit_signal: u64,
+            stack: u64,
+            stack_size: u64,
+            tls: u64,
+            set_tid: u64,
+            set_tid_size: u64,
+            cgroup: u64,
+        }
+        let tid = pid as libc::pid_t;
+        let mut pidfd: libc::c_int = -1;
+        let args = CloneArgs {
+            flags: libc::CLONE_PIDFD as u64,
+            pidfd: &raw mut pidfd as u64,
+            exit_signal: libc::SIGCHLD as u64,
+            set_tid: &raw const tid as u64,
+            set_tid_size: 1,
+            ..CloneArgs::default()
+        };
+        // SAFETY: a fork; the child only calls _exit.
+        let r = unsafe { libc::syscall(libc::SYS_clone3, &raw const args, size_of::<CloneArgs>()) };
+        match r {
+            0 => unsafe { libc::_exit(code) },
+            r if r < 0 => None,
+            // SAFETY: CLONE_PIDFD handed us this descriptor.
+            _ => Some(unsafe { std::os::fd::FromRawFd::from_raw_fd(pidfd) }),
+        }
+    }
+
+    /// Two spawns pending at once whose children got the same pid, both
+    /// reaped by the reaper before either registered: A's child held the
+    /// pid and exited 1, then B's child was started at the same pid and
+    /// exited 2. Nothing tells the two exits apart, so neither spawn may be
+    /// handed the other's.
+    #[test]
+    fn a_pid_reused_by_two_pending_spawns_never_gets_another_childs_exit() {
+        let reaper = Reaper::global();
+        let pid = 4_000_000 + (std::process::id() as i32 % 100_000);
+        let reaped = |fd: &OwnedFd| {
+            while is_reaped(fd) != Some(true) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let a = reaper.ticket();
+        let Some(a_fd) = start_at(pid, 1) else {
+            eprintln!("skipping: choosing a child's pid needs CAP_SYS_ADMIN");
+            return;
+        };
+        reaped(&a_fd);
+        let b = reaper.ticket();
+        let b_fd = start_at(pid, 2).expect("the pid is free again");
+        reaped(&b_fd);
+        let a = reaper.register(a, pid, Some(a_fd));
+        let b = reaper.register(b, pid, Some(b_fd));
+        let (a, b) = (a.exit.blocking_recv().unwrap().status, b.exit.blocking_recv().unwrap().status);
+        assert_ne!(a, ExitStatus::Exited(2), "A got B's exit");
+        assert_ne!(b, ExitStatus::Exited(1), "B got A's exit");
+        assert_eq!((a, b), (ExitStatus::Unknown, ExitStatus::Unknown));
     }
 }
