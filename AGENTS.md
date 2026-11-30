@@ -25,7 +25,10 @@ scripts/dev cargo clippy --workspace --all-targets -- -D warnings
 scripts/dev cargo test --workspace
 AXE_DEV_DOCKER_ARGS="--privileged --cgroupns=private" scripts/dev cargo test --workspace   # also runs the cgroup tests
 tests/run.sh go          # one end-to-end suite; run without arguments to list them
+scripts/lint             # shellcheck, the benchmark's Go and Python, the conformance suites, the toolchain pin
 ```
+
+The toolchain is pinned in `rust-toolchain.toml`; the minimum supported Rust is `rust-version` in `Cargo.toml`. Upstream commits and download digests the suites use are pinned in `tests/pins.sh`.
 
 CI runs only when started by hand: `gh workflow run ci`.
 
