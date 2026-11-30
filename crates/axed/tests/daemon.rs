@@ -431,6 +431,27 @@ async fn native_working_directories_outside_the_root_are_refused() {
     assert_eq!(err.code(), tonic::Code::PermissionDenied, "{err:?}");
 }
 
+/// Only a working directory that is not a directory is reported as such;
+/// other resolution failures keep their own message.
+#[tokio::test]
+async fn working_directory_errors_say_what_went_wrong() {
+    let d = start(&[]).await;
+    let ws = d.root.path().join("ws");
+    std::fs::write(ws.join("file"), b"").unwrap();
+    std::os::unix::fs::symlink("loop", ws.join("loop")).unwrap();
+    let mut procs = ProcessesClient::new(d.channel.clone());
+    let mut start = async |cwd: &str| {
+        let spec = pb::Spec { cwd: cwd.into(), ..spec("pwd") };
+        procs.start(pb::StartRequest { spec: Some(spec), ..Default::default() }).await.unwrap_err()
+    };
+    let file = start("file").await;
+    assert_eq!(file.code(), tonic::Code::InvalidArgument, "{file:?}");
+    assert_eq!(file.message(), "cwd is not a directory: file");
+    let looped = start("loop").await;
+    assert_eq!(looped.code(), tonic::Code::InvalidArgument, "{looped:?}");
+    assert!(looped.message().contains("symbolic links"), "{looped:?}");
+}
+
 async fn exec_with_escaped_child_leaves_nothing(cgroup: Option<&TestCgroup>) {
     let d = start_in(cgroup, &[]).await;
     let mut procs = ProcessesClient::new(d.channel.clone());

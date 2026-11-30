@@ -9,7 +9,7 @@ use axe::{Event, Events, Exit, Stdio, User, WinSize, WorkDir};
 use futures::Stream;
 use tonic::Status;
 
-use crate::errors::status;
+use crate::errors::{is_not_a_directory, status};
 
 /// Resolves a working directory inside `root`, whose mode decides what an
 /// absolute path outside it means. Empty means the root itself.
@@ -18,9 +18,7 @@ pub fn cwd(root: &Root, cwd: &str) -> Result<WorkDir, Status> {
     root.dir(request).map_err(|e| match e {
         axe::Error::PermissionDenied(m) => Status::permission_denied(format!("cwd: {m}")),
         axe::Error::NotFound(_) => Status::not_found(format!("cwd: path does not exist: {cwd}")),
-        axe::Error::InvalidArgument(_) | axe::Error::Conflict(_) => {
-            Status::invalid_argument(format!("cwd is not a directory: {cwd}"))
-        }
+        e if is_not_a_directory(&e) => Status::invalid_argument(format!("cwd is not a directory: {cwd}")),
         e => status(e),
     })
 }
