@@ -84,37 +84,12 @@ struct Args {
     /// but keepalive pings for this long. 0 for no limit.
     #[arg(long, default_value = "5m", value_parser = flags::duration)]
     grpc_idle_timeout: Duration,
-    /// Port for the filesystem and runtime REST API. 0 lets the kernel pick.
-    #[arg(long, default_value_t = 8080)]
-    rest_port: u16,
     /// Directory file operations and working directories are confined to.
     #[arg(long, default_value = "/workspace")]
     root_dir: PathBuf,
-    /// Only environment variables with this prefix appear on /v1/metadata.
-    #[arg(long, default_value = "SANDBOX_")]
-    metadata_env_prefix: String,
     /// Bound on graceful shutdown.
     #[arg(long, default_value = "10s", value_parser = flags::duration)]
     shutdown_timeout: Duration,
-    /// Close REST connections that wait this long for a request, have
-    /// writes stuck this long, or stall an upload this long.
-    #[arg(long, default_value = "60s", value_parser = flags::duration)]
-    http_idle_timeout: Duration,
-    /// Largest stdout/stderr chunk read from a process. 0 selects 64 KiB.
-    #[arg(long, value_name = "SIZE", default_value = "0", value_parser = size::parse_usize)]
-    stream_chunk_size: usize,
-    #[arg(long, default_value = "0s", value_parser = flags::duration)]
-    execute_default_time_limit: Duration,
-    #[arg(long, default_value = "0s", value_parser = flags::duration)]
-    execute_max_time_limit: Duration,
-    #[arg(long, value_name = "SIZE", default_value = "0", value_parser = size::parse)]
-    execute_default_stdout_limit_bytes: u64,
-    #[arg(long, value_name = "SIZE", default_value = "0", value_parser = size::parse)]
-    execute_max_stdout_limit_bytes: u64,
-    #[arg(long, value_name = "SIZE", default_value = "0", value_parser = size::parse)]
-    execute_default_stderr_limit_bytes: u64,
-    #[arg(long, value_name = "SIZE", default_value = "0", value_parser = size::parse)]
-    execute_max_stderr_limit_bytes: u64,
     /// Hex SHA-256 of the bearer token required on every call except
     /// GET /v1/health.
     #[arg(long, conflicts_with = "auth_token_file")]
@@ -144,21 +119,8 @@ struct Args {
     /// --zap-encoder=console.
     #[arg(long, value_enum)]
     log_format: Option<LogFormat>,
-    /// sandboxd's development logging: text output at debug level.
-    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true",
-          default_value_t = false, value_parser = clap::builder::BoolishValueParser::new())]
-    zap_devel: bool,
-    #[arg(long, value_enum)]
-    zap_encoder: Option<flags::ZapEncoder>,
-    /// debug, info, warn, error, or a verbosity number (higher logs more).
-    #[arg(long, value_parser = flags::zap_level)]
-    zap_log_level: Option<tracing::Level>,
-    /// Accepted for sandboxd compatibility; has no effect.
-    #[arg(long = "zap-stacktrace-level", hide = true, value_parser = ["debug", "info", "warn", "error", "dpanic", "panic", "fatal"])]
-    _zap_stacktrace_level: Option<String>,
-    /// Accepted for sandboxd compatibility; has no effect.
-    #[arg(long = "zap-time-encoding", hide = true, value_parser = ["epoch", "millis", "nano", "iso8601", "rfc3339", "rfc3339nano"])]
-    _zap_time_encoding: Option<String>,
+    #[command(flatten)]
+    sandboxd: flags::Args,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -204,12 +166,8 @@ fn main() {
 }
 
 fn init_logging(args: &Args) {
-    let devel_level = args.zap_devel.then_some(tracing::Level::DEBUG);
-    let level = args.zap_log_level.or(devel_level).unwrap_or(tracing::Level::INFO);
-    let format = args.log_format.unwrap_or(match (args.zap_encoder, args.zap_devel) {
-        (Some(flags::ZapEncoder::Console), _) | (None, true) => LogFormat::Text,
-        _ => LogFormat::Json,
-    });
+    let level = args.sandboxd.log_level().unwrap_or(tracing::Level::INFO);
+    let format = args.log_format.unwrap_or(if args.sandboxd.text_logs() { LogFormat::Text } else { LogFormat::Json });
     let filter = tracing_subscriber::EnvFilter::try_from_env("AXE_LOG")
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(level.as_str()));
     let builder = tracing_subscriber::fmt()
@@ -225,22 +183,15 @@ fn init_logging(args: &Args) {
 /// Serves until a shutdown signal, then shuts down gracefully. Returns the
 /// `--shutdown-timeout` deadline that the remaining work must meet.
 async fn run(args: Args) -> Result<Instant, Box<dyn std::error::Error>> {
-    if args.listen.is_empty() && args.grpc_port == args.rest_port && args.rest_port != 0 {
+    let rest_port = args.sandboxd.rest_port;
+    if args.listen.is_empty() && args.grpc_port == rest_port && rest_port != 0 {
         return Err(format!("--grpc-port and --rest-port must differ (both {})", args.grpc_port).into());
     }
-    let policy = agent_sandbox::process::ExecutionPolicy {
-        default_time_limit: nonzero(args.execute_default_time_limit),
-        max_time_limit: nonzero(args.execute_max_time_limit),
-        default_stdout: args.execute_default_stdout_limit_bytes,
-        max_stdout: args.execute_max_stdout_limit_bytes,
-        default_stderr: args.execute_default_stderr_limit_bytes,
-        max_stderr: args.execute_max_stderr_limit_bytes,
-    };
-    policy.validate()?;
     let token = auth::Token::from_args(args.auth_token_sha256.as_deref(), args.auth_token_file.as_deref())?;
 
     let root = Arc::new(Root::new(&args.root_dir).map_err(|e| format!("root dir {}: {e}", args.root_dir.display()))?);
     let lenient_root = Arc::new(root.lenient().map_err(|e| format!("root dir {}: {e}", args.root_dir.display()))?);
+    let agent_sandbox_settings = args.sandboxd.settings(lenient_root)?;
     let cgroups = match args.cgroups {
         CgroupMode::Off => None,
         mode => match axe::cgroup::Cgroups::setup(std::path::Path::new("/sys/fs/cgroup"), "axed") {
@@ -252,7 +203,6 @@ async fn run(args: Args) -> Result<Instant, Box<dyn std::error::Error>> {
             Err(e) => return Err(format!("cgroups required: {e}").into()),
         },
     };
-    let chunk_size = if args.stream_chunk_size == 0 { 64 << 10 } else { args.stream_chunk_size };
     let supervisor = Supervisor::new(
         Config {
             default_retain_bytes: args.retain,
@@ -260,7 +210,7 @@ async fn run(args: Args) -> Result<Instant, Box<dyn std::error::Error>> {
             max_finished: args.max_finished,
             output_budget_bytes: args.output_budget,
             max_processes: args.max_processes,
-            chunk_size,
+            chunk_size: args.sandboxd.chunk_size(),
             // Unary executions buffer whole responses; they get a budget
             // the size of the retention budget.
             capture_budget_bytes: args.output_budget,
@@ -276,17 +226,7 @@ async fn run(args: Args) -> Result<Instant, Box<dyn std::error::Error>> {
         ready: AtomicBool::new(true),
         eviction_pending: AtomicBool::new(false),
         started: Instant::now(),
-        agent_sandbox: agent_sandbox::Settings {
-            root: lenient_root,
-            processes: agent_sandbox::process::Numbers::default(),
-            policy,
-            metadata_env_prefix: if args.metadata_env_prefix.is_empty() {
-                "SANDBOX_".into()
-            } else {
-                args.metadata_env_prefix
-            },
-            idle_timeout: nonzero(args.http_idle_timeout),
-        },
+        agent_sandbox: agent_sandbox_settings,
         shutdown: shutdown_rx.clone(),
         watches: watching::WatchSlots::new(64),
     });
@@ -305,7 +245,7 @@ async fn run(args: Args) -> Result<Instant, Box<dyn std::error::Error>> {
     }
     let rest_listener = match args.agent_sandbox {
         true => {
-            let rest_addr = SocketAddr::new(args.listen_host, args.rest_port);
+            let rest_addr = SocketAddr::new(args.listen_host, rest_port);
             Some(TcpListener::bind(rest_addr).await.map_err(|e| format!("listen rest {rest_addr}: {e}"))?)
         }
         false => None,
