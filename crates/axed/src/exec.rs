@@ -219,6 +219,36 @@ where
     Box::pin(tokio_stream::wrappers::ReceiverStream::new(rx))
 }
 
+/// Sends `process`'s output from `reader`, then `exited` once it exits.
+/// `emit` turns each item into a message, or skips it with `None`; whether
+/// gaps appear at all is the reader's lossless setting.
+///
+/// With `follow`, waits for output until the log ends. Without it, sends
+/// only what is buffered: a snapshot that ends without the exit message if
+/// the process is still running.
+pub async fn replay<T>(
+    tx: &Sender<T>,
+    process: &Process,
+    mut reader: Reader,
+    follow: bool,
+    mut emit: impl FnMut(Item) -> Option<T>,
+    exited: impl std::future::Future<Output = T>,
+) -> Result<(), Gone> {
+    loop {
+        let item = if follow { tx.until(reader.next()).await? } else { reader.try_next() };
+        let Some(item) = item else { break };
+        if let Some(message) = emit(item) {
+            tx.send(message).await?;
+        }
+    }
+    drop(reader);
+    if !follow && matches!(process.status(), ProcStatus::Running) {
+        return Ok(());
+    }
+    tx.until(process.wait()).await?;
+    tx.send(exited.await).await
+}
+
 /// The client hung up.
 pub struct Gone;
 

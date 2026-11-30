@@ -6,7 +6,7 @@
 //! engine's log records each chunk's position within its own stream, so
 //! replay from any pair of offsets is exact while the bytes are retained.
 
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{Seek, SeekFrom};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -100,33 +100,27 @@ impl pb::process_service_server::ProcessService for ProcessService {
             OutStream::Stderr => req.stderr_offset.max(0) as u64,
         };
         let (from_out, from_err) = (want(OutStream::Stdout), want(OutStream::Stderr));
-        let mut reader = process.reader(None, req.follow).map_err(status)?;
+        // A follower reads losslessly; a snapshot takes what is retained.
+        let reader = process.reader(None, req.follow).map_err(status)?;
         let follow = req.follow;
         Ok(Response::new(async_stream(move |tx| async move {
-            loop {
-                let item = if follow { tx.until(reader.next()).await? } else { reader.try_next() };
-                let Some(item) = item else { break };
+            let emit = |item| {
                 // This protocol has no gap notion: evicted bytes are simply
                 // not delivered.
-                let Item::Chunk(c) = item else { continue };
+                let Item::Chunk(c) = item else { return None };
                 let from = if c.stream == OutStream::Stdout { from_out } else { from_err };
                 let skip = from.saturating_sub(c.stream_offset).min(c.data.len() as u64) as usize;
                 let data = c.data.slice(skip..);
                 if data.is_empty() {
-                    continue;
+                    return None;
                 }
-                let o = match c.stream {
+                Some(output(match c.stream {
                     OutStream::Stdout => pb::process_output::Output::Stdout(data),
                     OutStream::Stderr => pb::process_output::Output::Stderr(data),
-                };
-                tx.send(output(o)).await?;
-            }
-            drop(reader);
-            if !follow && matches!(process.status(), ProcStatus::Running) {
-                return Ok(());
-            }
-            tx.until(process.wait()).await?;
-            tx.send(output(pb::process_output::Output::Exit(describe(&process)))).await
+                }))
+            };
+            let exited = async { output(pb::process_output::Output::Exit(describe(&process))) };
+            exec::replay(&tx, &process, reader, follow, emit, exited).await
         })))
     }
 
@@ -229,7 +223,7 @@ impl pb::file_system_service_server::FileSystemService for FileSystemService {
         // Offset zero replaces the file: written to an unnamed file and
         // linked into place when the stream ends, so readers never see it
         // half written. A positive offset edits the existing file in place.
-        let mut sink = fileio::blocking(&root, move |root| -> axe::Result<Sink> {
+        let sink = fileio::blocking(&root, move |root| -> axe::Result<Sink> {
             if offset == 0 {
                 return Ok(Sink::Replace(root.create(&path, mode, WriteMode::Replace)?));
             }
@@ -239,24 +233,9 @@ impl pb::file_system_service_server::FileSystemService for FileSystemService {
         })
         .await
         .map_err(status)?;
-        let mut written = 0i64;
-        let mut chunk = first.chunk;
-        loop {
-            if !chunk.is_empty() {
-                let data = chunk.clone();
-                sink = fileio::blocking(&root, move |_| {
-                    sink.file().write_all(&data).map(|()| sink).map_err(|e| axe::Error::io("write", e))
-                })
-                .await
-                .map_err(status)?;
-                written += chunk.len() as i64;
-            }
-            match msgs.next().await.transpose()? {
-                Some(m) => chunk = m.chunk,
-                None => break,
-            }
-        }
-        fileio::blocking(&root, move |_| sink.finish()).await.map_err(status)?;
-        Ok(Response::new(pb::WriteFileResponse { bytes_written: written }))
+        let data = futures::stream::once(async { Ok(first.chunk) }).chain(msgs.map(|m| m.map(|m| m.chunk)));
+        let (sink, written) = sink.write_all(data, "write", status).await?;
+        sink.finish().await.map_err(status)?;
+        Ok(Response::new(pb::WriteFileResponse { bytes_written: written as i64 }))
     }
 }

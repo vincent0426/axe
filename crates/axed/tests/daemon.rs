@@ -508,6 +508,44 @@ async fn streamed_writes_commit_atomically_and_reads_honour_offsets() {
 }
 
 #[tokio::test]
+async fn streamed_writes_without_a_valid_commit_fail_and_only_appends_keep_bytes() {
+    let d = start(&[]).await;
+    let mut files = FilesClient::new(d.channel.clone());
+    let commit = |size| pb::WriteChunk { chunk: Some(pb::write_chunk::Chunk::Commit(pb::WriteCommit { size })) };
+    let append = |path: &str| {
+        let mut h = header(path);
+        if let Some(pb::write_chunk::Chunk::Header(h)) = &mut h.chunk {
+            h.write_mode = pb::WriteMode::Append as i32;
+        }
+        h
+    };
+    let cases = [
+        (vec![header("none"), data(b"abc")], tonic::Code::Aborted, "nothing was written"),
+        (
+            vec![header("size"), data(b"abc"), commit(Some(4))],
+            tonic::Code::FailedPrecondition,
+            "commit expected 4 bytes but 3 arrived",
+        ),
+        (
+            vec![header("late"), commit(None), data(b"abc")],
+            tonic::Code::InvalidArgument,
+            "expected data chunks followed by one commit",
+        ),
+        (vec![append("app"), data(b"abc")], tonic::Code::Aborted, "appended bytes stay in the file"),
+    ];
+    for (chunks, code, message) in cases {
+        let err = files.write(futures::stream::iter(chunks)).await.unwrap_err();
+        assert_eq!(err.code(), code, "{err:?}");
+        assert!(err.message().contains(message), "{err:?}");
+    }
+    let ws = d.root.path().join("ws");
+    for path in ["none", "size", "late"] {
+        assert!(!ws.join(path).exists(), "{path} was written without a valid commit");
+    }
+    assert_eq!(std::fs::read(ws.join("app")).unwrap(), b"abc");
+}
+
+#[tokio::test]
 async fn each_listener_applies_its_own_auth() {
     let token = tempfile::NamedTempFile::new().unwrap();
     std::fs::write(token.path(), "s3cret").unwrap();

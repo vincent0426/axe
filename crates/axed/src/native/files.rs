@@ -1,13 +1,14 @@
 //! `axe.v1.Files`.
 
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{Seek, SeekFrom};
 use std::sync::Arc;
 use std::time::Duration;
 
 use axe::fs::{Entry, Kind, Opened, Root, Transfer, WriteMode};
 use axe::watch::{ChangeKind, Event};
 use axe_proto::axe::v1 as pb;
-use futures::StreamExt;
+use bytes::Bytes;
+use futures::{Stream, StreamExt};
 use tonic::{Request, Response, Status, Streaming};
 
 use crate::Daemon;
@@ -47,6 +48,44 @@ fn info(e: Entry) -> pb::FileInfo {
 /// Native paths are relative to the root, or absolute under it.
 fn inside(root: &Root, path: &str) -> Result<(), Status> {
     root.reject_outside(path).map_err(status)
+}
+
+/// The data of a write, ending at its commit. The stream fails on anything
+/// but data chunks followed by one commit, or if it ends without a commit.
+fn until_commit(chunks: Streaming<pb::WriteChunk>, in_place: bool) -> impl Stream<Item = Result<Bytes, Status>> {
+    futures::stream::unfold(Some((chunks, 0u64, false)), move |state| async move {
+        let (mut chunks, mut received, mut committed) = state?;
+        let failure = loop {
+            let chunk = match chunks.next().await {
+                Some(Ok(c)) => c.chunk,
+                Some(Err(e)) => break e,
+                None if committed => return None,
+                None => {
+                    break Status::aborted(if in_place {
+                        "the write ended without a commit; appended bytes stay in the file"
+                    } else {
+                        "the write ended without a commit; nothing was written"
+                    });
+                }
+            };
+            match chunk {
+                Some(pb::write_chunk::Chunk::Data(d)) if !committed => {
+                    received += d.len() as u64;
+                    return Some((Ok(d), Some((chunks, received, committed))));
+                }
+                Some(pb::write_chunk::Chunk::Commit(c)) if !committed => match c.size {
+                    Some(size) if size != received => {
+                        break Status::failed_precondition(format!(
+                            "commit expected {size} bytes but {received} arrived"
+                        ));
+                    }
+                    _ => committed = true,
+                },
+                _ => break Status::invalid_argument("expected data chunks followed by one commit"),
+            }
+        };
+        Some((Err(failure), None))
+    })
 }
 
 #[tonic::async_trait]
@@ -158,74 +197,12 @@ impl pb::files_server::Files for Files {
                 Sink::Replace(blocking(&self.daemon.root, move |r| r.create(&path, mode, wm)).await.map_err(status)?)
             }
         };
-        // The writer commits only if the stream was marked complete. A failed
-        // stream, or a handler dropped because the client vanished, leaves
-        // the pending file uncommitted, so a broken upload leaves nothing.
+        // Only an explicit commit finishes the sink. A failed stream, or a
+        // handler dropped because the client vanished, leaves the pending
+        // file uncommitted, so a broken upload leaves nothing.
         let in_place = matches!(sink, Sink::InPlace(_));
-        let complete = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<bytes::Bytes>(4);
-        let done = Arc::clone(&complete);
-        let writer = tokio::task::spawn_blocking(move || -> axe::Result<bool> {
-            let mut sink = sink;
-            while let Some(data) = rx.blocking_recv() {
-                sink.file().write_all(&data).map_err(|e| axe::Error::io("write", e))?;
-            }
-            if !done.load(std::sync::atomic::Ordering::SeqCst) {
-                return Ok(false);
-            }
-            sink.finish().map(|()| true)
-        });
-        let mut failure = None;
-        let mut received = 0u64;
-        let mut committed = false;
-        while let Some(chunk) = chunks.next().await {
-            let chunk = match chunk.map(|c| c.chunk) {
-                Ok(c) => c,
-                Err(e) => {
-                    failure = Some(e);
-                    break;
-                }
-            };
-            match chunk {
-                Some(pb::write_chunk::Chunk::Data(d)) if !committed => {
-                    received += d.len() as u64;
-                    if tx.send(d).await.is_err() {
-                        break;
-                    }
-                }
-                Some(pb::write_chunk::Chunk::Commit(c)) if !committed => match c.size {
-                    Some(size) if size != received => {
-                        failure = Some(Status::failed_precondition(format!(
-                            "commit expected {size} bytes but {received} arrived"
-                        )));
-                        break;
-                    }
-                    _ => committed = true,
-                },
-                _ => {
-                    failure = Some(Status::invalid_argument("expected data chunks followed by one commit"));
-                    break;
-                }
-            }
-        }
-        if failure.is_none() && !committed {
-            failure = Some(Status::aborted(if in_place {
-                "the write ended without a commit; appended bytes stay in the file"
-            } else {
-                "the write ended without a commit; nothing was written"
-            }));
-        }
-        if failure.is_none() {
-            complete.store(true, std::sync::atomic::Ordering::SeqCst);
-        }
-        drop(tx);
-        let written = writer.await.map_err(|e| Status::internal(e.to_string()))?.map_err(status)?;
-        if let Some(e) = failure {
-            return Err(e);
-        }
-        if !written {
-            return Err(Status::aborted("write was abandoned"));
-        }
+        let (sink, _) = sink.write_all(until_commit(chunks, in_place), "write", status).await?;
+        sink.finish().await.map_err(status)?;
         let path = header.path;
         Ok(Response::new(info(blocking(&self.daemon.root, move |r| r.stat(&path)).await.map_err(status)?)))
     }

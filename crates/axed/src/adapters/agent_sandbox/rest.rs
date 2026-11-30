@@ -22,7 +22,7 @@ use tokio::net::TcpListener;
 use super::sendfile;
 use crate::Daemon;
 use crate::auth::{TOKEN_HEADER, Token};
-use crate::fileio::{self, blocking};
+use crate::fileio::{self, Sink, blocking};
 use crate::listen::ConnectionLimit;
 use crate::timefmt::rfc3339;
 
@@ -467,29 +467,12 @@ async fn upload_body(req: Request, stall: Option<Duration>) -> Result<BodyStream
     })))
 }
 
-/// Writes the upload body to `file` on the blocking pool. Each chunk is
-/// copied out and dropped before the write: hyper reads the next chunk while
-/// this one is written, and reuses its read buffer only if the last chunk is
-/// gone. Otherwise every read allocates afresh, which musl maps straight from
-/// the kernel: about 3,000 page faults and half again as long per 64 MiB.
-async fn write_body(file: std::fs::File, body: &mut BodyStream, what: &'static str) -> Result<(), ApiError> {
-    let mut state = Some((file, Vec::new()));
-    while let Some(chunk) = body.next().await {
-        let chunk = chunk.map_err(|e| ApiError::bad(format!("read body: {e}")))?;
-        let (mut file, mut buf) = state.take().expect("restored after every write");
-        buf.clear();
-        buf.extend_from_slice(&chunk);
-        drop(chunk);
-        let (written, f, b) = tokio::task::spawn_blocking(move || {
-            let r = std::io::Write::write_all(&mut file, &buf);
-            (r, file, buf)
-        })
-        .await
-        .map_err(|e| Error::io(what, std::io::Error::other(e)))?;
-        written.map_err(|e| Error::io(what, e))?;
-        state = Some((f, b));
-    }
-    Ok(())
+/// Writes the upload body to `sink`, copying each chunk out and dropping it
+/// before the write so hyper can reuse its read buffer; see
+/// [`Sink::write_all`].
+async fn write_body(sink: Sink, body: BodyStream, what: &'static str) -> Result<Sink, ApiError> {
+    let body = body.map_err(|e| ApiError::bad(format!("read body: {e}")));
+    Ok(sink.write_all(body, what, ApiError::from).await?.0)
 }
 
 async fn within<F: std::future::Future>(
@@ -612,17 +595,15 @@ async fn put_file(d: Arc<Daemon>, req: Request) -> ApiResult {
         .into());
     }
 
-    let mut body = upload_body(req, d.agent_sandbox.idle_timeout).await?;
+    let body = upload_body(req, d.agent_sandbox.idle_timeout).await?;
     if append && !create_only {
         let file = blocking(&d.root, move |root| root.append(&path, mode)).await?;
-        write_body(file, &mut body, "append").await?;
+        write_body(Sink::InPlace(file), body, "append").await?;
         return Ok(StatusCode::NO_CONTENT.into_response());
     }
     let write_mode = if create_only { WriteMode::CreateOnly } else { WriteMode::Replace };
-    let mut pending = blocking(&d.root, move |root| root.create(&path, mode, write_mode)).await?;
-    let file = pending.file().try_clone().map_err(|e| Error::io("dup", e))?;
-    write_body(file, &mut body, "write").await?;
-    blocking(&d.root, move |_| pending.commit()).await?;
+    let pending = blocking(&d.root, move |root| root.create(&path, mode, write_mode)).await?;
+    write_body(Sink::Replace(pending), body, "write").await?.finish().await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 

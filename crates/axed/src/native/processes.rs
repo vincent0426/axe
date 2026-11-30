@@ -152,7 +152,7 @@ fn output_event(item: Item) -> pb::ProcessEvent {
 /// offset is filled in on the way out, since it can only be read async.
 fn follow(
     process: Arc<Process>,
-    mut reader: axe::output::Reader,
+    reader: axe::output::Reader,
     instance: String,
     follow: bool,
     owner: Option<KillOnDrop>,
@@ -161,20 +161,8 @@ fn follow(
         let _owner = owner;
         let started = describe(&process, &instance).await;
         tx.send(event(pb::process_event::Event::Started(started))).await?;
-        loop {
-            let item = if follow { tx.until(reader.next()).await? } else { reader.try_next() };
-            match item {
-                Some(item) => tx.send(output_event(item)).await?,
-                None => break,
-            }
-        }
-        drop(reader);
-        if !follow && matches!(process.status(), ProcStatus::Running) {
-            return Ok(());
-        }
-        tx.until(process.wait()).await?;
-        let exited = describe(&process, &instance).await;
-        tx.send(event(pb::process_event::Event::Exited(exited))).await
+        let exited = async { event(pb::process_event::Event::Exited(describe(&process, &instance).await)) };
+        exec::replay(&tx, &process, reader, follow, |item| Some(output_event(item)), exited).await
     })
 }
 
