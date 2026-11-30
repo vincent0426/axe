@@ -56,7 +56,7 @@ Two adapters exist: Kubernetes Agent Sandbox (sandboxd) and Agent Substrate's gu
 
 ### One output log per process, addressed by byte offset
 
-Each process has one log holding stdout and stderr interleaved in write order. Every byte has an absolute offset. A client that reconnects passes the offset after the last byte it saw and gets exactly the rest, or a gap event naming the range that was evicted. The log keeps the newest `--retain` bytes (default 1 MiB). Memory grows only with actual output, and pumps read into a per-thread scratch buffer, so an idle process holds no output buffer at all.
+Each process has one log holding stdout and stderr interleaved in write order. Every byte has an absolute offset. A client that reconnects passes the offset after the last byte it saw and gets exactly the rest, or a gap event naming the range that was evicted. The log keeps the newest `--retain` bytes (default 1 MiB). Memory grows only with actual output, and pumps read into a per-thread scratch buffer, so an idle process holds no output buffer at all. Retention bounds memory, not just payload: small writes to one stream join the newest chunk, and a log keeps at most one chunk per 128 bytes of retention, so a process that writes a byte at a time, even alternating stdout and stderr, cannot make its log cost much more than its retention.
 
 A reader is either lossless or lossy. A lossless reader pins the bytes it has not read: when the log is full, the writer waits, the pipe fills, and the process blocks on `write`. That is the backpressure a terminal gives, and attached runs use it so they never drop output. A lossy reader never slows the process and gets gap events instead. With no lossless readers attached, a detached process never blocks on output.
 
