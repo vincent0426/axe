@@ -62,7 +62,7 @@ const MASK: WatchFlags = WatchFlags::CREATE
 const MAX_REPORTED_FAILURES: usize = 16;
 /// Events one batch collects. Past it the watcher stops reading, so a flood
 /// backs up into the kernel queue, which reports its own overflow.
-const MAX_BATCH_EVENTS: usize = 4096;
+pub const MAX_BATCH_EVENTS: usize = 4096;
 /// New directories waiting for their contents to be watched.
 const MAX_QUEUED_SCANS: usize = 4096;
 

@@ -31,7 +31,7 @@ mod resolve;
 mod transfer;
 mod walk;
 
-pub use archive::ExtractLimits;
+pub use archive::{ENTRY_OVERHEAD, ExtractLimits};
 pub use list::ListLimits;
 pub use ops::PendingWrite;
 use ops::{remove_tree, rename_into_place, temp_name};

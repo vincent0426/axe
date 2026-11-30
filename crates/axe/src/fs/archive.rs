@@ -17,7 +17,7 @@ use crate::error::{Error, Result};
 /// the long-name, long-link and PAX records that describe it, which the tar
 /// reader holds in memory whole. Enough for a `PATH_MAX` name and link
 /// target in both GNU and PAX form.
-const ENTRY_OVERHEAD: u64 = 32 << 10;
+pub const ENTRY_OVERHEAD: u64 = 32 << 10;
 const BLOCK: u64 = 512;
 
 /// Limits on one archive: the entry count, and the bytes of entry data. On
