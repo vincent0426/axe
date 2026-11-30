@@ -1,5 +1,7 @@
-//! Byte sizes on the command line: a plain byte count, or a number with a
-//! binary unit (`KiB`, `MiB`, `GiB`; `K`, `M`, `G` are accepted as the same).
+//! Byte sizes as axed and axectl take them on the command line: a plain
+//! byte count, or a number with a binary unit (`KiB`, `MiB`, `GiB`; `K`,
+//! `M`, `G` are accepted as the same). Here because both depend on this
+//! crate.
 
 pub fn parse(s: &str) -> Result<u64, String> {
     let split = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());

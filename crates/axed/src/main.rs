@@ -13,7 +13,6 @@ mod exec;
 mod fileio;
 mod listen;
 mod native;
-mod size;
 mod timefmt;
 mod watching;
 
@@ -29,6 +28,7 @@ use axe_proto::axe::v1::files_server::FilesServer;
 use axe_proto::axe::v1::processes_server::ProcessesServer;
 use axe_proto::axe::v1::system_server::SystemServer;
 use axe_proto::process::v1::process_service_server::ProcessServiceServer;
+use axe_proto::size;
 use axe_proto::watcher::v1::file_watcher_service_server::FileWatcherServiceServer;
 use clap::Parser;
 use tokio::net::TcpListener;

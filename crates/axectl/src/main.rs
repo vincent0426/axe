@@ -1,7 +1,6 @@
 //! axectl: command-line client for axed's native API.
 
 mod connect;
-mod size;
 mod terminal;
 
 use std::io::Write;
@@ -11,6 +10,7 @@ use axe_proto::axe::v1 as pb;
 use axe_proto::axe::v1::files_client::FilesClient;
 use axe_proto::axe::v1::processes_client::ProcessesClient;
 use axe_proto::axe::v1::system_client::SystemClient;
+use axe_proto::size;
 use clap::{Parser, Subcommand};
 use futures::StreamExt;
 use tokio::io::AsyncReadExt;
