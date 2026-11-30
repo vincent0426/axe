@@ -113,7 +113,7 @@ The engine reaps every child of your program from one thread with `wait4(-1)`. I
 | `open_files_soft` | Soft `RLIMIT_NOFILE` only, keeping the inherited hard limit. For a program that raised its own soft limit and wants children to start with the original, as Go's `os/exec` does. Ignored when `open_files` is set. | Same |
 | `timeout` | Kills the tree after this much running time. Time the sandbox spends suspended does not count. `Exit::timed_out` is set. | Same |
 
-A `WorkDir` holds the directory's host path as `Root` resolved it, and the kernel resolves that path again when the process starts. Resolution cannot leave the root, but a path component swapped for a symlink between the two lookups can still redirect the starting directory. This keeps spawns on the cheap `posix_spawn` path; starting by descriptor (`fchdir`) would force a fork for every spawn. The race grants the process nothing it could not do itself with `chdir`.
+A `WorkDir` holds the directory's host path as `Root` resolved it, and the kernel resolves that path again when the process starts. Resolution cannot leave the root, but a path component swapped for a symlink between the two lookups can still redirect the starting directory. The race grants the process nothing it could not do itself with `chdir`.
 
 ## Stream output as it arrives
 

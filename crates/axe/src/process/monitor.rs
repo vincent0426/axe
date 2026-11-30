@@ -11,6 +11,7 @@ use tokio::net::unix::pipe;
 use tokio::sync::watch;
 
 use super::handle::Process;
+use super::pool;
 use super::spawn::{AsyncIo, LaunchConfig};
 use super::{Exit, ProcessId, Status};
 use crate::output::{OutputLog, Stream};
@@ -93,10 +94,12 @@ pub(super) async fn monitor(
     if !stdin_closed {
         process.stdin.lock().await.sink.take();
     }
-    if let Some(cg) = &process.cgroup {
-        cg.remove_if_empty();
-    }
     on_exit(process.id);
+    // Removing a cgroup costs as much as starting a process; keep it off
+    // this worker. An unkept process's cgroup goes when its record does.
+    if keep && process.cgroup.is_some() {
+        tokio::task::spawn_blocking(move || process.cgroup.as_ref().map(crate::cgroup::Cgroup::remove_if_empty));
+    }
 }
 
 /// How long a pump keeps waiting for output once the leader is gone:
@@ -126,33 +129,12 @@ impl Drain {
     }
 }
 
-thread_local! {
-    /// Read buffer shared by every pump on a thread, so an idle process
-    /// holds no buffer at all. Only the bytes read are copied out.
-    static SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
-/// Reads once from a ready descriptor into the scratch buffer. `None` means
-/// end of output.
-fn read_chunk(chunk: usize, read: impl FnOnce(&mut [u8]) -> io::Result<usize>) -> Option<io::Result<bytes::Bytes>> {
-    SCRATCH.with_borrow_mut(|buf| {
-        if buf.len() < chunk {
-            buf.resize(chunk, 0);
-        }
-        match read(&mut buf[..chunk]) {
-            Ok(0) => None,
-            Ok(n) => Some(Ok(bytes::Bytes::copy_from_slice(&buf[..n]))),
-            Err(e) => Some(Err(e)),
-        }
-    })
-}
-
 async fn pump_pipe(rx: pipe::Receiver, stream: Stream, log: Arc<OutputLog>, chunk: usize, mut drain: Drain) {
     loop {
         let Some(Ok(())) = drain.wait(rx.readable()).await else { return };
-        match read_chunk(chunk, |buf| rx.try_read(buf)) {
+        match pool::read(chunk, |buf| rx.try_read(buf)) {
             None => return,
-            Some(Ok(data)) => log.write(stream, data).await,
+            Some(Ok(r)) => log.write_in(stream, r.data, r.alloc).await,
             Some(Err(e)) if e.kind() == io::ErrorKind::WouldBlock => continue,
             Some(Err(_)) => return,
         }
@@ -163,13 +145,13 @@ async fn pump_pty(master: Arc<AsyncFd<OwnedFd>>, log: Arc<OutputLog>, chunk: usi
     loop {
         let Some(Ok(mut guard)) = drain.wait(master.readable()).await else { return };
         let read = guard.try_io(|fd| {
-            match read_chunk(chunk, |buf| rustix::io::read(fd.get_ref().as_fd(), buf).map_err(io::Error::from)) {
+            match pool::read(chunk, |buf| rustix::io::read(fd.get_ref().as_fd(), buf).map_err(io::Error::from)) {
                 None => Ok(None),
                 Some(r) => r.map(Some),
             }
         });
         match read {
-            Ok(Ok(Some(data))) => log.write(Stream::Stdout, data).await,
+            Ok(Ok(Some(r))) => log.write_in(Stream::Stdout, r.data, r.alloc).await,
             // EOF, or EIO once every slave descriptor is closed.
             Ok(Ok(None)) | Ok(Err(_)) => return,
             Err(_would_block) => continue,

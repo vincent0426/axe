@@ -1,10 +1,9 @@
-//! Launching a process: pipes or a PTY, the pre-exec hook, and limits.
+//! Launching a process: pipes or a PTY, the environment, and limits.
 
+use std::ffi::{CString, OsStr, c_char, c_int};
 use std::io;
-use std::os::fd::OwnedFd;
-use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
-use std::process::Stdio as StdStdio;
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime};
@@ -14,6 +13,7 @@ use tokio::io::unix::AsyncFd;
 use tokio::net::unix::pipe;
 use tokio::sync::{Mutex as AsyncMutex, watch};
 
+use super::clone::{self, Child};
 use super::handle::{Process, Stdin, StdinState, kill_group, kill_process};
 use super::monitor::monitor;
 use super::{Command, Limits, ProcessId, Status, Stdio, WinSize};
@@ -44,71 +44,56 @@ pub(crate) fn launch(
     let Some(program) = command.argv.first() else {
         return Err(Error::InvalidArgument("command is required".into()));
     };
+    let exec = Exec::new(&command)?;
     let rlimits = rlimits(&command.limits, cgroup.is_some());
-    let pty = matches!(command.stdio, Stdio::Pty(_));
-    // A pre_exec hook or a user forces std to fork. Without them it can use
-    // posix_spawn (vfork-style), which is several times cheaper per spawn.
-    let forks = pty || cgroup.is_some() || !rlimits.is_empty() || command.user.is_some();
-    let mut cmd = match search_path(program, &command.env, command.cwd.path()) {
-        Some(found) if !forks => {
-            let mut cmd = std::process::Command::new(found?);
-            cmd.arg0(program);
-            cmd
-        }
-        _ => std::process::Command::new(program),
-    };
-    cmd.args(&command.argv[1..]).current_dir(command.cwd.path());
-    if let Some(user) = command.user {
-        cmd.uid(user.uid).gid(user.gid);
-    }
-    for (k, v) in &command.env {
-        cmd.env(k, v);
-    }
 
     let keep = opts.keep;
     let output = OutputLog::new(opts.retain_bytes);
     let reader = opts.attach.map(|delivery| output.reader(Some(0), delivery)).transpose()?;
 
-    let cgroup_procs = cgroup.as_ref().map(|cg| cg.procs_fd()).transpose()?;
-
-    let (io, stdin) = match command.stdio {
+    // The child's ends, open until the child has them.
+    let mut child_fds = Vec::new();
+    let mut keep_fd = |fd: OwnedFd| -> Result<c_int> {
+        let fd = above_stdio(fd)?;
+        let raw = fd.as_raw_fd();
+        child_fds.push(fd);
+        Ok(raw)
+    };
+    let (io, stdin, stdio) = match command.stdio {
         Stdio::Pipes { stdin } => {
             let (out_r, out_w) = pipe_pair()?;
             let (err_r, err_w) = pipe_pair()?;
-            cmd.stdout(StdStdio::from(blocking(out_w)?)).stderr(StdStdio::from(blocking(err_w)?));
-            let stdin_tx = if stdin {
+            let out = keep_fd(blocking(out_w)?)?;
+            let err = keep_fd(blocking(err_w)?)?;
+            let (stdin_tx, input) = if stdin {
                 let (in_r, in_w) = pipe_pair()?;
-                cmd.stdin(StdStdio::from(blocking(in_r)?));
-                Some(in_w)
+                (Some(in_w), keep_fd(blocking(in_r)?)?)
             } else {
-                cmd.stdin(dev_null());
-                None
+                (None, dev_null()?)
             };
-            cmd.process_group(0);
-            (ChildIo::Pipes { stdout: out_r, stderr: err_r }, stdin_tx)
+            (ChildIo::Pipes { stdout: out_r, stderr: err_r }, stdin_tx, [input, out, err])
         }
         Stdio::Pty(size) => {
             let (master, slave) = open_pty(size)?;
-            cmd.stdin(StdStdio::from(slave.try_clone().context(|| "dup pty".into())?))
-                .stdout(StdStdio::from(slave.try_clone().context(|| "dup pty".into())?))
-                .stderr(StdStdio::from(slave));
-            if std::env::var_os("TERM").is_none() && !command.env.iter().any(|(k, _)| k == "TERM") {
-                cmd.env("TERM", "xterm-256color");
-            }
-            (ChildIo::Pty(master), None)
+            let slave = keep_fd(slave)?;
+            (ChildIo::Pty(master), None, [slave; 3])
         }
     };
 
-    if pty || cgroup_procs.is_some() || !rlimits.is_empty() {
-        // SAFETY: the closure only makes async-signal-safe syscalls on values
-        // prepared before fork.
-        unsafe { install_hook(&mut cmd, pty, cgroup_procs, rlimits) };
-    }
-
-    let child = Reaper::global().spawn(&mut cmd).map_err(|e| spawn_error(program, e))?;
+    let child = Child {
+        argv: &exec.argv,
+        envp: &exec.envp,
+        paths: &exec.paths,
+        cwd: &exec.cwd,
+        stdio,
+        pty: matches!(command.stdio, Stdio::Pty(_)),
+        user: command.user,
+        drop_groups: rustix::process::getuid().is_root(),
+        rlimits: &rlimits,
+    };
+    let child = clone::spawn(&child, cgroup.as_ref()).map_err(|e| spawn_error(program, e))?;
     let pid = child.pid;
-    // Closes the cgroup.procs descriptor the hook holds.
-    drop(cmd);
+    drop(child_fds);
     let started_at = SystemTime::now();
 
     let attached = io.into_async().and_then(|(io, pty_master)| {
@@ -159,33 +144,6 @@ pub(crate) fn launch(
     Ok((process, reader))
 }
 
-/// # Safety
-/// Runs in the child between fork and exec; everything it touches must be
-/// async-signal-safe and prepared before fork.
-unsafe fn install_hook(
-    cmd: &mut std::process::Command,
-    pty: bool,
-    cgroup_procs: Option<OwnedFd>,
-    rlimits: Vec<(rustix::process::Resource, rustix::process::Rlimit)>,
-) {
-    // SAFETY: the caller upholds the contract above.
-    unsafe {
-        cmd.pre_exec(move || {
-            if pty {
-                rustix::process::setsid()?;
-                rustix::process::ioctl_tiocsctty(rustix::stdio::stdin())?;
-            }
-            if let Some(fd) = &cgroup_procs {
-                rustix::io::write(fd, b"0")?;
-            }
-            for &(resource, lim) in &rlimits {
-                rustix::process::setrlimit(resource, lim)?;
-            }
-            Ok(())
-        });
-    }
-}
-
 fn spawn_error(program: &str, e: io::Error) -> Error {
     match e.kind() {
         io::ErrorKind::NotFound => Error::NotFound(format!("command or path not found: {program}: {e}")),
@@ -197,25 +155,115 @@ fn spawn_error(program: &str, e: io::Error) -> Error {
     }
 }
 
-fn rlimits(limits: &Limits, cgroup: bool) -> Vec<(rustix::process::Resource, rustix::process::Rlimit)> {
-    use rustix::process::{Resource, Rlimit};
-    let both = |n: u64| Rlimit { current: Some(n), maximum: Some(n) };
+fn rlimits(limits: &Limits, cgroup: bool) -> Vec<(c_int, u64, u64)> {
     let mut out = Vec::new();
     if let Some(n) = limits.open_files {
-        out.push((Resource::Nofile, both(n)));
+        out.push((libc::RLIMIT_NOFILE as c_int, n, n));
     } else if let Some(n) = limits.open_files_soft {
-        let hard = rustix::process::getrlimit(Resource::Nofile).maximum;
-        out.push((Resource::Nofile, Rlimit { current: Some(hard.map_or(n, |h| n.min(h))), maximum: hard }));
+        let hard = rustix::process::getrlimit(rustix::process::Resource::Nofile).maximum.unwrap_or(u64::MAX);
+        out.push((libc::RLIMIT_NOFILE as c_int, n.min(hard), hard));
     }
     if !cgroup {
         if let Some(m) = limits.memory_bytes {
-            out.push((Resource::As, both(m)));
+            out.push((libc::RLIMIT_AS as c_int, m, m));
         }
         if let Some(t) = limits.max_tasks {
-            out.push((Resource::Nproc, both(t as u64)));
+            out.push((libc::RLIMIT_NPROC as c_int, t as u64, t as u64));
         }
     }
     out
+}
+
+/// What the child execs, as the kernel takes it.
+struct Exec {
+    /// Owns what the pointers below point into.
+    _strings: Vec<CString>,
+    argv: Vec<*const c_char>,
+    envp: Vec<*const c_char>,
+    paths: Vec<*const c_char>,
+    cwd: CString,
+}
+
+impl Exec {
+    fn new(command: &Command) -> Result<Exec> {
+        let mut strings = Vec::new();
+        let mut argv = Vec::with_capacity(command.argv.len() + 1);
+        for arg in &command.argv {
+            let arg = cstring(arg.as_bytes())?;
+            argv.push(arg.as_ptr());
+            strings.push(arg);
+        }
+        argv.push(std::ptr::null());
+
+        let pty = matches!(command.stdio, Stdio::Pty(_));
+        let mut envp = Vec::new();
+        for entry in environment(&command.env, pty) {
+            let entry = cstring(entry)?;
+            envp.push(entry.as_ptr());
+            strings.push(entry);
+        }
+        envp.push(std::ptr::null());
+
+        let program = command.argv.first().map_or("", String::as_str);
+        let mut paths = Vec::new();
+        for path in search_path(program, &command.env) {
+            let path = cstring(path)?;
+            paths.push(path.as_ptr());
+            strings.push(path);
+        }
+        let cwd = cstring(command.cwd.path().as_os_str().as_bytes())?;
+        Ok(Exec { _strings: strings, argv, envp, paths, cwd })
+    }
+}
+
+fn cstring(bytes: impl Into<Vec<u8>>) -> Result<CString> {
+    CString::new(bytes).map_err(|_| Error::InvalidArgument("the command contains a NUL byte".into()))
+}
+
+/// The embedding process's environment with `env` applied on top, later
+/// entries winning, and a `TERM` for a terminal that would have none.
+fn environment(env: &[(String, String)], pty: bool) -> Vec<Vec<u8>> {
+    let entry = |k: &OsStr, v: &OsStr| [k.as_bytes(), b"=", v.as_bytes()].concat();
+    let mut out: Vec<Vec<u8>> = std::env::vars_os().map(|(k, v)| entry(&k, &v)).collect();
+    for (k, v) in env {
+        let prefix = [k.as_bytes(), b"="].concat();
+        out.retain(|e| !e.starts_with(&prefix));
+        out.push(entry(k.as_ref(), v.as_ref()));
+    }
+    if pty && !out.iter().any(|e| e.starts_with(b"TERM=")) {
+        out.push(b"TERM=xterm-256color".to_vec());
+    }
+    out
+}
+
+/// Where `execvp` would look for `program`: the program itself if it has a
+/// slash, otherwise each entry of the `PATH` the command sets, or else the
+/// one this process has, with an empty entry meaning the working directory.
+fn search_path(program: &str, env: &[(String, String)]) -> Vec<Vec<u8>> {
+    if program.contains('/') {
+        return vec![program.as_bytes().to_vec()];
+    }
+    let own = std::env::var_os("PATH");
+    let path = match env.iter().rev().find(|(k, _)| k == "PATH") {
+        Some((_, p)) => p.as_bytes(),
+        None => own.as_deref().map_or(b"/usr/local/bin:/bin:/usr/bin".as_slice(), OsStr::as_bytes),
+    };
+    path.split(|&b| b == b':')
+        .map(|dir| match dir {
+            b"" => program.as_bytes().to_vec(),
+            dir => [dir, b"/", program.as_bytes()].concat(),
+        })
+        .collect()
+}
+
+/// Moves a descriptor the child installs as stdio above 2, so installing
+/// one never overwrites another. Only happens when this process runs with
+/// a standard descriptor closed.
+fn above_stdio(fd: OwnedFd) -> Result<OwnedFd> {
+    if fd.as_raw_fd() > 2 {
+        return Ok(fd);
+    }
+    rustix::io::fcntl_dupfd_cloexec(&fd, 3).context(|| "fcntl".into())
 }
 
 enum ChildIo {
@@ -269,46 +317,16 @@ fn blocking(fd: OwnedFd) -> Result<OwnedFd> {
     Ok(fd)
 }
 
-/// Stdin for a process without a stdin pipe: a duplicate of `/dev/null`
-/// opened once, instead of opening it for every spawn.
-fn dev_null() -> StdStdio {
+/// Stdin for a process without a stdin pipe: `/dev/null`, opened once.
+fn dev_null() -> Result<c_int> {
     static NULL: OnceLock<Option<OwnedFd>> = OnceLock::new();
-    let null = NULL
-        .get_or_init(|| rustix::fs::open("/dev/null", OFlags::RDWR | OFlags::CLOEXEC, rustix::fs::Mode::empty()).ok());
-    match null.as_ref().and_then(|fd| fd.try_clone().ok()) {
-        Some(fd) => StdStdio::from(fd),
-        None => StdStdio::null(),
-    }
-}
-
-/// Finds `program` in the `PATH` the command's own environment sets, the
-/// way `execvp` would: the first regular file with execute permission,
-/// with empty and relative entries taken from `cwd`. std forks instead of
-/// using `posix_spawn` when the command sets `PATH` and the program has no
-/// slash; an absolute path keeps `posix_spawn` usable. `None` when there is
-/// nothing to search.
-#[allow(
-    clippy::disallowed_methods,
-    reason = "the same lookup execvp does in the child, with the child's own view of the filesystem"
-)]
-fn search_path(program: &str, env: &[(String, String)], cwd: &Path) -> Option<Result<PathBuf>> {
-    if program.contains('/') {
-        return None;
-    }
-    let (_, path) = env.iter().rev().find(|(k, _)| k == "PATH")?;
-    let mut denied = false;
-    for dir in path.split(':') {
-        let candidate = cwd.join(dir).join(program);
-        if !std::fs::metadata(&candidate).is_ok_and(|m| m.is_file()) {
-            continue;
-        }
-        match rustix::fs::access(&candidate, rustix::fs::Access::EXEC_OK) {
-            Ok(()) => return Some(Ok(candidate)),
-            Err(_) => denied = true,
-        }
-    }
-    let errno = if denied { libc::EACCES } else { libc::ENOENT };
-    Some(Err(spawn_error(program, io::Error::from_raw_os_error(errno))))
+    NULL.get_or_init(|| {
+        let null = rustix::fs::open("/dev/null", OFlags::RDWR | OFlags::CLOEXEC, rustix::fs::Mode::empty()).ok()?;
+        above_stdio(null).ok()
+    })
+    .as_ref()
+    .map(AsRawFd::as_raw_fd)
+    .ok_or_else(|| Error::io("open /dev/null", io::Error::from(io::ErrorKind::NotFound)))
 }
 
 fn open_pty(size: Option<WinSize>) -> Result<(OwnedFd, OwnedFd)> {
@@ -330,55 +348,181 @@ fn open_pty(size: Option<WinSize>) -> Result<(OwnedFd, OwnedFd)> {
 #[cfg(test)]
 #[allow(clippy::disallowed_methods, reason = "tests build their fixtures in temporary directories")]
 mod tests {
+    use std::io::Read;
     use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
 
+    use super::clone::Mode;
     use super::*;
+    use crate::process::{User, WorkDir};
+    use crate::reaper::ExitStatus;
 
-    fn file(path: &Path, mode: u32) {
+    const MODES: [Mode; 3] = [Mode::Clone3, Mode::Clone, Mode::CloneNoPidfd];
+
+    struct Ran {
+        status: ExitStatus,
+        out: String,
+    }
+
+    fn command(argv: &[&str], cwd: &Path) -> Command {
+        Command::new(argv.iter().copied(), WorkDir::new(cwd.to_path_buf()))
+    }
+
+    /// Starts `command` in `mode`, with stdout and stderr on one pipe, and
+    /// waits for it.
+    fn run(mode: Mode, command: &Command, cgroup: Option<&crate::cgroup::Cgroup>) -> io::Result<Ran> {
+        let exec = Exec::new(command).unwrap();
+        let rlimits = rlimits(&command.limits, cgroup.is_some());
+        let (r, w) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).unwrap();
+        let w = above_stdio(w).unwrap();
+        let child = Child {
+            argv: &exec.argv,
+            envp: &exec.envp,
+            paths: &exec.paths,
+            cwd: &exec.cwd,
+            stdio: [dev_null().unwrap(), w.as_raw_fd(), w.as_raw_fd()],
+            pty: false,
+            user: command.user,
+            drop_groups: rustix::process::getuid().is_root(),
+            rlimits: &rlimits,
+        };
+        let spawned = clone::spawn_as(mode, &child, cgroup).map(|(s, _)| s).map_err(|e| match e {
+            clone::Failure::Io(e) => e,
+            clone::Failure::Refused => io::Error::other("refused"),
+        });
+        drop(w);
+        let spawned = spawned?;
+        let mut out = String::new();
+        std::fs::File::from(r).read_to_string(&mut out).unwrap();
+        let status = spawned.exit.blocking_recv().unwrap().status;
+        Ok(Ran { status, out })
+    }
+
+    /// Runs `f` for every mode this kernel allows.
+    fn each_mode(mut f: impl FnMut(Mode)) {
+        for mode in MODES {
+            match run(mode, &command(&["true"], Path::new("/")), None) {
+                Err(e) if e.to_string() == "refused" => eprintln!("{mode:?} refused here"),
+                _ => f(mode),
+            }
+        }
+    }
+
+    fn script(path: &Path, mode: u32, body: &str) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, "#!/bin/sh\n").unwrap();
+        std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
     }
 
-    fn env(path: &str) -> Vec<(String, String)> {
-        vec![("PATH".into(), "/ignored".into()), ("PATH".into(), path.into())]
+    fn with_path(argv: &[&str], cwd: &Path, path: &str) -> Command {
+        let mut c = command(argv, cwd);
+        c.env = vec![("PATH".into(), "/ignored".into()), ("PATH".into(), path.into())];
+        c
     }
 
     #[test]
     fn the_commands_path_is_searched_in_order_for_an_executable_file() {
         let tmp = tempfile::tempdir().unwrap();
         let t = tmp.path();
-        file(&t.join("plain/prog"), 0o644);
+        script(&t.join("plain/prog"), 0o644, "echo plain");
         std::fs::create_dir_all(t.join("dir/prog")).unwrap();
-        file(&t.join("rel/prog"), 0o755);
-        file(&t.join("abs/prog"), 0o755);
-        let path = format!("{0}/missing:{0}/plain:{0}/dir:rel:{0}/abs", t.display());
-        let found = search_path("prog", &env(&path), t).unwrap().unwrap();
-        assert_eq!(found, t.join("rel/prog"), "relative entries resolve against the working directory");
-        let found = search_path("prog", &env(&format!("{}/abs:", t.display())), t).unwrap().unwrap();
-        assert_eq!(found, t.join("abs/prog"));
-        file(&t.join("prog"), 0o755);
-        let found = search_path("prog", &env(":rel"), t).unwrap().unwrap();
-        assert_eq!(found, t.join("prog"), "an empty entry is the working directory");
+        script(&t.join("rel/prog"), 0o755, "echo rel");
+        script(&t.join("abs/prog"), 0o755, "echo abs");
+        script(&t.join("prog"), 0o755, "echo cwd");
+        each_mode(|mode| {
+            let path = format!("{0}/missing:{0}/plain:{0}/dir:rel:{0}/abs", t.display());
+            let ran = run(mode, &with_path(&["prog"], t, &path), None).unwrap();
+            assert_eq!(ran.out, "rel\n", "{mode:?}: relative entries resolve against the working directory");
+            let ran = run(mode, &with_path(&["prog"], t, &format!("{}/abs:", t.display())), None).unwrap();
+            assert_eq!(ran.out, "abs\n", "{mode:?}");
+            let ran = run(mode, &with_path(&["prog"], t, ":rel"), None).unwrap();
+            assert_eq!(ran.out, "cwd\n", "{mode:?}: an empty entry is the working directory");
+        });
     }
 
     #[test]
-    fn a_failed_search_reports_what_a_spawn_would() {
+    fn a_failed_start_reports_why_and_leaves_no_child() {
         let tmp = tempfile::tempdir().unwrap();
         let t = tmp.path();
-        file(&t.join("plain/prog"), 0o644);
-        let missing = search_path("nothing", &env(&t.display().to_string()), t).unwrap();
-        assert!(matches!(missing, Err(Error::NotFound(_))), "{missing:?}");
-        // Even root needs an execute bit.
-        let denied = search_path("prog", &env(&t.join("plain").display().to_string()), t).unwrap();
-        assert!(matches!(denied, Err(Error::PermissionDenied(_))), "{denied:?}");
+        script(&t.join("plain/prog"), 0o644, "");
+        each_mode(|mode| {
+            let errno = |c: &Command| run(mode, c, None).err().and_then(|e| e.raw_os_error());
+            let plain = t.join("plain").display().to_string();
+            assert_eq!(errno(&with_path(&["nothing"], t, &plain)), Some(libc::ENOENT), "{mode:?}");
+            // Even root needs an execute bit.
+            assert_eq!(errno(&with_path(&["prog"], t, &plain)), Some(libc::EACCES), "{mode:?}");
+            assert_eq!(errno(&command(&["/nonexistent/x"], t)), Some(libc::ENOENT), "{mode:?}");
+            let gone = PathBuf::from("/nonexistent");
+            assert_eq!(errno(&command(&["true"], &gone)), Some(libc::ENOENT), "{mode:?}: chdir fails");
+        });
+        assert!(matches!(spawn_error("prog", io::Error::from_raw_os_error(libc::EACCES)), Error::PermissionDenied(_)));
+        assert!(matches!(spawn_error("prog", io::Error::from_raw_os_error(libc::ENOENT)), Error::NotFound(_)));
     }
 
     #[test]
-    fn nothing_is_searched_without_a_path_or_for_a_program_with_a_slash() {
-        let t = Path::new("/");
-        assert!(search_path("sh", &[], t).is_none());
-        assert!(search_path("./sh", &env("/bin"), t).is_none());
-        assert!(search_path("/bin/sh", &env("/bin"), t).is_none());
+    fn the_child_gets_its_environment_directory_group_limits_and_default_signals() {
+        let tmp = tempfile::tempdir().unwrap();
+        let t = tmp.path();
+        let probe = "echo \"$AXE_A $AXE_B\"; pwd; read -r line; echo \"stdin:$line.\"; \
+                     set -- $(cut -d' ' -f5 /proc/$$/stat) $$; [ \"$1\" = \"$2\" ] && echo leader; ulimit -n; \
+                     exec grep -E '^Sig(Blk|Ign)' /proc/self/status";
+        each_mode(|mode| {
+            let mut c = command(&["sh", "-c", probe], t);
+            c.env = vec![("AXE_A".into(), "1".into()), ("AXE_B".into(), "2".into()), ("AXE_A".into(), "3".into())];
+            c.limits.open_files = Some(77);
+            let ran = run(mode, &c, None).unwrap();
+            assert_eq!(ran.status, ExitStatus::Exited(0), "{mode:?}: {}", ran.out);
+            let lines: Vec<_> = ran.out.lines().collect();
+            assert_eq!(&lines[..5], ["3 2", &t.display().to_string(), "stdin:.", "leader", "77"], "{mode:?}");
+            assert_eq!(lines[5], "SigBlk:\t0000000000000000", "{mode:?}: nothing blocked");
+            let ignored = u64::from_str_radix(lines[6].trim_start_matches("SigIgn:\t"), 16).unwrap();
+            assert_eq!(ignored & (1 << (libc::SIGPIPE - 1)), 0, "{mode:?}: SIGPIPE back to its default");
+        });
+    }
+
+    #[test]
+    fn the_child_runs_as_the_requested_user_without_extra_groups() {
+        if !rustix::process::getuid().is_root() {
+            eprintln!("skipping: needs root");
+            return;
+        }
+        each_mode(|mode| {
+            let mut c = command(&["sh", "-c", "id -u; id -G"], Path::new("/"));
+            c.user = Some(User { uid: 65534, gid: 65533 });
+            let ran = run(mode, &c, None).unwrap();
+            assert_eq!(ran.out, "65534\n65533\n", "{mode:?}");
+        });
+    }
+
+    #[test]
+    fn the_child_starts_in_its_cgroup() {
+        let Some(base) = test_cgroup() else { return };
+        let cgroups = crate::cgroup::Cgroups::for_test(&base);
+        each_mode(|mode| {
+            let id = ProcessId::random();
+            let cg = cgroups.create(id, &Limits::default()).unwrap();
+            let ran = run(mode, &command(&["cat", "/proc/self/cgroup"], Path::new("/")), Some(&cg)).unwrap();
+            let name = base.file_name().unwrap().to_str().unwrap();
+            assert!(ran.out.trim_end().ends_with(&format!("/{name}/p{id}")), "{mode:?}: {}", ran.out);
+            cg.destroy();
+        });
+        let _ = std::fs::remove_dir(&base);
+    }
+
+    /// A fresh cgroup under this process's own, or `None` without a
+    /// writable cgroup v2 hierarchy.
+    fn test_cgroup() -> Option<PathBuf> {
+        let own = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+        let rel = own.lines().find_map(|l| l.strip_prefix("0::"))?;
+        let dir = Path::new("/sys/fs/cgroup")
+            .join(rel.trim_start_matches('/'))
+            .join(format!("axe-spawn-test-{}", ProcessId::random()));
+        match std::fs::create_dir(&dir) {
+            Ok(()) => Some(dir),
+            Err(e) => {
+                eprintln!("skipping: no writable cgroup v2 ({e})");
+                None
+            }
+        }
     }
 }
