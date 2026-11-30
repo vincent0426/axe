@@ -46,7 +46,7 @@ What the axed flags do:
 
 - `--listen 'vsock://any:1024?auth=none'` listens on vsock port 1024 from any context id, without a token. The vsock channel is reachable only through the VMM, so the channel is the trust boundary. Passing `--listen` replaces the default TCP gRPC listener.
 - `--agent-sandbox=false` turns off the sandboxd API. Without it, axed also opens the REST API on TCP port 8080.
-- `/dev/pts` is mounted so terminal sessions work, and `/sys/fs/cgroup` so axed can use cgroups.
+- The init mounts `/dev/pts` so terminal sessions work, and `/sys/fs/cgroup` so axed can use cgroups.
 
 ## Boot the VM
 
@@ -104,7 +104,7 @@ After restore, detached processes are still running and their output replays int
 
 ### Call axectl resumed after every restore
 
-Firecracker freezes the guest clocks across the snapshot, so timeouts stay correct without help, but the clocks do not show the gap, so axed does not detect the resume on its own, and the guest's wall clock falls behind. After every restore, report the restore with `System.Configure`:
+Firecracker freezes the guest clocks across the snapshot, so timeouts stay correct without help. But the clocks do not show the gap, so axed does not detect the resume on its own, and the guest's wall clock falls behind. After every restore, report the restore with `System.Configure`:
 
 ```sh
 axectl resumed

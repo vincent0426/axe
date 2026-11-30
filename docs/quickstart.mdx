@@ -56,7 +56,7 @@ You need Docker, `git` and `openssl`.
     axectl run --name build -- sh -c 'for i in $(seq 1 300); do echo step $i; sleep 1; done'
     ```
 
-    You have now disconnected: the client is gone, and the job is still running inside the sandbox.
+    You have now disconnected. The client is gone, and the job is still running inside the sandbox.
   </Step>
 
   <Step title="Check on it">
@@ -110,7 +110,7 @@ You need Docker, `git` and `openssl`.
     axectl wait build; echo $?
     ```
 
-    It prints `143`: a process killed by a signal reports 128 plus the signal number, and SIGTERM is 15. Remove the finished record with `axectl rm build`.
+    It prints `143`. A process killed by a signal reports 128 plus the signal number, and SIGTERM is 15. Remove the finished record with `axectl rm build`.
   </Step>
 
   <Step title="Clean up">

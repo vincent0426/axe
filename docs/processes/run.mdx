@@ -45,7 +45,7 @@ A process either outlives the call that started it or dies with it. Pick the RPC
 </Tabs>
 
 <Note>
-  In the Agent Sandbox API, `process.v1.ProcessService/Start` behaves like `Run` without `detach`: the stream owns the process. `Execute` and `ExecuteWithLimits` behave like `Exec`. The Agent Sandbox API has no detached start. See the [Agent Sandbox API reference](/reference/agent-sandbox-api).
+  In the Agent Sandbox API, `process.v1.ProcessService/Start` behaves like `Run` without `detach`, so the process dies when the stream ends. `Execute` and `ExecuteWithLimits` behave like `Exec`. The Agent Sandbox API has no detached start. See the [Agent Sandbox API reference](/reference/agent-sandbox-api).
 </Note>
 
 ## Refer to a process
@@ -97,7 +97,7 @@ grpcurl -plaintext -d '{"spec": {"command": ["make"]}, "name": "build", "request
   localhost:9090 axe.v1.Processes/Start
 ```
 
-axed remembers a request id for as long as it keeps the process record. Once the record is forgotten (see [finished records](/processes/output#finished-process-records)), the same request id starts a new process. `axectl` does not set request ids.
+axed remembers a request id for as long as it keeps the process record. Once axed forgets the record (see [finished records](/processes/output#finished-process-records)), the same request id starts a new process. `axectl` does not set request ids.
 
 ## Set the environment, directory and user
 
@@ -116,17 +116,17 @@ These fields live in `Spec`, which every start RPC takes.
 axectl run -e MODE=release -w src -- make
 ```
 
-A relative working directory is resolved inside the root, so `-w src` runs in `/workspace/src`. An absolute path under the root, such as `-w /workspace/src`, is accepted as it is. An absolute path outside the root, such as `/` or `/etc`, fails with `PERMISSION_DENIED`, and so does `..` above the root. A directory that does not exist fails with `NOT_FOUND`. See [Path confinement](/files/confinement).
+axed resolves a relative working directory inside the root, so `-w src` runs in `/workspace/src`. An absolute path under the root, such as `-w /workspace/src`, is used as it is. An absolute path outside the root, such as `/` or `/etc`, fails with `PERMISSION_DENIED`, and so does `..` above the root. A directory that does not exist fails with `NOT_FOUND`. See [Path confinement](/files/confinement).
 
-A uid with no `/etc/passwd` entry runs with a gid equal to the uid. An unknown user name fails with `NOT_FOUND`. Switching users needs privilege: axed sets the process's uid and gid, so when axed itself runs unprivileged (as in the default image, user 1000), a `user` that changes either fails with `PERMISSION_DENIED`. To run processes as another user, run axed as root or give it `CAP_SETUID` and `CAP_SETGID`.
+A uid with no `/etc/passwd` entry runs with a gid equal to the uid. An unknown user name fails with `NOT_FOUND`. Switching users needs privilege. axed sets the process's uid and gid, so when axed itself runs unprivileged (as in the default image, user 1000), a `user` that changes either fails with `PERMISSION_DENIED`. To run processes as another user, run axed as root or give it `CAP_SETUID` and `CAP_SETGID`.
 
 <Note>
-  The Agent Sandbox `ProcessConfig` carries `command`, `env_vars` and `cwd`. It has no user, name, labels or request id. Its `cwd` is always taken relative to the root, so `/src` there means `/workspace/src`.
+  The Agent Sandbox `ProcessConfig` carries `command`, `env_vars` and `cwd`. It has no user, name, labels or request id. axed always resolves its `cwd` relative to the root, so `/src` there means `/workspace/src`.
 </Note>
 
 ## Set retention per process
 
-Each process keeps its newest output bytes for replay. `retain_bytes` (`axectl run --retain N`) sets how many. The defaults, the limits and how small values are raised are described in [Retention](/processes/output#retention).
+Each process keeps its newest output bytes for replay. `retain_bytes` (`axectl run --retain N`) sets how many. [Retention](/processes/output#retention) describes the defaults, the limits and how axed raises small values.
 
 ```sh
 axectl run --retain 16MiB --name build -- make    # keep the last 16 MiB

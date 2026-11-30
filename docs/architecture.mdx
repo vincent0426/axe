@@ -24,14 +24,14 @@ The sandbox platform draws the boundary: a container, gVisor, a Firecracker micr
 
 `axed` is a single static binary, usually the sandbox's first process (PID 1). It has three layers.
 
-**Transports.** axed accepts connections on any number of `--listen` endpoints at once: TCP for containers and gVisor, vsock for microVMs without guest networking, a Unix socket for a host supervisor or a bind-mounted socket, and an inherited descriptor (`fd://N`) for socket activation. Every listener serves the same gRPC services and has its own auth policy. The Agent Sandbox REST API is served separately on `--rest-port`.
+**Transports.** axed accepts connections on any number of `--listen` endpoints at once: TCP for containers and gVisor, vsock for microVMs without guest networking, a Unix socket for a host supervisor or a bind-mounted socket, and an inherited descriptor (`fd://N`) for socket activation. Every listener serves the same gRPC services and has its own auth policy. axed serves the Agent Sandbox REST API separately, on `--rest-port`.
 
 **The native API.** `axe.v1` has three services: `Processes`, `Files` and `System`. It is self-contained and imports no other project's types. See the [native API reference](/reference/native-api).
 
-**Adapters.** Thin translations of other projects' protocols onto the engine:
+**Adapters.** Adapters translate other projects' protocols onto the engine:
 
-- The Kubernetes Agent Sandbox adapter serves sandboxd's `process.v1` and `watcher.v1` gRPC services and its REST file API. On by default; `--agent-sandbox=false` turns it off.
-- The Agent Substrate adapter serves `ateenv.v1alpha`, the guest API of `ate-env-guest`. Off by default; `--agent-substrate` turns it on.
+- The Kubernetes Agent Sandbox adapter serves sandboxd's `process.v1` and `watcher.v1` gRPC services and its REST file API. It is on by default, and `--agent-sandbox=false` turns it off.
+- The Agent Substrate adapter serves `ateenv.v1alpha`, the guest API of `ate-env-guest`. It is off by default, and `--agent-substrate` turns it on.
 
 An adapter maps wire formats and error codes. Behavior lives in the engine, so every API sees the same processes, retention and limits.
 
@@ -70,7 +70,7 @@ A sandboxd client takes the same path through the Agent Sandbox adapter instead 
 - **Output is addressed by byte offset.** A reconnecting client asks for exactly what it missed. A lossless reader applies backpressure; a lossy reader never slows the process.
 - **Suspend is detected from the clocks where they show it.** Platforms snapshot without calling into the guest, so AXE watches its clocks. That catches a suspend under gVisor and on VMMs that catch the guest clocks up after a restore. Where the clocks freeze with the guest, as on Firecracker, the platform reports the restore with `System.Configure` (`axectl resumed`). `System.Freeze` quiesces processes before a snapshot on platforms that have a hook for it.
 - **One thread owns `wait`.** Nothing else in the process may wait for children, which is also the main rule when you embed the engine.
-- **Untrusted code cannot take the daemon down.** No reachable panics, bounded buffers and tables everywhere, and inherited descriptors are closed on exec.
+- **Untrusted code cannot take the daemon down.** axed has no reachable panics, every buffer and table is bounded, and axed marks inherited descriptors close-on-exec.
 - **No survival across an axed restart.** When PID 1 exits, the kernel kills the whole PID namespace. Durability means surviving client disconnects and sandbox snapshots.
 
 [Design](/design) explains each decision and the alternatives that lost.

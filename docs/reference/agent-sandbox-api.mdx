@@ -9,7 +9,7 @@ This page documents the Kubernetes Agent Sandbox runtime API as axed serves it: 
 
 The API is on by default. Turn it off with `--agent-sandbox=false`, which closes the REST port and removes the two gRPC services.
 
-| Surface | Where |
+| Interface | Where |
 | --- | --- |
 | REST: `/v1/health`, `/v1/metadata`, `/v1/files` | `--listen-host`:`--rest-port`, default `0.0.0.0:8080`. HTTP/1.1 and cleartext HTTP/2. |
 | gRPC: `process.v1.ProcessService`, `watcher.v1.FileWatcherService` | Every gRPC listener, default `0.0.0.0:9090`, next to [`axe.v1`](/reference/native-api). |
@@ -44,7 +44,7 @@ A gRPC call gets `UNAUTHENTICATED`.
 - **Unknown paths** return `404` with an empty body.
 - **Unsupported methods** return `405` with an `Allow` header and the plain-text body `method not allowed`.
 - **Booleans** in the query accept `1`, `t`, `T`, `TRUE`, `true`, `True` and `0`, `f`, `F`, `FALSE`, `false`, `False`. An empty value or an absent parameter is `false`. Anything else is `400 INVALID_ARGUMENT` with the message `<name> "<value>" must be a boolean`.
-- **Timeouts.** A connection that waits `--http-idle-timeout` (default `60s`) for a request, has writes stuck that long, or stalls an upload that long is closed.
+- **Timeouts.** axed closes a connection that waits `--http-idle-timeout` (default `60s`) for a request, has writes stuck that long, or stalls an upload that long.
 
 ## GET /v1/health
 
@@ -63,7 +63,7 @@ Readiness. Never needs the token. Accepts `GET` and `HEAD`.
 
 ## GET /v1/metadata
 
-Environment variables of the daemon whose names start with `--metadata-env-prefix` (default `SANDBOX_`). Names containing `TOKEN`, `SECRET`, `PASSWORD`, `PASSWD`, `CRED`, `KEY`, `AUTH`, `BEARER`, `PRIVATE` or `CERT`, in any case, are left out. Accepts `GET` and `HEAD`.
+Environment variables of the daemon whose names start with `--metadata-env-prefix` (default `SANDBOX_`). axed leaves out names containing `TOKEN`, `SECRET`, `PASSWORD`, `PASSWD`, `CRED`, `KEY`, `AUTH`, `BEARER`, `PRIVATE` or `CERT`, in any case. Accepts `GET` and `HEAD`.
 
 <ResponseField name="200" type="application/json">
   ```json
@@ -73,7 +73,7 @@ Environment variables of the daemon whose names start with `--metadata-env-prefi
 
 ## `/v1/files/{path}`
 
-`{path}` is everything after `/v1/files/`, percent-decoded. `/v1/files` and `/v1/files/` name the root. A path that is not valid UTF-8 after decoding is `400`. Paths resolve inside `--root-dir`: an absolute path under the root has the root stripped, any other absolute path is taken relative to the root, `.` and `..` are cleaned lexically, and a path that climbs above the root is `403 PERMISSION_DENIED`. Symlinks are followed only while they stay inside the root.
+`{path}` is everything after `/v1/files/`, percent-decoded. `/v1/files` and `/v1/files/` name the root. A path that is not valid UTF-8 after decoding is `400`. Paths resolve inside `--root-dir`. axed strips the root from an absolute path under the root, takes any other absolute path relative to the root, and cleans `.` and `..` lexically. A path that climbs above the root is `403 PERMISSION_DENIED`. axed follows symlinks only while they stay inside the root.
 
 Methods: `GET`, `HEAD`, `PUT`, `DELETE`, `POST`.
 
@@ -108,7 +108,7 @@ GET /v1/files/{path}?type=&stat=&recursive=&max_depth=
 </ParamField>
 
 <ParamField query="max_depth" type="positive integer">
-  With `recursive`, how deep to list: `1` is direct children. Unlimited when absent. Has no effect without `recursive`, but is still validated: zero, negative or non-numeric values are `400`.
+  With `recursive`, how deep to list: `1` is direct children. Unlimited when absent. Has no effect without `recursive`, but axed still validates it. Zero, negative or non-numeric values are `400`.
 </ParamField>
 
 **A file** streams as `200` with `Content-Type: application/octet-stream`, `Content-Length`, `Accept-Ranges: bytes` and `Last-Modified`. Conditional and range requests follow Go's `http.ServeContent`:
@@ -119,12 +119,12 @@ GET /v1/files/{path}?type=&stat=&recursive=&max_depth=
 | `If-Modified-Since` | `304` with an empty body if the file has not changed since the date. |
 | `Range: bytes=a-b`, `a-`, `-n` | `206` with `Content-Range: bytes a-b/size`. |
 | `Range` that cannot be satisfied | `416` with `Content-Range: bytes */size` and the body `invalid range: failed to overlap`. |
-| `Range` with several ranges, or not in `bytes=` units | Ignored: a full `200`. |
+| `Range` with several ranges, or not in `bytes=` units | Ignored. The response is a full `200`. |
 | `If-Range` | The range applies only if the value equals the file's `Last-Modified`. |
 
 `HEAD` returns the same headers without a body.
 
-**A directory** returns `200` with a listing. Without `recursive` it lists direct children. Entries are in lexical order, each directory before its contents. Symlinks show their target's metadata and are never descended into; broken symlinks and ones that point outside the root are left out. A listing that passes 10,000 entries is `400`, whatever its depth, including a listing of direct children; limit the depth or list a subdirectory.
+**A directory** returns `200` with a listing. Without `recursive` it lists direct children. Entries are in lexical order, each directory before its contents. Symlinks show their target's metadata, and the listing never descends into them. It leaves out broken symlinks and ones that point outside the root. A listing that passes 10,000 entries is `400`, whatever its depth, including a listing of direct children. Limit the depth or list a subdirectory.
 
 ```json
 {"path":"/notes","entries":[{"name":"hello.txt","size":5,"type":"file","modified_at":"2026-11-30T00:22:16.4005Z","mode":"0644"}]}
@@ -151,7 +151,7 @@ The body is the file's contents: raw, or the part named `file` of a `multipart/f
 </ParamField>
 
 <ParamField query="mode" type="string">
-  Permission bits as exactly four octal digits starting with `0`, matching `^0[0-7]{3}$`, for example `0600`. Applied exactly, ignoring the umask. Default `0644` for files, `0755` for directories and for `extract`.
+  Permission bits as exactly four octal digits starting with `0`, matching `^0[0-7]{3}$`, for example `0600`. axed applies it exactly and ignores the umask. Default `0644` for files, `0755` for directories and for `extract`.
 </ParamField>
 
 <ParamField query="append" type="boolean">
@@ -163,14 +163,14 @@ The body is the file's contents: raw, or the part named `file` of a `multipart/f
 </ParamField>
 
 <ParamField query="extract" type="tar">
-  Unpack the body, a tar or gzipped tar archive, into the directory at `{path}`, creating it. Entries may not escape the directory, even through symlinks the archive creates. At most 100,000 entries and 1 GiB of file data; the decompressed archive as a whole, counting headers and long-name or PAX records, may be at most 1 GiB plus 8 KiB per allowed entry plus 64 KiB (1,893,007,360 bytes). Setuid and setgid bits are dropped from extracted modes. Cannot be combined with `append`, `type` or `If-None-Match`.
+  Unpack the body, a tar or gzipped tar archive, into the directory at `{path}`, creating it. Entries may not escape the directory, even through symlinks the archive creates. The archive may hold at most 100,000 entries and 1 GiB of file data. The decompressed archive as a whole, counting headers and long-name or PAX records, may be at most 1 GiB plus 8 KiB per allowed entry plus 64 KiB (1,893,007,360 bytes). axed drops setuid and setgid bits from extracted modes. Cannot be combined with `append`, `type` or `If-None-Match`.
 </ParamField>
 
 <ParamField header="If-None-Match" type="*">
   Create only: fail with `412 FAILED_PRECONDITION` (`path already exists`) if anything exists at the path. Only `*` is accepted; any other value is `400`. Not allowed with `type=directory`. With `append`, `append` is ignored and the upload is create-only.
 </ParamField>
 
-A regular upload is written to an unnamed temporary file and linked into place when the body is complete, so readers and watchers never see a partial file and a failed upload leaves nothing. Missing parent directories are created.
+axed writes a regular upload to an unnamed temporary file and links it into place when the body is complete, so readers and watchers never see a partial file and a failed upload leaves nothing. axed creates missing parent directories.
 
 | Status | When |
 | --- | --- |
@@ -195,7 +195,7 @@ DELETE /v1/files/{path}?recursive=
   Delete a directory and its contents. Deleting the root with `recursive` empties it.
 </ParamField>
 
-Deletes a file, a symlink (never its target) or a directory. Parameters are validated before the filesystem is touched.
+Deletes a file, a symlink (never its target) or a directory. axed validates parameters before it touches the filesystem.
 
 | Status | When |
 | --- | --- |
@@ -253,13 +253,13 @@ Process ids in this API are integers (`int32`), not `axe.v1`'s 32-hex-digit stri
 rpc Start(StartRequest) returns (stream StartResponse);
 ```
 
-Runs a command and streams its output. The stream owns the process: if the client cancels or disconnects before the process exits, the process tree is killed. The process is forgotten when it exits, so its id is unknown afterwards.
+Runs a command and streams its output. If the client cancels or disconnects before the process exits, axed kills the process tree. axed forgets the process when it exits, so its id is unknown afterwards.
 
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `config.command` | repeated string | Program and arguments. Required. |
 | `config.env_vars` | map | Added to the daemon's environment. |
-| `config.cwd` | optional string | Working directory inside the root. Unset or empty means the root. As in sandboxd, an absolute path outside the root is taken relative to the root; a path that climbs above the root is `PERMISSION_DENIED`. |
+| `config.cwd` | optional string | Working directory inside the root. Unset or empty means the root. As in sandboxd, axed takes an absolute path outside the root relative to the root; a path that climbs above the root is `PERMISSION_DENIED`. |
 | `pty` | optional PTY | Run on a pseudo-terminal of `cols` by `rows`. Zero keeps the kernel's default size. Without it, the process gets pipes with stdin open. |
 
 `StartResponse` events, in order:
@@ -270,7 +270,7 @@ Runs a command and streams its output. The stream owns the process: if the clien
 | `stdout`, `stderr` | Output chunks, up to `--stream-chunk-size` bytes each. A PTY's output is all `stdout`. |
 | `exit.exit_code` | Last. The exit status, or 128 plus the signal number. |
 
-The reader is lossless: a slow client holds the process back once retention is full.
+The reader is lossless. A slow client holds the process back once retention is full.
 
 ### Execute
 
@@ -278,7 +278,7 @@ The reader is lossless: a slow client holds the process back once retention is f
 rpc Execute(ExecuteRequest) returns (ExecuteResponse);
 ```
 
-Runs a command to completion and returns `exit_code`, `stdout` and `stderr`. The time and byte limits are the deployment defaults (`--execute-default-*`, or the maximums when no default is set). Output is capped at 256 MiB per stream even with no limit configured.
+Runs a command to completion and returns `exit_code`, `stdout` and `stderr`. The time and byte limits are the deployment defaults (`--execute-default-*`, or the maximums when no default is set). axed caps output at 256 MiB per stream even with no limit configured.
 
 | Outcome | Result |
 | --- | --- |
@@ -286,7 +286,7 @@ Runs a command to completion and returns `exit_code`, `stdout` and `stderr`. The
 | Time limit exceeded | `RESOURCE_EXHAUSTED`: `Execute exceeded its execution time limit; ExecuteWithLimits reports structured outcomes` |
 | Output truncated | `RESOURCE_EXHAUSTED`: `Execute output was truncated by deployment policy; ExecuteWithLimits reports retained output` |
 
-The process tree is killed if the call is cancelled.
+axed kills the process tree if the call is cancelled.
 
 ### ExecuteWithLimits
 
@@ -299,14 +299,14 @@ Runs a command with bounded output and reports the outcome instead of failing.
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `config` | ProcessConfig | What to run. |
-| `stdout_limit_bytes` | optional uint64 | Bytes kept from stdout. Unset uses `--execute-default-stdout-limit-bytes`, or `--execute-max-stdout-limit-bytes` when no default is set. Must be positive and at most the maximum when one is set; otherwise `INVALID_ARGUMENT`. Whatever the request or flags say, at most 256 MiB is kept. |
+| `stdout_limit_bytes` | optional uint64 | Bytes kept from stdout. Unset uses `--execute-default-stdout-limit-bytes`, or `--execute-max-stdout-limit-bytes` when no default is set. Must be positive and at most the maximum when one is set; otherwise `INVALID_ARGUMENT`. Whatever the request or flags say, axed keeps at most 256 MiB. |
 | `stderr_limit_bytes` | optional uint64 | The same for stderr. |
 | `time_limit` | Duration | Kill the tree after this much running time. Unset uses `--execute-default-time-limit`, or `--execute-max-time-limit` when no default is set. Must be positive and at most `--execute-max-time-limit` when that is set; otherwise `INVALID_ARGUMENT`. |
 
 | Response field | Type | Meaning |
 | --- | --- | --- |
 | `exit_code` | int32 | The exit status, or 128 plus the signal number. |
-| `stdout`, `stderr` | bytes | A prefix of each stream. The rest is drained and discarded. |
+| `stdout`, `stderr` | bytes | A prefix of each stream. axed drains and discards the rest. |
 | `termination_reason` | enum | `EXECUTE_TERMINATION_REASON_EXITED`, or `EXECUTE_TERMINATION_REASON_TIME_LIMIT_EXCEEDED` when the time limit killed it. |
 | `elapsed_duration` | Duration | Wall time from start to exit. |
 | `stdout_truncated`, `stderr_truncated` | bool | Output past the limit was dropped. |
@@ -354,7 +354,7 @@ Streams changes under a directory.
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `path` | string | Directory to watch, relative to the root. Absolute paths follow the same rules as the REST API. |
-| `recursive` | bool | Include subdirectories. New subdirectories are added as they appear; removed ones are dropped. |
+| `recursive` | bool | Include subdirectories. axed adds new subdirectories as they appear and drops removed ones. |
 
 | Condition | Code |
 | --- | --- |
@@ -374,4 +374,4 @@ Streams changes under a directory.
 | `FILE_EVENT_TYPE_CHMOD` | Permissions or ownership changed. |
 | `FILE_EVENT_TYPE_ERROR` | `error` carries a message. A terminal error, such as the watched directory being removed, is the last event before the stream closes. Others, such as a queue overflow or an unwatchable subdirectory, arrive mid-stream and the watch continues. |
 
-Events are batched in 250 ms windows and delivered in order. Removal of the watched directory is detected from the directory's own inotify events, not by watching its parent. Temporary files from in-progress uploads are not reported. The stream ends when the client disconnects, after a terminal error, or when axed shuts down.
+axed batches events in 250 ms windows and delivers them in order. It detects removal of the watched directory from the directory's own inotify events, not by watching its parent. It does not report temporary files from in-progress uploads. The stream ends when the client disconnects, after a terminal error, or when axed shuts down.

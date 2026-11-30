@@ -22,7 +22,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 libc = "0.2"   # only for signal numbers such as libc::SIGTERM
 ```
 
-The engine runs on Tokio. `axe` enables the Tokio features it needs itself (`rt`, `net`, `io-util`, `sync`, `time`, `macros`). Your program needs a runtime to call it from: `rt-multi-thread` and `macros` give you `#[tokio::main]`. Creating the `Supervisor` needs no runtime, but call `Supervisor::spawn` from inside one, because the runtime drives every process it starts.
+The engine runs on Tokio. `axe` enables the Tokio features it needs itself (`rt`, `net`, `io-util`, `sync`, `time`, `macros`). Your program needs a runtime to call it from. `rt-multi-thread` and `macros` give you `#[tokio::main]`. Creating the `Supervisor` needs no runtime, but call `Supervisor::spawn` from inside one, because the runtime drives every process it starts.
 
 Pin a commit with `rev = "..."` if you want reproducible builds. The crate's minimum Rust version is 1.88 and it uses edition 2024.
 
@@ -31,7 +31,7 @@ Pin a commit with `rev = "..."` if you want reproducible builds. The crate's min
 The engine reaps every child of your program from one thread with `wait4(-1)`. It also marks your program as a child subreaper, so orphaned grandchildren come back to it.
 
 <Warning>
-  Never wait for children yourself. `std::process::Child::wait`, `waitpid` and `tokio::process` race with the engine's reaper: either side can collect an exit the other is waiting for. Start every process through `Supervisor::spawn`.
+  Never wait for children yourself. `std::process::Child::wait`, `waitpid` and `tokio::process` race with the engine's reaper. Either side can collect an exit the other is waiting for. Start every process through `Supervisor::spawn`.
 </Warning>
 
 ## Core types
@@ -310,7 +310,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 Things to know about readers:
 
-- `process.reader(Some(offset), delivery)` starts at `offset`, clamped to the end of the log. `process.reader(None, delivery)` starts at the oldest retained byte. It returns `axe::Result<Reader>`: a process allows at most 64 lossless readers at once (`axe::output::MAX_LOSSLESS_READERS`), and one more fails with `Error::ResourceExhausted`. Lossy readers are not limited.
+- `process.reader(Some(offset), delivery)` starts at `offset`, clamped to the end of the log. `process.reader(None, delivery)` starts at the oldest retained byte. It returns `axe::Result<Reader>`. A process allows at most 64 lossless readers at once (`axe::output::MAX_LOSSLESS_READERS`), and one more fails with `Error::ResourceExhausted`. Lossy readers are not limited.
 - If `offset` was already evicted, the reader first returns `Item::Gap { from, to }` and continues at the oldest retained byte. A lossy reader also gets a gap whenever it falls behind the retained window later.
 - `reader.try_next()` returns what is available now and `None` when caught up. `reader.next().await` waits for more and returns `None` after the process exits and the log is drained.
 - To resume later without replaying, keep the offset after the last byte you read: `chunk.offset + chunk.data.len()` for a chunk, or `to` for a gap. Pass it as `Some(offset)` to a new reader.
@@ -318,7 +318,7 @@ Things to know about readers:
 
 To find a process again, use `supervisor.get(id)`, `supervisor.get_by_name(name)` (the running process with that name, or else the most recently finished kept one), or `supervisor.list()` (oldest first). A `ProcessId` prints as 32 lowercase hex digits and parses back from exactly that with `str::parse`; anything else fails with `Error::InvalidArgument`.
 
-The output log behind `process.output()` is read-only to you: only the engine writes to it or ends it. Use it for `window()` and `is_closed()`, and open readers through `process.reader`.
+The output log behind `process.output()` is read-only to you. Only the engine writes to it or ends it. Use it for `window()` and `is_closed()`, and open readers through `process.reader`.
 
 ### `Exit` fields
 
@@ -358,7 +358,7 @@ Use `signal` with `SIGTERM` or `SIGINT` to ask a process to stop and let it clea
 
 `Root` resolves every path one component at a time against directory descriptors it holds, so neither `..` nor a symlink, even one swapped in mid-request, can lead outside it. Absolute paths under the root have the root stripped. Other absolute paths fail with `Error::PermissionDenied`.
 
-`root.lenient()?` returns a second handle on the same directory that takes an absolute path outside the root as relative to it, so `/etc/passwd` names `etc/passwd` inside the root. That is the Kubernetes Agent Sandbox convention, and axed uses it for that protocol only. Confinement is the same in both modes: `..` and symlinks still cannot leave the root.
+`root.lenient()?` returns a second handle on the same directory that takes an absolute path outside the root as relative to it, so `/etc/passwd` names `etc/passwd` inside the root. That is the Kubernetes Agent Sandbox convention, and axed uses it for that protocol only. Confinement is the same in both modes. `..` and symlinks still cannot leave the root.
 
 ```rust examples/files.rs
 use std::io::{Read, Write};
@@ -506,7 +506,7 @@ open target-doc/doc/axe/index.html
 
 ## Next steps
 
-- [Architecture](/architecture) shows how the engine, the daemon and the adapters fit.
+- [Architecture](/architecture) shows how the engine, the daemon and the adapters fit together.
 - [Output and replay](/processes/output) covers offsets and retention in depth.
 - [File confinement](/files/confinement) explains path resolution.
 - [Errors](/reference/errors) lists every `axe::Error` variant.

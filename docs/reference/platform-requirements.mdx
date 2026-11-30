@@ -14,7 +14,7 @@ AXE builds for Linux only. The `axe` crate refuses to compile for any other targ
 | Feature | Used for | Without it |
 | --- | --- | --- |
 | `waitid(WNOWAIT)`, `wait4` | The single reaper thread | Required |
-| `PR_SET_CHILD_SUBREAPER` | Collecting orphans when not PID 1 | Orphans are reaped by whoever is PID 1 |
+| `PR_SET_CHILD_SUBREAPER` | Collecting orphans when not PID 1 | Whoever is PID 1 reaps orphans |
 | `openat` with `O_PATH`, `O_NOFOLLOW` | Race-free path resolution | Required |
 | `O_TMPFILE` and `linkat` through `/proc/self/fd` | Invisible, crash-safe uploads | Falls back to a named `.axe-tmp-*` file |
 | `pidfd_open`, `pidfd_send_signal` | Signalling a leader without pid-reuse races | Falls back to `kill` |
@@ -49,7 +49,7 @@ With `--cgroups auto` (the default), `axed` uses cgroups only when it owns a wri
 - To be alone in that cgroup, or to be PID 1. It moves itself, and as PID 1 everything else in the cgroup, into an `axed` leaf so the parent can delegate controllers to one child cgroup per process.
 - Write access to the subtree. In Kubernetes that means a writable, delegated cgroup v2 mount in the container.
 
-It enables the `cpu`, `memory` and `pids` controllers that the cgroup offers, one at a time. A controller the kernel refuses is logged, and only limits that need it fail. A kernel without the `cpu` controller, such as a guest kernel built without it, enforces memory limits and refuses CPU limits.
+It enables the `cpu`, `memory` and `pids` controllers that the cgroup offers, one at a time. `axed` logs a controller the kernel refuses, and only limits that need it fail. A kernel without the `cpu` controller, such as a guest kernel built without it, enforces memory limits and refuses CPU limits.
 
 ### Other fallbacks
 

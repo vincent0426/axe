@@ -5,7 +5,7 @@ description: "The engine's error variants, how axed maps them to gRPC status cod
 mode: "wide"
 ---
 
-This page lists every error the engine returns, the gRPC code and REST response each becomes, and the errors the daemon adds on top. The mapping lives in [`crates/axed/src/errors.rs`](https://github.com/vincent0426/axe/blob/main/crates/axed/src/errors.rs); the variants in [`crates/axe/src/error.rs`](https://github.com/vincent0426/axe/blob/main/crates/axe/src/error.rs).
+This page lists every error the engine returns, the gRPC code and REST response each becomes, and the errors the daemon adds on top. The mapping lives in [`crates/axed/src/errors.rs`](https://github.com/vincent0426/axe/blob/main/crates/axed/src/errors.rs), and the variants in [`crates/axe/src/error.rs`](https://github.com/vincent0426/axe/blob/main/crates/axe/src/error.rs).
 
 ## Engine errors
 
@@ -81,7 +81,7 @@ The Agent Sandbox REST API returns errors as JSON with `Content-Type: applicatio
 | Anything else, or no errno | 500 | `INTERNAL` | The error's text |
 
 <Note>
-  gRPC and REST classify each errno the same way, but gRPC has no single code for `CONFLICT`: `EEXIST` is `ALREADY_EXISTS` over gRPC, while `ENOTEMPTY` and `EISDIR` are `FAILED_PRECONDITION`. The fixed messages apply to REST only.
+  gRPC and REST classify each errno the same way, but gRPC has no single code for `CONFLICT`. `EEXIST` is `ALREADY_EXISTS` over gRPC, while `ENOTEMPTY` and `EISDIR` are `FAILED_PRECONDITION`. The fixed messages apply to REST only.
 </Note>
 
 ### Errors the REST layer adds
@@ -110,7 +110,7 @@ These do not come from the engine.
 | `FAILED_PRECONDITION` | `axe.v1` | `Files.Read` on a directory; `Files.Write` commit size mismatch. |
 | `FAILED_PRECONDITION` | `ateenv.v1alpha` | `SignalProcess` on an exited process; `ReadFile` on a directory. |
 | `FAILED_PRECONDITION` | `process.v1` | Any `ResizeTTY` failure: `failed to resize TTY: ...`. |
-| `RESOURCE_EXHAUSTED` | `axe.v1`, `watcher.v1` | 64 watches already running across all APIs. The slot is checked before the path, so this also answers a watch on a path that does not exist. |
+| `RESOURCE_EXHAUSTED` | `axe.v1`, `watcher.v1` | 64 watches already running across all APIs. axed checks the slot before the path, so this also answers a watch on a path that does not exist. |
 | `RESOURCE_EXHAUSTED` | `process.v1` | `Execute` exceeded its time limit, or its output was truncated. |
 | `INTERNAL` | `axe.v1`, `watcher.v1` | A watch failed after it started: `watch failed: ...`. |
 

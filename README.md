@@ -5,7 +5,7 @@
   <img alt="AXE" src="docs/assets/axe-logo-light.png" width="300">
 </picture>
 
-**The Agent Execution Engine: runs processes and files inside agent sandboxes.**
+**The Agent Execution Engine runs processes and moves files inside agent sandboxes.**
 
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
@@ -20,7 +20,7 @@ Every sandbox platform for AI agents needs a component inside the sandbox that r
 AXE is one implementation of that component that any platform can use. It keeps processes running when clients disconnect, replays their output from any point, survives snapshot and restore, and confines file access so untrusted code cannot escape the workspace. It does this in a few megabytes of memory.
 
 > [!NOTE]
-> **Scope:** AXE runs *inside* a sandbox. It does not create, isolate or schedule sandboxes. Containers, gVisor, Firecracker or Kata provide the isolation, and AXE runs in whatever they provide.
+> **Scope.** AXE runs *inside* a sandbox. It does not create, isolate or schedule sandboxes. Containers, gVisor, Firecracker or Kata provide the isolation, and AXE runs in whatever they provide.
 
 ## How it works
 

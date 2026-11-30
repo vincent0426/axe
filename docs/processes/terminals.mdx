@@ -32,7 +32,7 @@ On a terminal:
 
 - stdout and stderr are one stream, reported as stdout.
 - stdin is always open; you do not need `stdin`.
-- `TERM` is set to `xterm-256color` when neither the request nor axed's environment sets it.
+- axed sets `TERM` to `xterm-256color` when neither the request nor axed's environment sets it.
 - `Process.terminal` is `true`.
 
 <Note>
@@ -59,14 +59,14 @@ Name the stdin offset your bytes start at, and a retry after a lost reply cannot
 
 | `offset` compared with bytes accepted | Result |
 | --- | --- |
-| Equal | All bytes are written. |
-| Lower, and the bytes end at or before what was accepted | Nothing is written. The current offset is returned. |
-| Lower, and the bytes run past what was accepted | Only the bytes not yet accepted are written. |
+| Equal | axed writes all bytes. |
+| Lower, and the bytes end at or before what was accepted | axed writes nothing and returns the current offset. |
+| Lower, and the bytes run past what was accepted | axed writes only the bytes not yet accepted. |
 | Higher | Fails with `FAILED_PRECONDITION`, because the write would leave a hole. |
 
 Leave `offset` unset to append without the check. An `offset` so large that adding the data's length overflows fails with `INVALID_ARGUMENT`.
 
-The offset counts every byte the process accepted, even when the write then fails, is cancelled, or is cut short because the process exited. A retry that names its original offset therefore writes only the bytes that did not land.
+The offset counts every byte the process accepted, even when the write then fails, is cancelled, or is cut short because the process exited. A retry that names its original offset therefore writes only the bytes the process did not accept.
 
 A write can block when the process stops reading its input and the pipe or terminal buffer fills. Such a write stays pending until the process reads again or exits; if it exits first, the write ends with `FAILED_PRECONDITION`.
 
@@ -85,7 +85,7 @@ grpcurl -plaintext -d '{"process": {"name": "shell"}, "cols": 200, "rows": 50}' 
   localhost:9090 axe.v1.Processes/Resize
 ```
 
-`axectl` resizes for you when it forwards your input to a terminal process from a terminal: with `attach -i`, `run -a` and `exec`. It sends your size right away and again on every window change. A plain `axectl attach` without `-i` only reads output and does not resize. The Agent Sandbox equivalent is `ResizeTTY`.
+`axectl` resizes for you in `attach -i`, `run -a` and `exec`, when it forwards your input from a terminal to a terminal process. It sends your size right away and again on every window change. A plain `axectl attach` without `-i` only reads output and does not resize. The Agent Sandbox equivalent is `ResizeTTY`.
 
 ## Attach interactively
 
@@ -109,9 +109,9 @@ grpcurl -plaintext -d '{"process": {"name": "shell"}, "cols": 200, "rows": 50}' 
   </Step>
 </Steps>
 
-`axectl` holds a Ctrl-P until the next key arrives: if that key is not Ctrl-Q, both keys go to the process. The detach keys are fixed; `axectl` has no option to change them. They work only when `axectl` forwards your input, in `run -a` and `attach -i`, and only when the process has a terminal. On a process without a terminal, every byte of input is forwarded unchanged, so binary input passes through intact. A plain `axectl attach` reads no input, so stop it with Ctrl-C; the process keeps running. `axectl exec` cannot detach, because its process dies with the client.
+`axectl` holds a Ctrl-P until the next key arrives. If that key is not Ctrl-Q, both keys go to the process. The detach keys are fixed; `axectl` has no option to change them. They work only when `axectl` forwards your input, in `run -a` and `attach -i`, and only when the process has a terminal. On a process without a terminal, every byte of input is forwarded unchanged, so binary input passes through intact. A plain `axectl attach` reads no input, so stop it with Ctrl-C; the process keeps running. `axectl exec` cannot detach, because its process dies with the client.
 
-When local stdin reaches end-of-file, `axectl` ends the process's input: it closes the stdin of a process without a terminal, and writes the end-of-file character (Ctrl-D) to a terminal. This lets you pipe input, including to `axectl exec -t`:
+When local stdin reaches end-of-file, `axectl` ends the process's input. It closes the stdin of a process without a terminal, and writes the end-of-file character (Ctrl-D) to a terminal. This lets you pipe input, including to `axectl exec -t`:
 
 ```sh
 axectl run -i --name upper -- tr a-z A-Z
@@ -126,4 +126,4 @@ Docker uses Ctrl-P Ctrl-Q as its own default detach sequence for `docker run -it
 
 ## Exit codes
 
-`axectl attach` and `axectl run -a` exit with the process's exit code once it exits, 0 when you detach, 130 when interrupted with Ctrl-C outside raw mode, and 125 when `axectl` itself fails. [Signals, exits and limits](/processes/signals) explains how exit codes are formed.
+`axectl attach` and `axectl run -a` exit with the process's exit code once it exits, 0 when you detach, 130 when interrupted with Ctrl-C outside raw mode, and 125 when `axectl` itself fails. [Signals, exits and limits](/processes/signals) explains how axed forms exit codes.

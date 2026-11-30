@@ -17,10 +17,10 @@ Confinement protects the rest of the sandbox from requests, which matters when a
 
 <Steps>
   <Step title="Clean the path">
-    axed cleans the request path lexically first, like Go's `filepath.Clean`: it drops `.` and empty components and folds `a/../b` into `b`. A path that still climbs above the start, such as `../etc`, is refused. Because cleaning happens before symlinks are expanded, `link/..` always means the directory that holds `link`.
+    axed cleans the request path lexically first, like Go's `filepath.Clean`: it drops `.` and empty components and folds `a/../b` into `b`. axed refuses a path that still climbs above the start, such as `../etc`. Because axed cleans the path before it expands symlinks, `link/..` always means the directory that holds `link`.
   </Step>
   <Step title="Strip the root from absolute paths">
-    An absolute path under the root, such as `/workspace/src/main.rs`, is taken relative to the root. See [absolute paths](#absolute-paths) for other absolute paths.
+    axed takes an absolute path under the root, such as `/workspace/src/main.rs`, relative to the root. See [absolute paths](#absolute-paths) for other absolute paths.
   </Step>
   <Step title="Walk one component at a time">
     axed opens each component with `openat(O_PATH | O_NOFOLLOW)` against a directory descriptor it already holds, starting from a descriptor of the root. It never reopens the path by name after checking it, so sandboxed code that swaps a directory for a symlink mid-request cannot redirect the operation.
@@ -62,7 +62,7 @@ Operations treat the last component differently:
 
 REST paths come from the URL, so `/v1/files/etc/passwd` names `etc/passwd` under the root. An absolute `destination` for `:move` or `:copy`, such as `/etc/moved.txt`, lands at `/workspace/etc/moved.txt`. This follows sandboxd's convention.
 
-Watches follow the file rules of their API: the native `Files.Watch` refuses an absolute path outside the root, and the Agent Sandbox `WatchDir` takes it relative to the root, like the REST API.
+Watches follow the file rules of their API. The native `Files.Watch` refuses an absolute path outside the root, and the Agent Sandbox `WatchDir` takes it relative to the root, like the REST API.
 
 ## Depth limit
 

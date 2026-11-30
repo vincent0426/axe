@@ -23,7 +23,7 @@ This page shows how to stream file changes under a directory of the sandbox root
       localhost:9090 axe.v1.Files/Watch
     ```
 
-    The first event is `started`, sent once the watch is armed: changes after it are reported. Then come `change` events with `kind` and `path`, and `error` events.
+    The first event is `started`, sent once the watch is armed. axed reports changes made after it. Then come `change` events with `kind` and `path`, and `error` events.
   </Tab>
 </Tabs>
 
@@ -57,9 +57,9 @@ CREATE w/g.txt
 REMOVE w/g.txt
 ```
 
-Uploads through axed stay invisible until they commit, so a watcher never sees their temporary files. A committed upload is reported as a `CREATE` of its path, also when it replaced an existing file.
+Uploads through axed stay invisible until they commit, so a watcher never sees their temporary files. axed reports a committed upload as a `CREATE` of its path, even when it replaced an existing file.
 
-Events arrive in order, in small batches: the native API gathers events for 50 ms and the Agent Sandbox API for 250 ms after the first one.
+Events arrive in order, in small batches. The native API gathers events for 50 ms and the Agent Sandbox API for 250 ms after the first one.
 
 ## Recursive watches
 
@@ -77,20 +77,20 @@ The watch keeps running for the directories it covers.
 
 ## Overflow and rescan
 
-The kernel queues events for each watch. If a burst fills the queue, events are lost, and you get a non-terminal error:
+The kernel queues events for each watch. If a burst fills the queue, the kernel drops events and you get a non-terminal error:
 
 ```text
 axectl: watch: event queue overflowed; some changes were not reported
 ```
 
-The watch keeps running. Treat this error as a signal to rescan: list the directory (`Files.List`) and compare it with what you knew.
+The watch keeps running. When you get this error, rescan. List the directory (`Files.List`) and compare it with what you knew.
 
 ## When a watch ends
 
 An error event's `terminal` field says whether it ends the watch:
 
-- **Terminal:** the watched directory itself was removed or renamed. This is the last event.
-- **Not terminal:** queue overflow and incomplete recursive coverage. The watch continues.
+- **Terminal.** The watched directory itself was removed or renamed. This is the last event.
+- **Not terminal.** Queue overflow and incomplete recursive coverage. The watch continues.
 
 A watch also ends when the client disconnects or axed shuts down. If reading kernel events fails, the stream ends with an `INTERNAL` status.
 
@@ -102,7 +102,7 @@ axed allows at most 64 concurrent watches, shared by the native API and the Agen
 too many concurrent file watches (limit 64)
 ```
 
-The limit is checked before the watch is set up, so while all 64 slots are taken, even a watch on a path that does not exist fails with `RESOURCE_EXHAUSTED` rather than `NOT_FOUND`. A refused watch never creates an inotify instance.
+axed checks the limit before it sets up the watch, so while all 64 slots are taken, even a watch on a path that does not exist fails with `RESOURCE_EXHAUSTED` rather than `NOT_FOUND`. A refused watch never creates an inotify instance.
 
 Each watch holds its own inotify instance, so a burst in one client's tree cannot overflow another watch's queue. The kernel limits how many inotify instances one user may hold (`fs.inotify.max_user_instances`), and that limit is shared with every other program in the sandbox running as the same user. The cap of 64 bounds how much of that limit axed can take.
 

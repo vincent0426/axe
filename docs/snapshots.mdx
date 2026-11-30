@@ -6,7 +6,7 @@ description: "What survives a sandbox snapshot, how clients reconnect, how axed 
 
 This page explains what happens to axed and its processes when the platform suspends and restores the sandbox, how your client picks up where it left off, and which hooks you can call before and after a snapshot.
 
-axed does not take snapshots. The platform does, usually without telling the guest: gVisor's `runsc checkpoint`, Firecracker and Cloud Hypervisor snapshots, or Agent Substrate's suspend. axed is built to come through them intact.
+axed does not take snapshots. The platform does, usually without telling the guest: gVisor's `runsc checkpoint`, Firecracker and Cloud Hypervisor snapshots, or Agent Substrate's suspend.
 
 ## What survives
 
@@ -18,7 +18,7 @@ A memory snapshot captures the whole sandbox, so everything axed holds comes bac
 - the process table's `instance_id`,
 - the listeners inside the sandbox.
 
-What does not survive is every client connection. Streams such as `Attach`, `Run`, `Watch` and `Files.Write` break, and some platforms (Agent Substrate) cancel them before the snapshot is taken. A replace or create-only upload that had not committed leaves nothing behind. Watches must be started again.
+What does not survive is every client connection. Streams such as `Attach`, `Run`, `Watch` and `Files.Write` break, and some platforms (Agent Substrate) cancel them before the snapshot is taken. A replace or create-only upload that had not committed leaves nothing behind. Clients must start watches again.
 
 <Warning>
   A broken `Run` stream kills its process unless you set `detach`, and a broken `Exec` call kills its process too. Start long-running work with `Start`, or with `Run` and `detach: true`, if it must survive a snapshot.
@@ -31,7 +31,7 @@ What does not survive is every client connection. Streams such as `Attach`, `Run
     While attached, keep the process id and the offset one past the last output byte you received (`Output.offset` plus the length of `data`).
   </Step>
   <Step title="Check the instance">
-    After reconnecting, call `System.Info` and compare its `instance_id` with the one you saw before. If it changed, the sandbox cold-booted: the old processes are gone and their ids return `NOT_FOUND`.
+    After reconnecting, call `System.Info` and compare its `instance_id` with the one you saw before. If it changed, the sandbox cold-booted. The old processes are gone and their ids return `NOT_FOUND`.
   </Step>
   <Step title="Reattach from your offset">
     ```sh
@@ -73,7 +73,7 @@ A scheduler stall longer than 5 seconds looks like a resume too. The cost is one
 
 A process timeout measures the time the sandbox ran: monotonic time minus the frozen time axed detected. When a timer fires, axed samples the clocks again before killing, so a timer woken by a VM resume does not kill on the spot. A process started with a 20 s timeout and suspended for an hour still gets 20 s of running time. See [Signals, exits and limits](/processes/signals#set-a-timeout).
 
-Time spent stopped by `System.Freeze` is not suspended time: the sandbox keeps running, so it counts toward timeouts.
+Time spent stopped by `System.Freeze` is not suspended time. The sandbox keeps running, so it counts toward timeouts.
 
 ## Before a snapshot: Freeze
 
@@ -131,13 +131,13 @@ axectl resumed --no-entropy     # when axed lacks CAP_SYS_ADMIN
 
 <AccordionGroup>
   <Accordion title="gVisor">
-    gVisor's clocks reveal the suspend on their own: boot time includes it and monotonic time does not, so detection is automatic and timers are unaffected. gVisor offers no delegated cgroup, so `Freeze` is not available. After a checkpoint and restore, a detached process keeps running, replay from offset 0 is intact, generation becomes 1 with a gap about as long as the suspension, and a timeout fires after its full running time. See [gVisor](/deploy/gvisor).
+    gVisor's clocks reveal the suspend on their own. Boot time includes it and monotonic time does not, so detection is automatic and timers are unaffected. gVisor offers no delegated cgroup, so `Freeze` is not available. After a checkpoint and restore, a detached process keeps running, replay from offset 0 is intact, generation becomes 1 with a gap about as long as the suspension, and a timeout fires after its full running time. See [gVisor](/deploy/gvisor).
   </Accordion>
   <Accordion title="Firecracker">
-    Firecracker freezes the guest's clocks across a snapshot, so timeouts stay right without help, but the guest's wall clock falls behind and nothing in the clocks reveals the resume. Call `System.Configure` (`axectl resumed`) after every restore: it records the resume, steps the clock and adds entropy. Clients reconnect through the surviving vsock listener. axed manages the guest's cgroup v2 hierarchy there, so `Freeze` is available. See [Firecracker](/deploy/firecracker).
+    Firecracker freezes the guest's clocks across a snapshot, so timeouts stay right without help, but the guest's wall clock falls behind and nothing in the clocks reveals the resume. Call `System.Configure` (`axectl resumed`) after every restore. It records the resume, steps the clock and adds entropy. Clients reconnect through the surviving vsock listener. axed manages the guest's cgroup v2 hierarchy there, so `Freeze` is available. See [Firecracker](/deploy/firecracker).
   </Accordion>
   <Accordion title="Cold boot fallback">
-    Some platforms, Agent Substrate among them, restore from the persisted disk instead of memory when a memory snapshot is not available. That is a cold boot: axed starts fresh with a new `instance_id` and generation 0, and process ids from before return `NOT_FOUND`. Files on the persisted disk remain. Compare `instance_id` on every reconnect to tell the two cases apart. See [Agent Substrate](/deploy/agent-substrate).
+    Some platforms, Agent Substrate among them, restore from the persisted disk instead of memory when a memory snapshot is not available. That is a cold boot. axed starts fresh with a new `instance_id` and generation 0, and process ids from before return `NOT_FOUND`. Files on the persisted disk remain. Compare `instance_id` on every reconnect to tell the two cases apart. See [Agent Substrate](/deploy/agent-substrate).
   </Accordion>
   <Accordion title="Eviction">
     A platform that sends SIGTERM before suspending would normally make axed shut down. Start axed with `--on-sigterm=stay` to keep it running instead; `System.Health` then reports `eviction_pending: true`, and `axectl info` shows `pending` on its `eviction` line. SIGINT always shuts down.

@@ -25,12 +25,12 @@ They share the same core: spawn with argv, env, cwd and an optional PTY; stdout 
 
 ## Scope
 
-AXE is the execution layer, not the sandbox platform. It does not provision, isolate, schedule, orchestrate, snapshot, or route traffic to sandboxes; whatever runs it keeps those jobs. The engine assumes no deployment topology: it can be linked into a host agent, run as a sandbox guest's PID 1, or sit in a sidecar. axed is one way to deploy it, not the boundary of the design.
+AXE is the execution layer, not the sandbox platform. It does not provision, isolate, schedule, orchestrate, snapshot, or route traffic to sandboxes; whatever runs it keeps those jobs. The engine assumes no deployment topology. It can be linked into a host agent, run as a sandbox guest's PID 1, or sit in a sidecar. axed is one way to deploy it, not the boundary of the design.
 
-Four parts, in dependency order:
+AXE has four parts, in dependency order:
 
 - `axe`, the engine. It supervises processes, keeps their output, tracks lifecycle across suspends, confines filesystem access, watches directories and applies limits. It has no network or protocol code and can be embedded directly.
-- `axe.v1`, the native API (`proto/axe/v1`), served by `axed/src/native`. It is self-contained: it imports no other project's types.
+- `axe.v1`, the native API (`proto/axe/v1`), served by `axed/src/native`. It is self-contained and imports no other project's types.
 - Adapters (`axed/src/adapters`), thin translations of other projects' protocols onto the engine. Kubernetes Agent Sandbox and Agent Substrate have one each. An adapter maps wire formats and error codes; semantics live in the engine.
 - `axed` and `axectl`, the daemon and CLI.
 
@@ -43,14 +43,14 @@ AXE deliberately does not build these. They belong to the provider, a higher lay
 - Guest plumbing: network setup, hotplug, mounts, CA bundles, filesystem freeze, memory compaction.
 - Polling watcher APIs. A stream with overflow-and-rescan is cheaper.
 - Unbounded on-disk output spools.
-- Survival across an axed restart, and live binary upgrade. In the common deployment axed is the sandbox's PID 1, and when PID 1 exits the kernel kills the whole PID namespace, so per-process shims would cost memory for a case that cannot occur there. Durability here means surviving client disconnects and sandbox snapshots, the failures that actually happen.
+- Survival across an axed restart, and live binary upgrade. In the common deployment axed is the sandbox's PID 1, and when PID 1 exits the kernel kills the whole PID namespace, so per-process shims would cost memory for a case that cannot occur there. Durability here means surviving client disconnects and sandbox snapshots, the failures that happen in practice.
 - TLS. axed expects pod isolation, NetworkPolicy, a mesh, vsock or a Unix socket in front of it, and offers bearer-token auth per listener.
 
 ## Decisions
 
 ### The engine is the product; protocols are adapters
 
-The engine defines the semantics, `axe.v1` is self-contained, and sandboxd's protocol is an adapter that can be switched off (`--agent-sandbox=false`). A native API built on sandboxd's message types would have made Kubernetes Agent Sandbox an architectural dependency. Its semantics, such as a `Start` stream owning its process, are adapter behavior: native `Run` offers the same lifetime explicitly (`detach: false`), and native `Start` is detached.
+The engine defines the semantics, `axe.v1` is self-contained, and sandboxd's protocol is an adapter that can be switched off (`--agent-sandbox=false`). A native API built on sandboxd's message types would have made Kubernetes Agent Sandbox an architectural dependency. Its semantics, such as a `Start` stream owning its process, are adapter behavior. Native `Run` offers the same lifetime explicitly (`detach: false`), and native `Start` is detached.
 
 Two adapters exist: Kubernetes Agent Sandbox (sandboxd) and Agent Substrate's guest API (`ateenv.v1alpha`). The second needed nothing from the engine but per-stream offsets on output chunks, which confirms the engine is protocol-neutral rather than shaped around sandboxd.
 
@@ -58,7 +58,7 @@ Two adapters exist: Kubernetes Agent Sandbox (sandboxd) and Agent Substrate's gu
 
 Each process has one log holding stdout and stderr interleaved in write order. Every byte has an absolute offset. A client that reconnects passes the offset after the last byte it saw and gets exactly the rest, or a gap event naming the range that was evicted. The log keeps the newest `--retain` bytes (default 1 MiB). Memory grows only with actual output, and pumps read into a per-thread scratch buffer, so an idle process holds no output buffer at all.
 
-A reader is either lossless or lossy. A lossless reader pins the bytes it has not read: when the log is full, the writer waits, the pipe fills, and the process blocks on `write`. That is the backpressure a terminal gives, and attached runs use it so they never drop output. A lossy reader never slows the process and gets gap events instead. With no lossless readers attached, a detached process never blocks on output.
+A reader is either lossless or lossy. A lossless reader pins the bytes it has not read. When the log is full, the writer waits, the pipe fills, and the process blocks on `write`. That is the backpressure a terminal gives, and attached runs use it so they never drop output. A lossy reader never slows the process and gets gap events instead. With no lossless readers attached, a detached process never blocks on output.
 
 Every process reserves its retention from a global budget (`--output-budget`) and a slot from a process cap until it is forgotten. A new process evicts the oldest finished records to fit and is refused when running processes fill the budget, so output memory is bounded however many processes clients start.
 
@@ -66,9 +66,9 @@ The alternative was a bounded channel per subscriber. It would duplicate every b
 
 ### Identities never collide, and retries are safe
 
-A process id is 128 random bits, never reused. The Agent Sandbox adapter addresses processes by small integers instead, because its protocol does. An optional name is unique among running processes and, after a process exits, still refers to the most recent one with that name. An optional request id makes `Start` idempotent: repeating it returns the first process. Stdin writes can name the offset they start at, so a retried write is acknowledged rather than repeated. These matter because the transport resets on every VM snapshot, and a retried call must not start a second process or repeat input.
+A process id is 128 random bits, never reused. The Agent Sandbox adapter addresses processes by small integers instead, because its protocol does. An optional name is unique among running processes and, after a process exits, still refers to the most recent one with that name. An optional request id makes `Start` idempotent. Repeating it returns the first process. Stdin writes can name the offset they start at, so a retried write is acknowledged rather than repeated. These matter because the transport resets on every VM snapshot, and a retried call must not start a second process or repeat input.
 
-Ids belong to one daemon instance. `instance_id` (also random) names the in-memory process table: it survives memory snapshots, because the processes do, and changes on a cold boot, including a platform's fallback from a memory snapshot to a disk-only restore. A client can always tell a process from before a cold boot from a new one.
+Ids belong to one daemon instance. `instance_id` (also random) names the in-memory process table. It survives memory snapshots, because the processes do, and changes on a cold boot, including a platform's fallback from a memory snapshot to a disk-only restore. A client can always tell a process from before a cold boot from a new one.
 
 ### Suspend and restore are detected, not announced
 
@@ -86,7 +86,7 @@ Spawning skips `pre_exec` hooks unless a PTY, cgroup or rlimit needs one. With a
 
 `axe::fs::Root` walks each request path with `openat(O_PATH | O_NOFOLLOW)` against directory descriptors it already holds and expands symlinks itself. Absolute symlinks that point inside the root are followed, so trees made by ordinary tools work. Resolution can never leave the root, and nothing is reopened by name after the check, so a symlink swap cannot redirect an operation. `openat2(RESOLVE_BENEATH)` was the other candidate. It needs Linux 5.6 and rejects every absolute symlink, which would break `/workspace/a -> /workspace/b` links that sandboxd accepts.
 
-Uploads go to an `O_TMPFILE` in the target directory and are linked into place on commit. A reader never sees a half-written file, and a create-only write is a single `linkat` that fails with `EEXIST` if someone else won. The native `Files.Write` stream commits only on an explicit final message. A client that vanishes mid-upload can surface on the server as a clean end of stream, and proxies can do the same, so a clean close alone must not commit.
+Uploads go to an `O_TMPFILE` in the target directory and are linked into place on commit. A reader never sees a half-written file, and a create-only write is a single `linkat` that fails with `EEXIST` if someone else won. The native `Files.Write` stream commits only on an explicit final message. A client that vanishes mid-upload can look like a clean end of stream to the server, and proxies can do the same, so a clean close alone must not commit.
 
 ### Transports are listeners, not code paths
 
@@ -94,7 +94,7 @@ Containers and gVisor reach their guest daemon over TCP. Kata and Firecracker gu
 
 ### Cgroups when delegated, process groups otherwise
 
-With a writable cgroup v2 subtree, axed moves itself into an `axed` leaf, enables the `cpu`, `memory` and `pids` controllers, and gives every process its own cgroup. That buys a kill that reaches every descendant (`cgroup.kill`), memory, CPU and task limits for the whole tree, OOM detection, freezing, and accounting that includes reparented grandchildren. Memory limits also set `memory.swap.max=0`; without it the kernel swaps past `memory.max` instead of enforcing it. Without delegation, AXE kills the process group plus every descendant it can find through `/proc`, and maps limits to rlimits. CPU limits and freezing need cgroups and are refused otherwise. axed refuses to take over a cgroup shared with other processes unless it is PID 1.
+With a writable cgroup v2 subtree, axed moves itself into an `axed` leaf, enables the `cpu`, `memory` and `pids` controllers, and gives every process its own cgroup. That gives a kill that reaches every descendant (`cgroup.kill`), memory, CPU and task limits for the whole tree, OOM detection, freezing, and accounting that includes reparented grandchildren. Memory limits also set `memory.swap.max=0`; without it the kernel swaps past `memory.max` instead of enforcing it. Without delegation, AXE kills the process group plus every descendant it can find through `/proc`, and maps limits to rlimits. CPU limits and freezing need cgroups and are refused otherwise. axed refuses to take over a cgroup shared with other processes unless it is PID 1.
 
 ### Untrusted code cannot take the daemon down
 
@@ -103,7 +103,7 @@ axed often runs as PID 1 next to code it must assume is hostile, and its release
 - **No reachable panics.** File times before 1970 or after 9999 are reported, not unwrapped. Directory walks (list, copy, recursive remove, recursive watches, process descendants) use explicit stacks, so a tree thousands of levels deep cannot overflow the stack, and path resolution refuses paths more than 256 directories deep, because it holds a descriptor per level.
 - **No blocking on swapped files.** Copies open sources non-blocking and recheck the type after opening, so a file swapped for a FIFO is refused, not read forever. Watches are added through the descriptor resolution produced, never by reopening a path.
 - **Nothing leaks into children.** At startup axed marks every inherited descriptor close-on-exec, so a supervised process cannot accept on an `fd://` listener or read anything else axed was handed.
-- **Clients cannot exhaust descriptors.** Half the descriptor limit is set aside for client connections and split evenly among the listeners and the REST port, so clients of one listener cannot lock out another; excess connections wait in the kernel backlog. A gRPC connection must deliver the HTTP/2 preface and its first frame within 10 seconds, counted in bytes so trickling does not help, and HTTP/2 keepalive covers it after that. REST runs on hyper's header-read timeout, set by `--http-idle-timeout`, which starts each time a connection waits for a request: it closes idle keep-alive connections and trickled headers but never a request being processed. Writes stuck that long and uploads stalled that long also close the connection. Concurrent watches share one limit across protocols.
+- **Clients cannot exhaust descriptors.** Half the descriptor limit is set aside for client connections and split evenly among the listeners and the REST port, so clients of one listener cannot lock out another; excess connections wait in the kernel backlog. A gRPC connection must deliver the HTTP/2 preface and its first frame within 10 seconds, counted in bytes so trickling does not help, and HTTP/2 keepalive covers it after that. REST runs on hyper's header-read timeout, set by `--http-idle-timeout`, which starts each time a connection waits for a request. The timeout closes idle keep-alive connections and trickled headers but never a request being processed. Writes stuck that long and uploads stalled that long also close the connection. Concurrent watches share one limit across protocols.
 - **Buffered output is bounded twice.** Retained output draws from `--output-budget`; unary `Exec`, `Execute` and `ExecuteWithLimits` responses, which must be buffered whole, draw from a second budget of the same size. When output does not fit, `Exec` and `ExecuteWithLimits` keep a prefix and report truncation instead of waiting, and the plain Agent Sandbox `Execute`, which has no truncation fields, fails with `RESOURCE_EXHAUSTED`.
 - **Exits clean up everything.** When a process that is not kept exits, whatever it left running dies with its cgroup (or process group), and the cgroup is removed. Cgroup removal happens on the blocking pool after the registry lock is released, so cleanup never stalls spawning.
 

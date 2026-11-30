@@ -10,7 +10,7 @@ This page covers running axed in an ordinary Linux container (runc, crun) or dir
 axed is designed to be the container's first process, and needs no init such as tini.
 
 - **As PID 1**, axed reaps every orphan in the PID namespace, and can take over the container's cgroup.
-- **Under another init or on a host**, axed registers itself as a child subreaper, so orphaned grandchildren of the processes it starts still come back to it. Orphans from elsewhere are reaped by whoever is PID 1.
+- **Under another init or on a host**, axed registers itself as a child subreaper, so orphaned grandchildren of the processes it starts still come back to it. Whoever is PID 1 reaps orphans from elsewhere.
 
 `axectl info` shows which applies:
 
@@ -25,7 +25,7 @@ SIGTERM and SIGINT shut axed down. To keep running on SIGTERM, for platforms tha
 
 ## Cgroups
 
-With a writable, delegated cgroup v2 subtree, axed gives every process its own cgroup. That buys:
+With a writable, delegated cgroup v2 subtree, axed gives every process its own cgroup. That gives:
 
 - a kill that reaches every descendant (`cgroup.kill`),
 - memory, CPU and task limits for the whole process tree,
@@ -94,7 +94,7 @@ axectl run --timeout 10m --memory 512MiB --cpus 0.5 -- make -j8
 | `--memory` (bytes, or `KiB`, `MiB`, `GiB`) | `memory.max` for the tree, swap off, `oom-killed` on breach | `RLIMIT_AS` per process |
 | `--cpus` (CPUs, such as `0.5`) | `cpu.max` for the tree | Refused |
 
-Daemon-wide limits are set on axed's command line:
+Set daemon-wide limits on axed's command line:
 
 | Flag | Default | Bounds |
 | --- | --- | --- |
@@ -104,6 +104,6 @@ Daemon-wide limits are set on axed's command line:
 | `--max-processes` | `1024` | Processes tracked at once, running or finished |
 | `--max-finished` | `256` | Finished processes kept for reattach |
 
-Client connections are capped at half the descriptor limit (`ulimit -n`), clamped between 16 and 65,536, and the cap is split evenly among the listeners and the REST port. See the [axed reference](/reference/axed) for every flag.
+axed caps client connections at half the descriptor limit (`ulimit -n`), clamped between 16 and 65,536, and splits the cap evenly among the listeners and the REST port. See the [axed reference](/reference/axed) for every flag.
 
 Set the container's own CPU and memory limits too. They bound axed and everything it runs together.

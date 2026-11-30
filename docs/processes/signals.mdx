@@ -51,9 +51,9 @@ A signal reaches only the process group. Descendants that left the group, or tha
 - you remove a running process with `Processes.Remove` and `kill: true` (`axectl rm -f`),
 - the stream of an attached `Run` (without `detach`) or an `Exec` call ends before the process exits.
 
-With a cgroup, the kill uses `cgroup.kill` and reaches every descendant. Without one, axed kills the process group and every descendant it can find through `/proc`; if the process you started has already exited, only what is left in its process group is killed.
+With a cgroup, the kill uses `cgroup.kill` and reaches every descendant. Without one, axed kills the process group and every descendant it can find through `/proc`. If the process you started has already exited, axed kills only what is left in its process group.
 
-When the process you started exits on its own, anything it left running in its group or cgroup keeps running while axed keeps its record. With a cgroup, axed kills those leftovers when it forgets the record. Without one, they keep running after the record is forgotten, because once the leader has exited axed cannot safely tell its group from an unrelated one; run with cgroups, or stop the process before it exits, if leftovers matter. Processes started with `Exec`, or through the Agent Sandbox API, are not kept, so their leftovers are killed as soon as they exit.
+When the process you started exits on its own, anything it left running in its group or cgroup keeps running while axed keeps its record. With a cgroup, axed kills those leftovers when it forgets the record. Without one, they keep running after axed forgets the record, because once the leader has exited axed cannot safely tell its group from an unrelated one. If leftovers matter, run with cgroups or stop the process before it exits. axed does not keep processes started with `Exec` or through the Agent Sandbox API, so it kills their leftovers as soon as they exit.
 
 ## Wait for an exit
 
@@ -111,7 +111,7 @@ The `Exit` message says how the process ended:
 
 | Field | `axectl` | With a cgroup | Without a cgroup |
 | --- | --- | --- | --- |
-| `memory_bytes` | `--memory SIZE` (bytes, or `KiB`, `MiB`, `GiB`) | `memory.max` for the whole tree, with swap disabled. Exceeding it OOM-kills the tree and sets `oom_killed`. | `RLIMIT_AS` on each process. Allocations past it fail inside the program; nothing is reported as `oom_killed`. |
+| `memory_bytes` | `--memory SIZE` (bytes, or `KiB`, `MiB`, `GiB`) | `memory.max` for the whole tree, with swap disabled. Exceeding it OOM-kills the tree and sets `oom_killed`. | `RLIMIT_AS` on each process. Allocations past it fail inside the program, and axed does not set `oom_killed`. |
 | `cpu_millis` | `--cpus CPUS` (a CPU count such as `1.5`, sent as 1500) | `cpu.max`; 1000 is one CPU. | Refused with `FAILED_PRECONDITION`. |
 | `max_tasks` | none | `pids.max` for the whole tree. | `RLIMIT_NPROC`, which the kernel counts per user, not per tree. |
 | `open_files` | none | `RLIMIT_NOFILE` on each process. | `RLIMIT_NOFILE` on each process. |
@@ -134,7 +134,7 @@ axectl exec --memory 30000000 -- dd if=/dev/zero of=/dev/null bs=100M count=1
 ```
 
 <Warning>
-  A cgroup needs kernel support for each controller. On a guest kernel built without the `cpu` controller, CPU limits are refused even though axed has a cgroup. See [Platform requirements](/reference/platform-requirements).
+  A cgroup needs kernel support for each controller. On a guest kernel built without the `cpu` controller, axed refuses CPU limits even though it has a cgroup. See [Platform requirements](/reference/platform-requirements).
 </Warning>
 
 The Agent Sandbox API has no resource limits; the platform sets them for the whole sandbox.

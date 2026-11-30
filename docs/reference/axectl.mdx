@@ -56,7 +56,7 @@ A name made of 32 hex digits is always read as an id. Names are unique among run
 | `125` | `axectl` failed: it could not connect, the daemon returned an error, or an argument was invalid. The message goes to stderr, prefixed with `axectl:`. |
 | `2` | The command line did not parse. |
 
-Exit codes outside 0 to 255 are clamped to that range. `125`, `130` and `143` are ambiguous: a process can exit with any of them itself, `130` is also a process killed by `SIGINT`, and `143` a process killed by `SIGTERM`.
+`axectl` clamps exit codes outside 0 to 255 to that range. `125`, `130` and `143` are ambiguous. A process can exit with any of them itself, `130` also means a process killed by `SIGINT`, and `143` a process killed by `SIGTERM`.
 
 ## Process options
 
@@ -124,9 +124,9 @@ Uses `Processes.Start`, then `Processes.Attach` with `-a`.
 
 ### exec
 
-Run a process attached to this terminal and exit with its exit code. The process is killed if `axectl` disconnects or exits. Stdin is forwarded; local end-of-file ends the process's input. On a pipe that closes its stdin; on a terminal axed writes the terminal's end-of-file character (Ctrl-D), so input piped to `exec -t` ends as well. Ctrl-P Ctrl-Q does not detach.
+Run a process attached to this terminal and exit with its exit code. axed kills the process if `axectl` disconnects or exits. `axectl` forwards stdin, and local end-of-file ends the process's input. For a pipe, that closes the process's stdin. On a terminal, axed writes the terminal's end-of-file character (Ctrl-D), so input piped to `exec -t` ends as well. Ctrl-P Ctrl-Q does not detach.
 
-With `-t` and a local terminal, `axectl` switches to raw mode: keys, Ctrl-C included, go to the process, and window size changes are forwarded. Without raw mode, Ctrl-C makes `axectl` exit with `130`, which kills the process.
+With `-t` and a local terminal, `axectl` switches to raw mode. Keys, Ctrl-C included, go to the process, and `axectl` forwards window size changes. Without raw mode, Ctrl-C makes `axectl` exit with `130`, which kills the process.
 
 ```sh
 axectl exec [PROCESS OPTIONS] [--] COMMAND [ARGS]...
@@ -136,7 +136,7 @@ Uses `Processes.Run` without `detach`.
 
 ### attach
 
-Replay a process's retained output, then follow it until it exits. Exits with the process's exit code. Without `-i`, stdin is not read, so Ctrl-P Ctrl-Q does not detach: Ctrl-C stops following and `axectl` exits with `130`, and the process keeps running.
+Replay a process's retained output, then follow it until it exits. Exits with the process's exit code. Without `-i`, `axectl` does not read stdin, so Ctrl-P Ctrl-Q does not detach. Ctrl-C stops following, `axectl` exits with `130`, and the process keeps running.
 
 ```sh
 axectl attach [--from OFFSET] [--lossy] [-i] PROCESS
@@ -147,11 +147,11 @@ axectl attach [--from OFFSET] [--lossy] [-i] PROCESS
 </ParamField>
 
 <ParamField path="--lossy" type="flag">
-  Never slow the process down. Output evicted before `axectl` reads it is skipped and reported on stderr as `axectl: N bytes of output were dropped`. By default a slow reader holds the process back.
+  Never slow the process down. `axectl` skips output evicted before it reads it and reports it on stderr as `axectl: N bytes of output were dropped`. By default a slow reader holds the process back.
 </ParamField>
 
 <ParamField path="-i, --interactive" type="flag">
-  Forward stdin. On a terminal process, Ctrl-P Ctrl-Q detaches. On a terminal process with a local terminal, `axectl` switches to raw mode: keys, Ctrl-C included, go to the remote process, and window size changes are forwarded. Otherwise Ctrl-C stops following and `axectl` exits with `130`; the process keeps running.
+  Forward stdin. On a terminal process, Ctrl-P Ctrl-Q detaches. On a terminal process with a local terminal, `axectl` switches to raw mode. Keys, Ctrl-C included, go to the remote process, and `axectl` forwards window size changes. Otherwise Ctrl-C stops following and `axectl` exits with `130`; the process keeps running.
 </ParamField>
 
 ### logs
@@ -170,7 +170,7 @@ axectl logs [-f] [--from OFFSET] PROCESS
   Start at this byte offset of the output instead of the oldest retained byte. The `OUTPUT` column of `ps` shows how many bytes a process has written.
 </ParamField>
 
-`logs` reads lossily: it never slows the process, and reports skipped bytes on stderr.
+`logs` reads lossily. It never slows the process and reports skipped bytes on stderr.
 
 ### ps
 
@@ -193,7 +193,7 @@ Columns:
 | `PID` | The leader's pid, or `-` once it has been reaped. |
 | `STATE` | `running`, `exited`, `timed-out` (killed by `--timeout`) or `oom-killed`. |
 | `EXIT` | The exit code, or `-` while running. |
-| `OUTPUT` | Offset one past the newest output byte: total bytes written. |
+| `OUTPUT` | Offset one past the newest output byte, which is the total bytes written. |
 | `COMMAND` | The command and arguments. |
 
 ### kill
@@ -208,7 +208,7 @@ axectl kill [-s SIGNAL] PROCESS
   A signal number, or one of `HUP`, `INT`, `QUIT`, `KILL`, `USR1`, `USR2`, `TERM`, `STOP`, `CONT`, `WINCH`. Names are case-insensitive and may start with `SIG`. Other signals work by number.
 </ParamField>
 
-Signalling a process whose leader has already exited succeeds and does nothing, even while its output is still being collected.
+Signalling a process whose leader has already exited succeeds and does nothing, even while axed is still collecting its output.
 
 ### wait
 
@@ -264,7 +264,7 @@ axectl freeze [--thaw]
 
 ### resumed
 
-After restoring a snapshot, send axed this machine's wall time and 64 bytes of fresh entropy, and record a resume. Prints the new generation and how far the clock was stepped. Run it from the host side, where the clock is right.
+After restoring a snapshot, send axed this machine's wall time and 64 bytes of fresh entropy, and record a resume. Prints the new generation and how far axed stepped the clock. Run it from the host side, where the clock is right.
 
 ```sh
 axectl resumed [--no-entropy]
@@ -302,7 +302,7 @@ axectl info
 
 ## Detaching
 
-`run -a` and `attach -i` detach on Ctrl-P followed by Ctrl-Q, and exit with `0`. The process keeps running. Ctrl-P followed by any other key sends both keys. Detaching applies only when the process has a terminal (`-t`); on a process without one, every input byte is forwarded unchanged, so binary input passes through intact. Docker also claims Ctrl-P Ctrl-Q, so when you run `axectl` with `docker run -it`, pass `--detach-keys` to give Docker another sequence.
+`run -a` and `attach -i` detach on Ctrl-P followed by Ctrl-Q, and exit with `0`. The process keeps running. Ctrl-P followed by any other key sends both keys. Detaching applies only when the process has a terminal (`-t`). On a process without one, `axectl` forwards every input byte unchanged, so binary input passes through intact. Docker also claims Ctrl-P Ctrl-Q, so when you run `axectl` with `docker run -it`, pass `--detach-keys` to give Docker another sequence.
 
 ## Examples
 

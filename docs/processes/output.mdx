@@ -37,11 +37,11 @@ To continue after a disconnect, pass the offset one past the last byte you saw. 
       localhost:9090 axe.v1.Processes/Attach
     ```
 
-    Leave `from_offset` unset to replay from `output_start`. An offset past `output_end` is treated as `output_end`.
+    Leave `from_offset` unset to replay from `output_start`. axed treats an offset past `output_end` as `output_end`.
   </Tab>
 </Tabs>
 
-`Attach` first sends a `started` event that describes the process, then the output. With `no_follow`, it stops after the retained output: it sends `exited` if the process has finished, and ends without it if the process is still running.
+`Attach` first sends a `started` event that describes the process, then the output. With `no_follow`, it stops after the retained output. It sends `exited` if the process has finished, and ends without it if the process is still running.
 
 If you ask for bytes that were already evicted, you get a `gap` event with `from_offset` and `to_offset` naming the missing range, and the replay continues at the oldest retained byte. `axectl` prints this as `axectl: N bytes of output were dropped` on stderr.
 
@@ -69,7 +69,7 @@ Every reader is one of two kinds. You choose with `lossy` on `AttachRequest`.
 
 Each process allows at most 64 lossless readers at once. They include lossless `Attach` streams, `Run` streams (also those that repeat a `request_id`), and following `StreamProcessOutput` streams of the Agent Substrate API. One more fails with `RESOURCE_EXHAUSTED` until a lossless reader closes. Lossy readers are not limited.
 
-With no lossless reader attached, the log is a ring: a detached process never blocks on output, and the oldest bytes are evicted as new ones arrive.
+With no lossless reader attached, the log is a ring. A detached process never blocks on output, and axed evicts the oldest bytes as new ones arrive.
 
 <Warning>
   A lossless reader that stops reading without closing its stream holds the process back. Use a lossy reader for dashboards and log tailing that must never slow the process.
@@ -85,7 +85,7 @@ Retention is how many of the newest bytes each log keeps.
 | `axed --max-retain` | `64MiB` | Most a start request may ask for. |
 | `StartRequest.retain_bytes`, `axectl run --retain` | `0` (daemon default) | Retention for this process. |
 
-Retention is never below the largest single read from a process, `axed --stream-chunk-size` (default 64 KiB), so smaller values, including `--retain` and `--max-retain`, are raised to it. A `retain_bytes` above `--max-retain` fails with `INVALID_ARGUMENT`. Memory grows only with output actually written: an idle process holds no output buffer. `axectl info` and `System.Info` report `default_retain_bytes` and `max_retain_bytes`.
+Retention is never below the largest single read from a process, `axed --stream-chunk-size` (default 64 KiB), so axed raises smaller values to it, including `--retain` and `--max-retain`. A `retain_bytes` above `--max-retain` fails with `INVALID_ARGUMENT`. Memory grows only with output the process writes. An idle process holds no output buffer. `axectl info` and `System.Info` report `default_retain_bytes` and `max_retain_bytes`.
 
 ## The global output budget
 
@@ -100,15 +100,15 @@ axectl: resource exhausted: running processes hold the whole budget (3 processes
 To fit more concurrent processes, lower their retention or raise `--output-budget`. The budget is never smaller than `--max-retain`.
 
 <Note>
-  `Exec` and the Agent Sandbox `Execute` and `ExecuteWithLimits` buffer their whole output in the response, under two limits. Each stream keeps at most the limit the call asks for, and never more than 256 MiB. All calls running at once also share a second budget, the same size as `--output-budget`. When output does not fit either limit, `Exec` and `ExecuteWithLimits` keep a prefix of each stream and set `stdout_truncated` or `stderr_truncated` instead of waiting. The plain Agent Sandbox `Execute` has no truncation fields: it fails with `RESOURCE_EXHAUSTED` when its output is truncated or when its time limit kills the process.
+  `Exec` and the Agent Sandbox `Execute` and `ExecuteWithLimits` buffer their whole output in the response, under two limits. Each stream keeps at most the limit the call asks for, and never more than 256 MiB. All calls running at once also share a second budget, the same size as `--output-budget`. When output does not fit either limit, `Exec` and `ExecuteWithLimits` keep a prefix of each stream and set `stdout_truncated` or `stderr_truncated` instead of waiting. The plain Agent Sandbox `Execute` has no truncation fields. It fails with `RESOURCE_EXHAUSTED` when its output is truncated or when its time limit kills the process.
 </Note>
 
 ## Finished process records
 
 When a process started with `Start` or `Run` exits, axed keeps its record, so you can still read its output and exit status and reattach by id or name. Records leave in three ways:
 
-- More than `--max-finished` (default `256`) records are finished: the oldest is forgotten.
-- A new start needs budget or a slot: the oldest finished records are forgotten first.
+- When more than `--max-finished` (default `256`) records are finished, axed forgets the oldest.
+- When a new start needs budget or a slot, axed forgets the oldest finished records first.
 - You remove it with `Processes.Remove` (`axectl rm`). Removing a running process fails with `FAILED_PRECONDITION` unless you set `kill` (`axectl rm -f`).
 
 ```sh
@@ -116,7 +116,7 @@ axectl rm build
 axectl rm -f build     # kill it first if it is still running
 ```
 
-Once a record is forgotten, its id returns `NOT_FOUND`, and its name resolves to an older kept process with that name, if there is one. Processes started with `Exec`, and processes started through the Agent Sandbox API, are not kept: their records vanish as soon as they exit.
+Once a record is forgotten, its id returns `NOT_FOUND`, and its name resolves to an older kept process with that name, if there is one. axed does not keep processes started with `Exec` or through the Agent Sandbox API. Their records vanish as soon as they exit.
 
 ## Agent Sandbox API
 

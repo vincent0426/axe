@@ -17,7 +17,7 @@ This page documents the Agent Substrate guest data plane, `ateenv.v1alpha`, as a
 axed --agent-substrate --listen 'unix:///run/ateenv.sock?auth=none' --on-sigterm stay
 ```
 
-The services use the same auth as every other gRPC service: with a token configured, send `authorization: Bearer <token>` or `x-sandboxd-token: <token>` metadata, or serve them on a non-TCP listener with `?auth=none`.
+The services use the same auth as every other gRPC service. With a token configured, send `authorization: Bearer <token>` or `x-sandboxd-token: <token>` metadata, or serve them on a non-TCP listener with `?auth=none`.
 
 ## What is supported
 
@@ -39,7 +39,7 @@ The services use the same auth as every other gRPC service: with a token configu
 | Policy in `ate-env-guest` | In axed |
 | --- | --- |
 | A cap on concurrently running processes | No separate cap. `--max-processes` bounds processes tracked, running or finished, and a start fails with `RESOURCE_EXHAUSTED` beyond it. |
-| A cap on spooled log size | Output is retained in a ring of `--retain` bytes per process (default 1 MiB). Older bytes are evicted, not capped. |
+| A cap on spooled log size | axed keeps output in a ring of `--retain` bytes per process (default 1 MiB). Older bytes are evicted, not capped. |
 | A default timeout for processes started without one | No default. A process without `timeout` runs until it exits or is signalled. |
 
 ## Process ids
@@ -87,9 +87,9 @@ Streams stdout and stderr.
 | Field | Meaning in axed |
 | --- | --- |
 | `stdout_offset`, `stderr_offset` | Byte offsets within each stream. Bytes before them are not delivered. Negative values mean `0`. |
-| `follow` | Keep streaming until the process exits, then send a final `exit` message with the finished `Process`. Without it, the output retained so far is sent, followed by `exit` only if the process has already exited. |
+| `follow` | Keep streaming until the process exits, then send a final `exit` message with the finished `Process`. Without it, axed sends the output retained so far, followed by `exit` only if the process has already exited. |
 
-Messages carry `stdout` or `stderr` chunks of up to `--stream-chunk-size` bytes, then `exit`. Output that was evicted before the stream reached it is skipped without notice; the protocol has no gap message. A following stream holds the process back if the client reads slower than the process writes and retention is full. A process allows at most 64 such lossless readers at once, across all APIs; one more fails with `RESOURCE_EXHAUSTED`.
+Messages carry `stdout` or `stderr` chunks of up to `--stream-chunk-size` bytes, then `exit`. axed skips output evicted before the stream reached it without notice, because the protocol has no gap message. A following stream holds the process back if the client reads slower than the process writes and retention is full. A process allows at most 64 such lossless readers at once, across all APIs; one more fails with `RESOURCE_EXHAUSTED`.
 
 To wait for a process, follow with offsets past the end of both streams. The stream ends with `exit` and no output.
 
@@ -109,7 +109,7 @@ The response's `bytes_written` is the total bytes written by this call. Writing 
 Delivers `signal` to the process group and returns the process state right after.
 
 - `SIGNAL_UNSPECIFIED` (0) or a negative number fails with `INVALID_ARGUMENT` (`signal is required`).
-- Any positive signal number is delivered, including ones the enum does not list.
+- axed delivers any positive signal number, including ones the enum does not list.
 - A process that has exited fails with `FAILED_PRECONDITION`.
 
 ## FileSystemService
@@ -123,22 +123,22 @@ Streams the file in chunks of up to 64 KiB.
 | Field | Meaning |
 | --- | --- |
 | `path` | The file. A directory fails with `FAILED_PRECONDITION`. |
-| `mode` | When nonzero and the file does not exist, it is created empty with these permission bits (and missing parent directories), and the stream ends without chunks. When zero, a missing file fails with `NOT_FOUND`. Existing files are never modified. |
+| `mode` | When nonzero and the file does not exist, axed creates it empty with these permission bits, along with missing parent directories, and the stream ends without chunks. When zero, a missing file fails with `NOT_FOUND`. axed never modifies existing files. |
 
 ### WriteFile
 
-A client stream. `path`, `mode` and `seek_offset` are read from the first message only. Every message may carry a `chunk`.
+A client stream. axed reads `path`, `mode` and `seek_offset` from the first message only. Every message may carry a `chunk`.
 
 | Field | Meaning |
 | --- | --- |
-| `path` | The file. Required. Missing parent directories are created. |
+| `path` | The file. Required. axed creates missing parent directories. |
 | `mode` | Permission bits. `0` means `0644`. With `seek_offset` `0` they apply to the replacement file, even when a file already existed. With a positive offset they apply only when the file is created. |
-| `seek_offset` | `0` replaces the file: data goes to an unnamed temporary file that is linked into place when the stream ends cleanly, so readers never see it half written and a failed stream leaves the old file untouched. A positive offset edits the file in place, creating it if absent: writing starts at the offset, a shorter file is extended with zero bytes, and bytes after the written range stay. Negative fails with `INVALID_ARGUMENT`. |
+| `seek_offset` | `0` replaces the file. Data goes to an unnamed temporary file that axed links into place when the stream ends cleanly, so readers never see it half written and a failed stream leaves the old file untouched. A positive offset edits the file in place, creating it if absent. Writing starts at the offset, axed extends a shorter file with zero bytes, and bytes after the written range stay. Negative fails with `INVALID_ARGUMENT`. |
 
 The response's `bytes_written` is the total across all chunks. A stream with no messages fails with `INVALID_ARGUMENT`.
 
 ## Health and eviction
 
-`ate-env-guest`'s `GET /readyz` is not served. Point the template's wakeup probe at `GET /v1/health` on `--rest-port`, which never needs a token and returns `503` while shutting down.
+axed does not serve `ate-env-guest`'s `GET /readyz`. Point the template's wakeup probe at `GET /v1/health` on `--rest-port`, which never needs a token and returns `503` while shutting down.
 
-With `--on-sigterm stay`, axed keeps running on `SIGTERM` and reports `eviction_pending: true` through [`System.Health`](/reference/native-api#health), so the actor can be suspended instead of stopped.
+With `--on-sigterm stay`, axed keeps running on `SIGTERM` and reports `eviction_pending: true` through [`System.Health`](/reference/native-api#health), so the platform can suspend the actor instead of stopping it.

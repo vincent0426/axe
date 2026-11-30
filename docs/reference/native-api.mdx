@@ -23,13 +23,13 @@ grpcurl -plaintext -H "authorization: Bearer $TOKEN" \
 
 ## Concepts
 
-**Process ids** are opaque 32-hex-digit strings. They are never reused and belong to one daemon instance: after a cold boot the instance id changes and old ids are unknown.
+**Process ids** are opaque 32-hex-digit strings. They are never reused and belong to one daemon instance. After a cold boot the instance id changes and old ids are unknown.
 
-**Output** from stdout and stderr goes into one log per process, addressed by byte offset. Offsets start at 0 and never reset, so interleaving survives replay. The log keeps the most recent `retain_bytes`. `Process.output_start` is the oldest retained offset and `output_end` is one past the newest.
+**Output** from stdout and stderr goes into one log per process, addressed by byte offset. Offsets start at 0 and never reset, so replay keeps stdout and stderr interleaved. The log keeps the most recent `retain_bytes`. `Process.output_start` is the oldest retained offset and `output_end` is one past the newest.
 
-**Readers** are lossless by default: when a reader has not read output and keeping it would exceed retention, the process is held back until it reads. A lossy reader never slows the process and gets `Gap` events for evicted bytes.
+**Readers** are lossless by default. When a reader has not read output and keeping it would exceed retention, axed holds the process back until the reader reads. A lossy reader never slows the process and gets `Gap` events for evicted bytes.
 
-**Lifetime.** Processes from `Start`, `Run` and the Agent Substrate API are kept after exit for reattach, until removed, until `--max-finished` newer ones have finished, or until the output budget needs the space. Processes from `Exec` are forgotten when they exit.
+**Lifetime.** axed keeps processes from `Start`, `Run` and the Agent Substrate API after exit for reattach, until they are removed, until `--max-finished` newer ones have finished, or until the output budget needs the space. axed forgets processes from `Exec` when they exit.
 
 **Paths** in `Files` are relative to the daemon's root. Absolute paths under the root are accepted; absolute paths outside it fail with `PERMISSION_DENIED`, as does any path that climbs above the root with `..`. Resolution never leaves the root, even through symlinks. See [File confinement](/files/confinement).
 
@@ -54,10 +54,10 @@ What to run.
 
 | Field | Type | Meaning |
 | --- | --- | --- |
-| `command` | repeated string | Program and arguments. Required; empty fails with `INVALID_ARGUMENT`. The program is looked up on `PATH`. |
+| `command` | repeated string | Program and arguments. Required; empty fails with `INVALID_ARGUMENT`. axed looks up the program on `PATH`. |
 | `env` | map | Added to the daemon's environment. |
 | `cwd` | string | Working directory inside the root. Empty means the root. Relative paths and absolute paths under the root are accepted; an absolute path outside the root, or a path that climbs above it, fails with `PERMISSION_DENIED`, as in `Files`. Missing: `NOT_FOUND`. Not a directory: `INVALID_ARGUMENT`. |
-| `terminal` | Terminal | Run on a pseudo-terminal of `cols` by `rows` instead of pipes. A zero `cols` or `rows` keeps the kernel's default size. Output is reported as stdout. `TERM` is set to `xterm-256color` unless `env` or the daemon's environment sets it. |
+| `terminal` | Terminal | Run on a pseudo-terminal of `cols` by `rows` instead of pipes. A zero `cols` or `rows` keeps the kernel's default size. axed reports output as stdout and sets `TERM` to `xterm-256color` unless `env` or the daemon's environment sets it. |
 | `stdin` | bool | Keep stdin open for `WriteInput`. Without it stdin is `/dev/null`. Terminals always have input. |
 | `limits` | Limits | Resource limits. |
 | `user` | string | A name from `/etc/passwd`, a uid, or `uid:gid`. A uid not in `/etc/passwd` runs with gid equal to the uid. An unknown name fails with `NOT_FOUND`. A `uid:gid` form that is not two numbers, such as `a:b`, fails with `INVALID_ARGUMENT`. Empty runs as the daemon's user. |
@@ -145,11 +145,11 @@ Starts a process and streams its events in one call: `started`, then `output`, t
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `start` | StartRequest | As for `Start`. |
-| `detach` | bool | Keep the process running if the stream ends before it exits. Without it, the process tree is killed when the client cancels or disconnects. |
+| `detach` | bool | Keep the process running if the stream ends before it exits. Without it, axed kills the process tree when the client cancels or disconnects. |
 
-The process is kept after exit like one from `Start`. A slow client holds the process back once retention is full.
+axed keeps the process after exit like one from `Start`. A slow client holds the process back once retention is full.
 
-Repeating a `request_id` returns the existing process and replays its output from offset 0. If output before the oldest retained byte was already evicted, that stream starts with a `gap`. Without `detach`, the repeated stream also owns the process: the tree is killed if that stream ends before the process exits.
+Repeating a `request_id` returns the existing process and replays its output from offset 0. If output before the oldest retained byte was already evicted, that stream starts with a `gap`. Without `detach`, the repeated stream also controls the process's lifetime. axed kills the tree if that stream ends before the process exits.
 
 ### Exec
 
@@ -157,7 +157,7 @@ Repeating a `request_id` returns the existing process and replays its output fro
 rpc Exec(ExecRequest) returns (ExecResponse);
 ```
 
-Runs a command to completion and returns its output. The process tree is killed if the call is cancelled. The process is forgotten when it exits.
+Runs a command to completion and returns its output. axed kills the process tree if the call is cancelled, and forgets the process when it exits.
 
 | Field | Type | Meaning |
 | --- | --- | --- |
@@ -172,7 +172,7 @@ Runs a command to completion and returns its output. The process tree is killed 
 | `stdout_truncated`, `stderr_truncated` | bool | Output past the limit was dropped. |
 | `elapsed` | Duration | Wall time from start to exit. |
 
-All concurrent unary executions share a buffer budget the size of `--output-budget`. When it is exhausted, further output is dropped and marked truncated instead of waiting.
+All concurrent unary executions share a buffer budget the size of `--output-budget`. When it is exhausted, axed drops further output and marks it truncated instead of waiting.
 
 ### Attach
 
@@ -237,7 +237,7 @@ Writes to stdin. The response's `offset` is the total stdin bytes accepted so fa
 | --- | --- | --- |
 | `process` | ProcessRef | The process. |
 | `data` | bytes | Bytes to write. May be empty. |
-| `offset` | optional uint64 | The stdin offset `data` starts at. Makes retries safe: bytes already accepted are acknowledged without being written again, and only the new tail is written. An offset past what was accepted fails with `FAILED_PRECONDITION`. Unset appends. |
+| `offset` | optional uint64 | The stdin offset `data` starts at. Makes retries safe. axed acknowledges bytes already accepted without writing them again, and writes only the new tail. An offset past what was accepted fails with `FAILED_PRECONDITION`. Unset appends. |
 | `eof` | bool | Close stdin after writing. On a terminal, sends end-of-file (`0x04`, Ctrl-D) instead. |
 
 Fails with `FAILED_PRECONDITION` when the process has no stdin (started without `stdin`), or its stdin was already closed. Writing to a process that has exited fails the same way. So does a write that is still blocked when the process exits, because the process stopped reading its input. An `offset` that overflows when the length of `data` is added fails with `INVALID_ARGUMENT`. Bytes the process accepted count toward the offset even when the write then fails or is cancelled.
@@ -270,9 +270,9 @@ Delivers any signal number to the process group, or to the leader alone.
 | --- | --- | --- |
 | `process` | ProcessRef | The process. |
 | `signal` | int32 | Signal number. Must be positive; an invalid number fails with `INVALID_ARGUMENT`. |
-| `leader_only` | bool | Signal only the leader, through its pidfd when the kernel supports it. By default the whole process group is signalled; if the group is gone, the leader is. |
+| `leader_only` | bool | Signal only the leader, through its pidfd when the kernel supports it. By default axed signals the whole process group, or the leader if the group is gone. |
 
-Signalling a process whose leader has exited succeeds and does nothing, even while its output is still being collected. A kernel refusal fails with `PERMISSION_DENIED`.
+Signalling a process whose leader has exited succeeds and does nothing, even while axed is still collecting its output. A kernel refusal fails with `PERMISSION_DENIED`.
 
 ### Resize
 
@@ -280,7 +280,7 @@ Signalling a process whose leader has exited succeeds and does nothing, even whi
 rpc Resize(ResizeRequest) returns (ResizeResponse);
 ```
 
-Sets the terminal size to `cols` by `rows`. Values above 65535 are clamped. Fails with `FAILED_PRECONDITION` when the process has exited or has no terminal.
+Sets the terminal size to `cols` by `rows`. axed clamps values above 65535. Fails with `FAILED_PRECONDITION` when the process has exited or has no terminal.
 
 ### Remove
 
@@ -328,7 +328,7 @@ Streams the entries of a directory in lexical order, each directory before its c
 | `path` | string | The directory. |
 | `depth` | uint32 | `1` lists direct children; `0` means unlimited. |
 
-Symlinks are reported with their target's metadata and never descended into. Broken symlinks and symlinks that point outside the root are left out. A listing of any depth, direct children included, fails with `INVALID_ARGUMENT` once it passes 100,000 entries. The whole listing is read before the first entry is sent.
+axed reports symlinks with their target's metadata and never descends into them. It leaves out broken symlinks and symlinks that point outside the root. A listing of any depth, direct children included, fails with `INVALID_ARGUMENT` once it passes 100,000 entries. axed reads the whole listing before it sends the first entry.
 
 ### MakeDir
 
@@ -363,7 +363,7 @@ Move or copy a file, symlink or directory tree. Symlinks are transferred as link
 
 An existing destination without `overwrite`, or a directory destination with it, fails with `ALREADY_EXISTS`. A source and destination that are the same path, or a directory moved or copied into itself, fail with `INVALID_ARGUMENT`.
 
-A copy keeps permission bits except setuid and setgid, which are dropped.
+A copy keeps permission bits but drops setuid and setgid.
 
 ### Remove
 
@@ -406,13 +406,13 @@ Writes a file from a stream of `WriteChunk` messages: one `header`, any number o
 
 | Message | Field | Meaning |
 | --- | --- | --- |
-| `header` | `path` | The file. Missing parent directories are created. |
+| `header` | `path` | The file. axed creates missing parent directories. |
 | | `mode` | Permission bits, applied exactly. `0` means `0644`. |
 | | `write_mode` | `WRITE_MODE_REPLACE` (default): atomically replace whatever is there. `WRITE_MODE_CREATE_ONLY`: fail with `FAILED_PRECONDITION` if the path exists. `WRITE_MODE_APPEND`: append, creating the file if needed. Any other value fails with `INVALID_ARGUMENT`. |
 | `data` | | Bytes to write. |
 | `commit` | `size` | Optional. When set, the commit fails with `FAILED_PRECONDITION` unless exactly this many bytes arrived. |
 
-In `REPLACE` and `CREATE_ONLY` mode the data goes to an unnamed temporary file that appears at `path` only on commit. A stream that ends without a commit, for any reason (cancelled, disconnected, failed), leaves nothing behind and fails with `ABORTED`. `APPEND` writes in place as data arrives and is not atomic: bytes written before a failure stay, and a stream that ends without a commit still fails with `ABORTED`.
+In `REPLACE` and `CREATE_ONLY` mode the data goes to an unnamed temporary file that appears at `path` only on commit. A stream that ends without a commit, for any reason (cancelled, disconnected, failed), leaves nothing behind and fails with `ABORTED`. `APPEND` writes in place as data arrives and is not atomic. Bytes written before a failure stay, and a stream that ends without a commit still fails with `ABORTED`.
 
 Errors:
 
@@ -438,19 +438,19 @@ Streams changes under a directory.
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `path` | string | The directory. A missing path fails with `NOT_FOUND`, a non-directory with `INVALID_ARGUMENT`. |
-| `recursive` | bool | Include subdirectories. New subdirectories are added as they appear. |
+| `recursive` | bool | Include subdirectories. axed adds new subdirectories as they appear. |
 
 `WatchEvent` is one of:
 
 | Event | Fields | Meaning |
 | --- | --- | --- |
-| `started` | | The first event, sent once the watch is armed. Changes after it are reported. |
+| `started` | | The first event, sent once the watch is armed. axed reports changes made after it. |
 | `change` | `kind`, `path` | `CHANGE_KIND_CREATE`, `WRITE`, `REMOVE`, `RENAME` or `CHMOD`. `path` is relative to the root. `RENAME` is reported on the old path; the new path arrives as `CREATE` when it lands inside the watched tree. |
 | `error` | `message`, `terminal` | A terminal error, such as the watched directory being removed, is the last event. Others, such as a kernel queue overflow after which you should rescan, leave the watch running. |
 
-Events are gathered in 50 ms batches and delivered in order. Temporary files from in-progress uploads are not reported; a committed upload shows up as a `CREATE` of its path. The stream ends when the client cancels or the daemon shuts down.
+axed gathers events in 50 ms batches and delivers them in order. It does not report temporary files from in-progress uploads, and a committed upload shows up as a `CREATE` of its path. The stream ends when the client cancels or the daemon shuts down.
 
-At most 64 watches run at once across all APIs. Beyond that, `Watch` fails with `RESOURCE_EXHAUSTED`. The limit is checked before the path, so with every slot taken even a watch on a missing path gets `RESOURCE_EXHAUSTED`. A failure of the underlying watch ends the stream with `INTERNAL`.
+At most 64 watches run at once across all APIs. Beyond that, `Watch` fails with `RESOURCE_EXHAUSTED`. axed checks the limit before the path, so with every slot taken even a watch on a missing path gets `RESOURCE_EXHAUSTED`. A failure of the underlying watch ends the stream with `INTERNAL`.
 
 ## System
 
@@ -476,7 +476,7 @@ rpc Info(InfoRequest) returns (InfoResponse);
 | `version` | string | axed's version. |
 | `instance_id` | string | Random id of this in-memory process table. Survives memory restores; changes on a cold boot. |
 | `generation` | uint64 | Suspend and restore cycles detected since the instance started. |
-| `resumed_at` | repeated Timestamp | When the most recent resumes were noticed, oldest first. |
+| `resumed_at` | repeated Timestamp | When axed noticed the most recent resumes, oldest first. |
 | `pid1` | bool | axed is PID 1. |
 | `subreaper` | bool | axed collects orphaned descendants (as PID 1 or a child subreaper). |
 | `cgroup` | string | The cgroup v2 directory axed manages; empty without cgroups. |
@@ -495,13 +495,13 @@ Applies host-provided state when a sandbox is bound or after a resume. Call it a
 
 | Field | Type | Meaning |
 | --- | --- | --- |
-| `wall_time` | Timestamp | The host's current time. The guest's wall clock is stepped when it is off by more than 50 ms. Needs `CAP_SYS_TIME`. A time before 1970 or out of range fails with `INVALID_ARGUMENT`. |
+| `wall_time` | Timestamp | The host's current time. axed steps the guest's wall clock when it is off by more than 50 ms. Needs `CAP_SYS_TIME`. A time before 1970 or out of range fails with `INVALID_ARGUMENT`. |
 | `entropy` | bytes | Credited to the kernel entropy pool, so clones of one snapshot stop sharing random state. Needs `CAP_SYS_ADMIN`. |
-| `resumed` | bool | Record a resume the clocks did not reveal. Increments the generation. It is recorded before the clock and entropy are applied, so it counts even if one of them fails. |
+| `resumed` | bool | Record a resume the clocks did not reveal. Increments the generation. axed records it before it applies the clock and entropy, so it counts even if one of them fails. |
 
 | Response field | Type | Meaning |
 | --- | --- | --- |
-| `clock_correction` | Duration | How far the wall clock was stepped, positive for forward. Unset when it was not stepped. |
+| `clock_correction` | Duration | How far axed stepped the wall clock, positive for forward. Unset when axed did not step it. |
 | `generation` | uint64 | The generation after this call. |
 
 ### Freeze

@@ -35,7 +35,7 @@ To reach axed from outside, give the sandbox a network the way your runtime norm
 
 ## No delegated cgroups
 
-gVisor offers no delegated cgroup hierarchy, so axed runs without cgroups. With the default `--cgroups auto` it logs `cgroups unavailable; using process groups and rlimits` and continues. `--cgroups off` skips the attempt. Do not use `--cgroups required`; axed refuses to start.
+gVisor offers no delegated cgroup hierarchy, so axed runs without cgroups. With the default `--cgroups auto` it logs `cgroups unavailable; using process groups and rlimits` and continues. `--cgroups off` skips the attempt. Do not use `--cgroups required`, because axed then refuses to start.
 
 Without cgroups:
 
@@ -60,7 +60,7 @@ After restore:
 
 - Detached processes are still running, and their output replays intact from offset 0.
 - The process table and its `instance_id` survive, because they are in memory.
-- axed records the resume: `axectl info` shows `generation 1`. gVisor hides suspended time from `CLOCK_MONOTONIC` but not from `CLOCK_BOOTTIME`, and axed detects that gap.
+- axed records the resume, and `axectl info` shows `generation 1`. gVisor hides suspended time from `CLOCK_MONOTONIC` but not from `CLOCK_BOOTTIME`, and axed detects that gap.
 - Timeouts count running time only. A process with a 20-second timeout, frozen for 15 seconds, times out after about 20 seconds of running time, not 5.
 
 Client connections end at checkpoint. Clients reconnect after restore and continue from the last offset they saw. See [Snapshots](/snapshots) for how detection works.
