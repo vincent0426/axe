@@ -1,4 +1,34 @@
-/* Code blocks: a subtle lift on the page background instead of the theme's own slab. */
-html.dark [data-component-part="code-block-root"] {
-  background-color: rgb(255 255 255 / 0.035) !important;
+/* Informational callouts in the brand color instead of stock blue and green. */
+[data-callout-type="tip"],
+[data-callout-type="note"],
+[data-callout-type="info"] {
+  border-color: rgb(221 85 22 / 0.22) !important;
+  background-color: rgb(221 85 22 / 0.05) !important;
+}
+html.dark [data-callout-type="tip"],
+html.dark [data-callout-type="note"],
+html.dark [data-callout-type="info"] {
+  border-color: rgb(240 112 58 / 0.28) !important;
+  background-color: rgb(240 112 58 / 0.07) !important;
+}
+[data-callout-type="tip"] [data-component-part="callout-content"],
+[data-callout-type="note"] [data-component-part="callout-content"],
+[data-callout-type="info"] [data-component-part="callout-content"] {
+  color: rgb(55 65 81) !important;
+}
+html.dark [data-callout-type="tip"] [data-component-part="callout-content"],
+html.dark [data-callout-type="note"] [data-component-part="callout-content"],
+html.dark [data-callout-type="info"] [data-component-part="callout-content"] {
+  color: rgb(214 211 209) !important;
+}
+[data-callout-type="tip"] [data-component-part="callout-icon"],
+[data-callout-type="note"] [data-component-part="callout-icon"],
+[data-callout-type="info"] [data-component-part="callout-icon"] {
+  color: #DD5516 !important;
+}
+[data-callout-type="tip"] [data-component-part="callout-icon"] svg,
+[data-callout-type="note"] [data-component-part="callout-icon"] svg,
+[data-callout-type="info"] [data-component-part="callout-icon"] svg {
+  color: #DD5516 !important;
+  fill: currentColor;
 }

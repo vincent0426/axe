@@ -90,7 +90,7 @@
     "codeblocks": {
       "theme": {
         "light": "github-light-default",
-        "dark": "github-dark-default"
+        "dark": "vesper"
       }
     }
   }
