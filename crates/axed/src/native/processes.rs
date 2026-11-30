@@ -122,6 +122,7 @@ fn exit(e: &axe::Exit) -> pb::Exit {
         ExitReason::Killed => pb::ExitReason::Killed,
         ExitReason::OwnerGone => pb::ExitReason::OwnerGone,
         ExitReason::Shutdown => pb::ExitReason::Shutdown,
+        ExitReason::Unknown => pb::ExitReason::Unknown,
         _ => pb::ExitReason::Unspecified,
     };
     pb::Exit { exit_code: e.status.code(), signal: e.status.signal(), reason: reason as i32 }

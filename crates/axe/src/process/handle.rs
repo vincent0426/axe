@@ -332,6 +332,7 @@ impl Process {
             (None, _) if oom_killed => ExitReason::OomKilled,
             (None, ExitStatus::Signaled(_)) => ExitReason::Signaled,
             (None, ExitStatus::Exited(_)) => ExitReason::Exited,
+            (None, ExitStatus::Unknown) => ExitReason::Unknown,
         }
     }
 

@@ -44,17 +44,20 @@ fn lock() -> std::sync::MutexGuard<'static, Vec<Vec<u8>>> {
 }
 
 fn take(size: usize) -> Vec<u8> {
-    match lock().pop() {
-        Some(buf) if buf.len() == size => buf,
-        _ => vec![0; size],
-    }
+    let mut idle = lock();
+    let reused = idle.iter().rposition(|b| b.len() == size).map(|i| idle.remove(i));
+    drop(idle);
+    reused.unwrap_or_else(|| vec![0; size])
 }
 
+/// Keeps `buf` for reuse, freeing the longest idle buffer when full, so the
+/// sizes in use now are the ones kept.
 fn give(buf: Vec<u8>) {
     let mut idle = lock();
-    if idle.len() < MAX_IDLE {
-        idle.push(buf);
+    if idle.len() >= MAX_IDLE {
+        idle.remove(0);
     }
+    idle.push(buf);
 }
 
 struct Pooled {
@@ -123,6 +126,20 @@ mod tests {
         assert!(read(size, |_| Ok(0)).is_none());
         assert!(matches!(read(size, |_| Err(io::ErrorKind::WouldBlock.into())), Some(Err(_))));
         assert_eq!(idle_of(size), 1);
+    }
+
+    /// Supervisors may use different chunk sizes; one must not free the
+    /// other's idle buffers.
+    #[test]
+    fn a_buffer_of_another_size_stays_idle() {
+        let _alone = alone();
+        let (a, b) = (4011, 4013);
+        let first = read(a, fill(a)).unwrap().unwrap();
+        let ptr = first.data.as_ptr();
+        drop(first);
+        drop(read(b, fill(1)).unwrap().unwrap());
+        assert_eq!(idle_of(a), 1, "taking a buffer of another size left this one");
+        assert_eq!(read(a, fill(a)).unwrap().unwrap().data.as_ptr(), ptr);
     }
 
     #[test]

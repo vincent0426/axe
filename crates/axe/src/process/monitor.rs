@@ -40,7 +40,6 @@ pub(super) async fn monitor(
         }
     }
 
-    #[allow(clippy::expect_used, reason = "the reaper is global and never drops a registered waiter")]
     let reaped = match process.command.limits.timeout {
         Some(limit) => {
             tokio::pin!(exited);
@@ -65,7 +64,7 @@ pub(super) async fn monitor(
         }
         None => exited.await,
     }
-    .expect("reaper outlives every child");
+    .unwrap_or_else(|_| Reaped::lost());
     if !keep {
         // Now, while the leader's pid cannot yet name another group.
         process.kill_leftover_group();

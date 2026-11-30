@@ -513,6 +513,7 @@ fn state(p: &pb::Process) -> &'static str {
         Some(pb::ExitReason::Killed) => "killed",
         Some(pb::ExitReason::OwnerGone) => "owner-gone",
         Some(pb::ExitReason::Shutdown) => "shutdown",
+        Some(pb::ExitReason::Unknown) => "unknown",
         _ => "exited",
     }
 }

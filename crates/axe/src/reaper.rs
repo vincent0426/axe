@@ -12,12 +12,12 @@
 
 #![allow(clippy::disallowed_methods, reason = "the reaper is the single owner of wait (AGENTS.md)")]
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::os::fd::{AsFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::oneshot;
 
@@ -25,21 +25,25 @@ use tokio::sync::oneshot;
 pub enum ExitStatus {
     Exited(i32),
     Signaled(i32),
+    /// The child was reaped but its status was lost.
+    Unknown,
 }
 
 impl ExitStatus {
-    /// Shell convention: the exit status, or 128 + the signal number.
+    /// Shell convention: the exit status, or 128 + the signal number. -1
+    /// for [`ExitStatus::Unknown`], which no process can exit with.
     pub fn code(self) -> i32 {
         match self {
             ExitStatus::Exited(c) => c,
             ExitStatus::Signaled(s) => 128 + s,
+            ExitStatus::Unknown => -1,
         }
     }
 
     pub fn signal(self) -> Option<i32> {
         match self {
             ExitStatus::Signaled(s) => Some(s),
-            ExitStatus::Exited(_) => None,
+            ExitStatus::Exited(_) | ExitStatus::Unknown => None,
         }
     }
 }
@@ -57,15 +61,28 @@ pub struct Reaped {
     pub usage: Usage,
 }
 
+impl Reaped {
+    /// For a child known to be reaped whose exit never reached its waiter.
+    pub(crate) fn lost() -> Reaped {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| tracing::warn!("a child's exit status was lost; reporting it as unknown"));
+        Reaped { status: ExitStatus::Unknown, usage: Usage::default() }
+    }
+}
+
 /// How long the reaper sleeps with no children before looking again. As
 /// PID 1 it also inherits processes it never spawned (from `docker exec`,
 /// say), and nothing announces those.
 const IDLE_POLL: Duration = Duration::from_secs(1);
 
-/// Exits kept for spawns still pending, beyond which the oldest is taken
-/// for an orphan's. Only exits reaped while a spawn starts its child land
-/// here.
-const MAX_EARLY: usize = 1024;
+/// Exits kept for spawns still pending, at most one per pid, beyond which
+/// the oldest is taken for an orphan's. Only exits reaped while a spawn
+/// starts its child land here. A spawn whose exit went this way still
+/// learns from its pidfd that its child was reaped.
+const MAX_EARLY: usize = 1 << 16;
+
+/// How often the reaper warns that it dropped early exits.
+const EVICTION_WARNING_EVERY: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Default)]
 struct Waiters {
@@ -74,8 +91,13 @@ struct Waiters {
     next_ticket: u64,
     /// Tickets of spawns whose child is not registered yet.
     pending: BTreeSet<u64>,
-    /// Exits nobody was registered for, oldest first.
-    early: VecDeque<Early>,
+    /// Exits nobody was registered for, in the order they were reaped, and
+    /// the one kept for each pid.
+    early: BTreeMap<u64, Early>,
+    early_by_pid: HashMap<i32, u64>,
+    next_early: u64,
+    evicted: u64,
+    evicted_warned: Option<Instant>,
 }
 
 /// An exit reaped before anyone registered for it. Only spawns holding a
@@ -92,9 +114,55 @@ impl Waiters {
     /// Forgets early exits no pending spawn can own, as orphans'.
     fn purge(&mut self, orphans: &AtomicU64) {
         let oldest = self.pending.first().copied();
-        while self.early.front().is_some_and(|e| oldest.is_none_or(|t| e.after <= t)) {
-            self.early.pop_front();
+        while let Some(entry) = self.early.first_entry() {
+            if oldest.is_some_and(|t| entry.get().after > t) {
+                break;
+            }
+            self.early_by_pid.remove(&entry.remove().pid);
             orphans.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Keeps an exit a pending spawn may own. Of the exits for one pid only
+    /// the latest can be a spawn's: each earlier one freed the pid for it.
+    fn keep_early(&mut self, pid: i32, reaped: Reaped, orphans: &AtomicU64) {
+        let seq = self.next_early;
+        self.next_early += 1;
+        if let Some(older) = self.early_by_pid.insert(pid, seq) {
+            self.early.remove(&older);
+            orphans.fetch_add(1, Ordering::Relaxed);
+        }
+        self.early.insert(seq, Early { after: self.next_ticket, pid, reaped });
+        if self.early.len() > MAX_EARLY
+            && let Some(oldest) = self.early.pop_first()
+        {
+            self.early_by_pid.remove(&oldest.1.pid);
+            orphans.fetch_add(1, Ordering::Relaxed);
+            self.evicted += 1;
+            let now = Instant::now();
+            if self.evicted_warned.is_none_or(|at| now.duration_since(at) >= EVICTION_WARNING_EVERY) {
+                self.evicted_warned = Some(now);
+                tracing::warn!(dropped = self.evicted, "too many exits reaped during spawns; dropped the oldest");
+            }
+        }
+    }
+
+    /// The exit kept for `pid`, if it was reaped after `ticket` was taken.
+    fn take_early(&mut self, pid: i32, ticket: u64) -> Option<Reaped> {
+        let seq = *self.early_by_pid.get(&pid)?;
+        if self.early.get(&seq)?.after <= ticket {
+            return None;
+        }
+        self.early_by_pid.remove(&pid);
+        self.early.remove(&seq).map(|e| e.reaped)
+    }
+
+    fn wait_for(&mut self, pid: i32, waiter: Waiter) {
+        if let Some(older) = self.by_pid.insert(pid, waiter) {
+            // Its pid now names another process, so it was reaped and its
+            // exit went astray.
+            older.reaped.store(true, Ordering::Release);
+            let _ = older.exit.send(Reaped::lost());
         }
     }
 }
@@ -185,26 +253,23 @@ impl Reaper {
         std::mem::forget(ticket);
         let mut waiters = self.lock();
         waiters.pending.remove(&t);
-        // Exits reaped since the ticket was taken. Among those for this pid
-        // only the latest can be the child's: an older one freed the pid for
-        // it. That latest one is the child's unless the child is still
-        // unreaped, which the pidfd tells.
-        let early = waiters
-            .early
-            .iter()
-            .rposition(|e| e.pid == pid && e.after > t)
-            .filter(|_| pidfd.as_ref().is_none_or(is_reaped))
-            .and_then(|i| waiters.early.remove(i));
+        // An exit reaped since the ticket was taken is the child's unless
+        // the pidfd says the child is still unreaped. A reaped child with no
+        // exit kept had its exit dropped.
+        let gone = pidfd.as_ref().and_then(is_reaped);
+        let early = match gone {
+            Some(false) => None,
+            _ => waiters.take_early(pid, t),
+        };
+        let early = early.or_else(|| (gone == Some(true)).then(Reaped::lost));
         let (tx, exit) = oneshot::channel();
         let reaped = Arc::new(AtomicBool::new(false));
         match early {
             Some(e) => {
                 reaped.store(true, Ordering::Release);
-                let _ = tx.send(e.reaped);
+                let _ = tx.send(e);
             }
-            None => {
-                waiters.by_pid.insert(pid, Waiter { exit: tx, reaped: Arc::clone(&reaped) });
-            }
+            None => waiters.wait_for(pid, Waiter { exit: tx, reaped: Arc::clone(&reaped) }),
         }
         waiters.purge(&self.orphans);
         waiters.spawned += 1;
@@ -223,7 +288,7 @@ impl Reaper {
             .and_then(|p| rustix::process::pidfd_open(p, rustix::process::PidfdFlags::empty()).ok());
         let (tx, exit) = oneshot::channel();
         let reaped = Arc::new(AtomicBool::new(false));
-        waiters.by_pid.insert(pid, Waiter { exit: tx, reaped: Arc::clone(&reaped) });
+        waiters.wait_for(pid, Waiter { exit: tx, reaped: Arc::clone(&reaped) });
         waiters.spawned += 1;
         self.child_spawned.notify_one();
         Ok(Spawned { pid, pidfd, reaped, exit })
@@ -304,26 +369,46 @@ impl Reaper {
                 None if waiters.pending.is_empty() => {
                     self.orphans.fetch_add(1, Ordering::Relaxed);
                 }
-                None => {
-                    let after = waiters.next_ticket;
-                    waiters.early.push_back(Early { after, pid, reaped });
-                    if waiters.early.len() > MAX_EARLY {
-                        waiters.early.pop_front();
-                        self.orphans.fetch_add(1, Ordering::Relaxed);
-                        tracing::warn!("too many exits reaped during one spawn; taking the oldest for an orphan's");
-                    }
-                }
+                None => waiters.keep_early(pid, reaped, &self.orphans),
             }
         }
     }
 }
 
-/// Whether the child `pidfd` names has been reaped. When the kernel cannot
-/// tell (before Linux 5.4), it is taken as reaped.
-fn is_reaped(pidfd: &OwnedFd) -> bool {
+/// Whether the child `pidfd` names has been reaped, or `None` when the
+/// kernel cannot tell.
+fn is_reaped(pidfd: &OwnedFd) -> Option<bool> {
     use rustix::process::{WaitId, WaitIdOptions, waitid};
     let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
-    waitid(WaitId::PidFd(pidfd.as_fd()), options).is_err()
+    match waitid(WaitId::PidFd(pidfd.as_fd()), options) {
+        Ok(_) => Some(false),
+        // gVisor says ESRCH where Linux says ECHILD.
+        Err(rustix::io::Errno::CHILD | rustix::io::Errno::SRCH) => Some(true),
+        Err(_) => None,
+    }
+}
+
+/// Blocks until the child `pidfd` names has exited, without reaping it.
+/// Returns at once when it has already been reaped.
+pub(crate) fn wait_exited(pidfd: &OwnedFd) {
+    use rustix::process::{WaitId, WaitIdOptions, waitid};
+    while let Err(rustix::io::Errno::INTR) =
+        waitid(WaitId::PidFd(pidfd.as_fd()), WaitIdOptions::EXITED | WaitIdOptions::NOWAIT)
+    {}
+}
+
+/// Whether `waitid` takes a pidfd (Linux 5.4), so that [`Reaper::register`]
+/// can tell a child from a process that reused its pid. Without it spawns
+/// go through [`Reaper::spawn_locked`].
+pub(crate) fn pidfd_waits() -> bool {
+    static WORKS: OnceLock<bool> = OnceLock::new();
+    *WORKS.get_or_init(|| {
+        let Some(me) = rustix::process::Pid::from_raw(std::process::id() as i32) else { return false };
+        let Ok(fd) = rustix::process::pidfd_open(me, rustix::process::PidfdFlags::empty()) else { return false };
+        // This process is not its own child: a kernel that takes pidfds
+        // says so, one that does not refuses the argument.
+        is_reaped(&fd) == Some(true)
+    })
 }
 
 /// Blocks until some child has exited, without reaping it.
@@ -358,7 +443,31 @@ mod tests {
     }
 
     fn has_early(pid: i32) -> bool {
-        Reaper::global().lock().early.iter().any(|e| e.pid == pid)
+        Reaper::global().lock().early_by_pid.contains_key(&pid)
+    }
+
+    #[test]
+    fn this_kernel_waits_on_pidfds() {
+        assert!(pidfd_waits(), "the test kernels are newer than Linux 5.4");
+    }
+
+    /// A child whose exit was dropped before it registered is known to be
+    /// reaped from its pidfd, so it ends instead of waiting forever.
+    #[test]
+    fn a_reaped_child_whose_exit_was_dropped_ends_with_an_unknown_status() {
+        let reaper = Reaper::global();
+        let ticket = reaper.ticket();
+        let pid = start("sleep", &["0.3"]).unwrap();
+        let pidfd = rustix::process::pidfd_open(
+            rustix::process::Pid::from_raw(pid).unwrap(),
+            rustix::process::PidfdFlags::empty(),
+        )
+        .unwrap();
+        wait_gone(pid);
+        assert!(reaper.lock().take_early(pid, ticket.0).is_some(), "dropped here");
+        let spawned = reaper.register(ticket, pid, Some(pidfd));
+        assert!(spawned.reaped.load(Ordering::Acquire), "its pid may name another process");
+        assert_eq!(spawned.exit.blocking_recv().unwrap().status, ExitStatus::Unknown);
     }
 
     #[test]
@@ -399,6 +508,48 @@ mod tests {
         }
     }
 
+    fn recv_within(mut exit: oneshot::Receiver<Reaped>, limit: Duration) -> Option<Reaped> {
+        let deadline = std::time::Instant::now() + limit;
+        loop {
+            match exit.try_recv() {
+                Ok(r) => return Some(r),
+                Err(oneshot::error::TryRecvError::Closed) => return None,
+                Err(oneshot::error::TryRecvError::Empty) if std::time::Instant::now() > deadline => return None,
+                Err(oneshot::error::TryRecvError::Empty) => std::thread::sleep(Duration::from_millis(5)),
+            }
+        }
+    }
+
+    /// The child's exit is reaped first, then more orphans' exits than the
+    /// reaper used to keep, all before the spawn registers its child.
+    #[test]
+    fn a_spawns_exit_survives_many_orphan_exits_before_it_registers() {
+        let reaper = Reaper::global();
+        let ticket = reaper.ticket();
+        let pid = start("false", &[]).unwrap();
+        wait_gone(pid);
+        let orphans: Vec<_> = (0..1100).map(|_| start("true", &[]).unwrap()).collect();
+        orphans.into_iter().for_each(wait_gone);
+        let spawned = reaper.register(ticket, pid, None);
+        let exit = recv_within(spawned.exit, Duration::from_secs(5)).expect("the exit was lost");
+        assert_eq!(exit.status, ExitStatus::Exited(1));
+    }
+
+    /// Two registrations for one pid: the older one's process must be gone,
+    /// and its waiter hears so instead of losing its channel.
+    #[test]
+    fn a_pid_registered_twice_ends_the_older_waiter() {
+        let reaper = Reaper::global();
+        let older = reaper.spawn_locked(|| start("sleep", &["30"])).unwrap();
+        let newer = reaper.register(reaper.ticket(), older.pid, None);
+        let lost = recv_within(older.exit, Duration::from_secs(5));
+        assert_eq!(lost.map(|r| r.status), Some(ExitStatus::Unknown), "the older waiter's channel was dropped");
+        assert!(older.reaped.load(Ordering::Acquire), "its pid no longer names its process");
+        let pid = rustix::process::Pid::from_raw(older.pid).unwrap();
+        rustix::process::kill_process(pid, rustix::process::Signal::KILL).unwrap();
+        assert_eq!(newer.exit.blocking_recv().unwrap().status, ExitStatus::Signaled(libc::SIGKILL));
+    }
+
     /// An earlier process with the child's pid, reaped after the ticket was
     /// taken, must not pass for the child while the pidfd says the child
     /// is still there.
@@ -416,7 +567,7 @@ mod tests {
             return;
         };
         let stale = Reaped { status: ExitStatus::Exited(7), usage: Usage::default() };
-        reaper.lock().early.push_back(Early { after: ticket.0 + 1, pid, reaped: stale });
+        reaper.lock().keep_early(pid, stale, &reaper.orphans);
         let spawned = reaper.register(ticket, pid, Some(pidfd));
         assert!(!spawned.reaped.load(Ordering::Acquire), "the child is still running");
         rustix::process::kill_process(rustix::process::Pid::from_raw(pid).unwrap(), rustix::process::Signal::KILL)

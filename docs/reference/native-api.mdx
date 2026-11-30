@@ -124,6 +124,7 @@ Every set value must be positive; `0` fails with `INVALID_ARGUMENT`. A limit the
 | `EXIT_REASON_KILLED` | A client killed it with `Remove` and `kill`. |
 | `EXIT_REASON_OWNER_GONE` | The call that owned it ended: `Run` without `detach`, or `Exec` without a `request_id`. |
 | `EXIT_REASON_SHUTDOWN` | axed stopped it while shutting down. |
+| `EXIT_REASON_UNKNOWN` | axed reaped the leader but lost its exit status; `exit_code` is -1. |
 
 #### Usage
 

@@ -207,6 +207,8 @@ enum ExitReason {
   EXIT_REASON_OWNER_GONE = 6;
   // The daemon stopped it while shutting down.
   EXIT_REASON_SHUTDOWN = 7;
+  // The leader was reaped but its exit status was lost; exit_code is -1.
+  EXIT_REASON_UNKNOWN = 8;
 }
 
 message Exit {

@@ -348,7 +348,7 @@ The output log behind `process.output()` is read-only to you. Only the engine wr
 
 | Field | Type | Meaning |
 | --- | --- | --- |
-| `status` | `ExitStatus` | `Exited(code)` or `Signaled(signal)`. `status.code()` gives the shell convention: the exit code, or 128 plus the signal number. `status.signal()` gives `Some(signal)` for a signal. |
+| `status` | `ExitStatus` | `Exited(code)` or `Signaled(signal)`, or `Unknown` in the rare case the process was reaped but its status was lost (`code()` is then -1). `status.code()` gives the shell convention: the exit code, or 128 plus the signal number. `status.signal()` gives `Some(signal)` for a signal. |
 | `usage` | `Usage` | `user_cpu`, `system_cpu` and `peak_memory_bytes`. From the cgroup when there is one, otherwise from `wait4`'s rusage. |
 | `at` | `SystemTime` | When the exit was recorded. |
 | `reason` | `ExitReason` | Why it ended, below. |
