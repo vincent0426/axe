@@ -32,6 +32,7 @@ The sandbox platform draws the boundary: a container, gVisor, a Firecracker micr
 
 - The Kubernetes Agent Sandbox adapter serves sandboxd's `process.v1` and `watcher.v1` gRPC services and its REST file API. It is on by default, and `--agent-sandbox=false` turns it off.
 - The Agent Substrate adapter serves `ateenv.v1alpha`, the guest API of `ate-env-guest`. It is off by default, and `--agent-substrate` turns it on.
+- The MCP adapter serves the Model Context Protocol's tools to agents, over HTTP at `/mcp`. It is off by default, and each `--mcp-listen` endpoint turns it on there. See [Agents over MCP](/deploy/mcp).
 
 An adapter maps wire formats and error codes. Behavior lives in the engine, so every API sees the same processes, retention and limits.
 

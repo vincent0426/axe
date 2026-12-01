@@ -70,6 +70,7 @@ A token given with `--auth-token-sha256` cannot be rotated without a restart.
 | REST API on `--rest-port` | Every request except `GET /v1/health` and `GET /readyz` |
 | gRPC server reflection | Yes, on the same terms as the listener's other services. It lists only the services axed serves. |
 | `grpc.health.v1` | Never |
+| `--mcp-listen` endpoints | Every request, on the same terms as `--listen`, sent as `Authorization: Bearer`. Without a token, requests from browsers (with an `Origin` header) are refused. |
 
 `GET /v1/health`, `GET /readyz` and `grpc.health.v1` stay open so readiness and wakeup probes work without the token. They reveal only whether axed is ready. The native `System.Health` RPC does require it.
 

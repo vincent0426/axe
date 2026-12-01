@@ -526,7 +526,7 @@ rpc Info(InfoRequest) returns (InfoResponse);
 | `max_processes` | uint32 | `--max-processes`. |
 | `capture_budget_bytes` | uint64 | `--capture-budget`. |
 | `freeze` | bool | Whether `Freeze` works. It needs cgroups. |
-| `adapters` | repeated string | Provider protocols served next to `axe.v1`: `agent-sandbox`, `agent-substrate`. |
+| `adapters` | repeated string | Provider protocols served next to `axe.v1`: `agent-sandbox`, `agent-substrate`, `mcp`. |
 | `features` | repeated string | Optional behaviors this daemon has, so a client checks for a name instead of comparing versions: `exit-reason`, `live-usage`, `exec-request-id`, `error-reasons`, `configure-thaw`, `grpc-health`. Later versions add names; none is removed before 1.0 without notice. |
 | `default_limits` | Limits | Limits a request that sets none gets: `--default-timeout`, `--default-memory`, `--default-max-tasks`. |
 | `max_limits` | Limits | Ceilings a request may not exceed: `--max-timeout`, `--max-memory`. |

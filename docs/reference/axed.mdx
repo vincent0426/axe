@@ -39,6 +39,10 @@ Flags marked **sandboxd** have the same name, default and meaning as in sandboxd
   When you pass `--listen`, it replaces the default listener and `--grpc-port` is unused. `axed` binds every endpoint before it serves any, and a bad endpoint fails startup.
 </ParamField>
 
+<ParamField path="--mcp-listen" type="URI, repeatable">
+  An endpoint that serves the [Model Context Protocol](/deploy/mcp) at `/mcp`: tools for agents to run commands and handle files. Takes the same URIs as `--listen`, including `?auth=none` on non-TCP endpoints, and never shares an endpoint with it. Off unless given; the other APIs are unaffected.
+</ParamField>
+
 <ParamField path="--listen-host" type="IP address or hostname" default="0.0.0.0">
   **sandboxd.** Interface for the default gRPC listener and the REST listener. `axed` resolves a hostname such as `localhost` to its first address. The empty string means every interface. Use `127.0.0.1` for loopback only.
 </ParamField>
@@ -61,9 +65,9 @@ Flags marked **sandboxd** have the same name, default and meaning as in sandboxd
   **sandboxd.** Hex SHA-256 digest of the bearer token, 64 hex digits. Conflicts with `--auth-token-file`.
 </ParamField>
 
-With a token configured, every call needs it except `GET /v1/health` and `GET /readyz` on the REST port and `grpc.health.v1` on every listener. gRPC reflection needs it too, except on `?auth=none` listeners. Clients send it as `Authorization: Bearer <token>` or `X-Sandboxd-Token: <token>`, as HTTP headers or gRPC metadata. Without a token, `axed` logs a warning at startup when any TCP port is open.
+With a token configured, every call needs it except `GET /v1/health` and `GET /readyz` on the REST port and `grpc.health.v1` on every listener. gRPC reflection needs it too, except on `?auth=none` listeners. Clients send it as `Authorization: Bearer <token>` or `X-Sandboxd-Token: <token>`, as HTTP headers or gRPC metadata. MCP endpoints take only `Authorization: Bearer <token>`. Without a token, `axed` logs a warning at startup when any TCP port is open.
 
-At startup `axed` raises its soft `RLIMIT_NOFILE` to the hard limit, as Go programs such as sandboxd do. Processes it starts get the original soft limit back, as Go's `os/exec` gives them, unless the request sets `open_files`. Open client connections are capped at half that limit, clamped between 16 and 65536. The cap is split evenly among the listeners, with the REST port counting as one, and each gets at least one connection. Connections beyond a listener's share wait in that listener's accept backlog, so clients of one listener cannot use up the connections of another. A gRPC client must complete the HTTP/2 preface and first frame within 10 seconds of connecting.
+At startup `axed` raises its soft `RLIMIT_NOFILE` to the hard limit, as Go programs such as sandboxd do. Processes it starts get the original soft limit back, as Go's `os/exec` gives them, unless the request sets `open_files`. Open client connections are capped at half that limit, clamped between 16 and 65536. The cap is split evenly among the listeners, with the REST port and each `--mcp-listen` endpoint counting as one, and each gets at least one connection. Connections beyond a listener's share wait in that listener's accept backlog, so clients of one listener cannot use up the connections of another. A gRPC client must complete the HTTP/2 preface and first frame within 10 seconds of connecting.
 
 <ParamField path="--grpc-idle-timeout" type="DURATION" default="5m">
   Close a gRPC connection that has no call open and receives nothing but HTTP/2 keepalive pings for this long, so idle clients do not hold connection slots. A call that stays quiet, such as `Attach` to a silent process, keeps its connection however long it lasts. Clients reconnect on their next call. `0` disables the limit.

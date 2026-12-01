@@ -7,7 +7,7 @@ Guidance for coding agents working in this repository. To *use* AXE, start with 
 | Path | What it is |
 | --- | --- |
 | `crates/axe` | The engine library: supervisor, output log, reaper, lifecycle, confined filesystem, watcher, cgroups. It has no network code. |
-| `crates/axed` | The daemon. `native/` serves `axe.v1`; `adapters/` translates the Agent Sandbox and Agent Substrate protocols onto the engine. |
+| `crates/axed` | The daemon. `native/` serves `axe.v1`; `adapters/` translates the Agent Sandbox, Agent Substrate and MCP protocols onto the engine. |
 | `crates/axectl` | The CLI for `axe.v1`. |
 | `crates/axe-proto` | Generated code for everything in `proto/`. |
 | `proto/` | `axe/v1` is AXE's own API. `process`, `watcher` and `ateenv` are copied unchanged from upstream; never edit them. |

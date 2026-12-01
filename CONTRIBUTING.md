@@ -11,7 +11,7 @@ For anything larger than a small fix, open an issue first so we can agree on the
 | Path | What it is |
 | --- | --- |
 | `crates/axe` | The engine library: supervisor, output log, reaper, lifecycle, confined filesystem, watcher, cgroups. No network code. |
-| `crates/axed` | The daemon. `native/` serves `axe.v1`; `adapters/` translates the Agent Sandbox and Agent Substrate protocols onto the engine. |
+| `crates/axed` | The daemon. `native/` serves `axe.v1`; `adapters/` translates the Agent Sandbox, Agent Substrate and MCP protocols onto the engine. |
 | `crates/axectl` | The CLI for `axe.v1`. |
 | `crates/axe-proto` | Generated code for everything in `proto/`. |
 | `proto/` | `axe/v1` is AXE's own API. `process`, `watcher` and `ateenv` are copied unchanged from upstream; never edit them. |
@@ -75,6 +75,7 @@ The end-to-end suites download what they test against at the commits and digests
 | `go`, `python` | The upstream Agent Sandbox Go and Python SDKs against axed, with and without a token | Docker |
 | `go-sandboxd`, `python-sandboxd` | The same suites against upstream sandboxd, to check the tests themselves | Docker |
 | `substrate` | Agent Substrate's own guest API tests against axed | Docker |
+| `mcp` | The official MCP TypeScript and Python SDKs against `--mcp-listen`, in each protocol version they support | Docker |
 | `kind` | Upstream's sandboxd templates and the TypeScript SDK on a kind cluster, once with sandboxd's image and once with axed's | A kind cluster running the agent-sandbox controller with extensions; see the header of `tests/agent-sandbox/kind.sh` |
 | `gvisor` | The engine's test binaries and an axed probe under `runsc` (systrap, no KVM) | Docker that can run a privileged container |
 | `gvisor-checkpoint` | Checkpoint and restore with axed as PID 1 | Docker that can run a privileged container |

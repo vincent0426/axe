@@ -4,6 +4,10 @@ All notable changes to AXE are recorded here. The format follows [Keep a Changel
 
 ## [Unreleased]
 
+### Added
+
+- `--mcp-listen`: serves the Model Context Protocol at `/mcp`, so agents can run commands, follow their output, send input, signal processes, and read, write and list files through MCP tools. Off unless given. It takes the same endpoints and per-listener auth as `--listen`, and serves both the 2026-07-28 protocol and the `initialize` handshake of the 2025 revisions. See [Agents over MCP](https://axe-engine.mintlify.site/deploy/mcp).
+
 ## [0.1.0] - 2026-12-01
 
 The first public release. It is compatible with agent-sandbox commit [`36756fe`](https://github.com/kubernetes-sigs/agent-sandbox/commit/36756fec635f943e578436665c225c748f4de0c1) and Agent Substrate env commit [`28041b5`](https://github.com/agent-substrate/env/commit/28041b5fc1946acf6b532ab2e4030dcd0ac7f478), the versions its end-to-end suites test against.

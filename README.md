@@ -26,7 +26,7 @@ AXE is one implementation of that component that any platform can use. It keeps 
 
 - **An engine library.** `crates/axe` supervises processes, keeps their output, confines file access and applies resource limits. It has no network code, so you can link it into your own agent.
 - **A daemon.** `axed` serves the engine over gRPC and REST, on TCP, Unix sockets or vsock. It is usually the sandbox's first process.
-- **Adapters for existing protocols.** `axed` speaks Kubernetes Agent Sandbox's and Agent Substrate's APIs, so their existing clients work without changes.
+- **Adapters for existing protocols.** `axed` speaks Kubernetes Agent Sandbox's and Agent Substrate's APIs, so their existing clients work without changes. With `--mcp-listen`, it also serves MCP tools that agents can use directly.
 
 ## Why AXE
 
