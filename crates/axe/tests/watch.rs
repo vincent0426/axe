@@ -226,3 +226,15 @@ async fn recursive_watch_leaves_out_directories_past_path_max_and_says_so() {
         "{events:?}"
     );
 }
+
+#[tokio::test]
+async fn a_watch_reports_root_relative_paths_after_the_root_is_renamed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let root = Root::new(base.join("before")).unwrap();
+    std::fs::rename(base.join("before"), base.join("after")).unwrap();
+    std::fs::create_dir(base.join("after/work")).unwrap();
+    let mut w = Watcher::new(&root, "work", false).unwrap();
+    std::fs::write(base.join("after/work/f"), "x").unwrap();
+    collect_until(&mut w, |e| e.contains(&change(ChangeKind::Create, "work/f"))).await;
+}

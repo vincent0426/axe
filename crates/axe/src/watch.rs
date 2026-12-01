@@ -292,16 +292,16 @@ impl Watcher {
     #[allow(clippy::expect_used, reason = "an add without a scan condition always returns a watch")]
     pub fn new(root: &Root, request: &str, recursive: bool) -> Result<Self> {
         let dir = root.open_directory(request)?;
-        #[allow(clippy::disallowed_methods, reason = "a /proc/self/fd link of a descriptor from Root")]
-        let host = std::fs::read_link(proc_path(&dir)).map_err(|e| Error::io("resolve watch directory", e))?;
-        let rel = host
-            .strip_prefix(root.path())
+        let root_fd = root.dup_fd()?;
+        // Not `root.path()`: the root may have been renamed since.
+        let rel = fd_path(&dir)?
+            .strip_prefix(fd_path(&root_fd)?)
             .map_err(|_| Error::PermissionDenied("watch path escapes the root".into()))?
             .to_path_buf();
 
         let inotify = inotify::init(CreateFlags::NONBLOCK | CreateFlags::CLOEXEC)
             .map_err(|e| Error::io("inotify_init", e.into()))?;
-        let shared = Arc::new(Shared { inotify, root: root.dup_fd()?, dirs: Mutex::default() });
+        let shared = Arc::new(Shared { inotify, root: root_fd, dirs: Mutex::default() });
         // SAFETY: Inotify returns the descriptor its Shared owns, which stays
         // open while the AsyncFd holds that Arc.
         let fd = unsafe { AsyncFd::register(Inotify(Arc::clone(&shared))) }
@@ -509,6 +509,11 @@ fn is_upload_temp(name: &OsStr) -> bool {
 
 fn proc_path(fd: &OwnedFd) -> String {
     format!("/proc/self/fd/{}", fd.as_raw_fd())
+}
+
+#[allow(clippy::disallowed_methods, reason = "a /proc/self/fd link of a descriptor from Root")]
+fn fd_path(fd: &OwnedFd) -> Result<PathBuf> {
+    std::fs::read_link(proc_path(fd)).map_err(|e| Error::io("resolve watch directory", e))
 }
 
 /// A root-relative path for messages, `.` for the root.
