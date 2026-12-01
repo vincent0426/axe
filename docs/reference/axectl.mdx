@@ -23,7 +23,7 @@ These work before or after the command name.
 </ParamField>
 
 <ParamField path="--token" type="string">
-  Bearer token, sent as `authorization: Bearer <token>` metadata on every call. Environment: `AXE_TOKEN`. Must be ASCII. `--help` does not print its value.
+  Bearer token, sent as `authorization: Bearer <token>` metadata on every call. Environment: `AXE_TOKEN`. Must be printable ASCII. `--help` does not print its value.
 </ParamField>
 
 <ParamField path="-h, --help" type="flag">
@@ -49,7 +49,7 @@ A name made of 32 hex digits is always read as an id. Names are unique among run
 | --- | --- |
 | The process's exit code | `wait`, `exec`, and `attach` or `run -a` when the process exits while attached. |
 | 128 plus the signal number | The same commands, for a process killed by a signal. `143` is `SIGTERM`, `137` is `SIGKILL`. |
-| `0` | Every other command on success. Also `logs` (whatever the process did), and `attach` or `run -a` when you detach or the stream ends before the process exits. |
+| `0` | Every other command on success. Also `logs` (whatever the process did), and `attach` or `run -a` when you detach. |
 | `1` | `watch` ended because of an error that stopped the watch. |
 | `130` | `axectl` received `SIGINT` (Ctrl-C outside raw mode). |
 | `143` | `axectl` itself received `SIGTERM`. |

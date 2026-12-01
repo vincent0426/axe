@@ -17,7 +17,7 @@ pub async fn channel(addr: &str) -> Result<Channel, String> {
             async move { tokio::net::UnixStream::connect(path).await }
         })
         .await
-        .map_err(|e| format!("connect {addr}: {e}"));
+        .map_err(|e| format!("connect {addr}: {}", with_causes(&e)));
     }
     if let Some(rest) = addr.strip_prefix("vsock://") {
         let (cid, port) = rest.split_once(':').ok_or_else(|| format!("{addr}: expected vsock://cid:port"))?;
@@ -27,7 +27,7 @@ pub async fn channel(addr: &str) -> Result<Channel, String> {
             tokio::task::spawn_blocking(move || vsock_connect(cid, port)).await.map_err(io::Error::other)?
         })
         .await
-        .map_err(|e| format!("connect {addr}: {e}"));
+        .map_err(|e| format!("connect {addr}: {}", with_causes(&e)));
     }
     let url = if addr.contains("://") { addr.to_string() } else { format!("http://{addr}") };
     Endpoint::from_shared(url)
@@ -38,8 +38,22 @@ pub async fn channel(addr: &str) -> Result<Channel, String> {
         .connect()
         .await
         .map_err(|e| {
+            let e = with_causes(&e);
             format!("connect {addr}: {e}; is axed listening there? axectl uses its gRPC port, 9090 by default")
         })
+}
+
+/// `e` and its sources: tonic's transport error alone says only "transport
+/// error", and the cause, such as a refused connection, is in a source.
+fn with_causes(e: &(dyn std::error::Error + 'static)) -> String {
+    let mut out = e.to_string();
+    let mut source = e.source();
+    while let Some(s) = source {
+        out.push_str(": ");
+        out.push_str(&s.to_string());
+        source = s.source();
+    }
+    out
 }
 
 async fn dial<F, Fut>(connect: F) -> Result<Channel, tonic::transport::Error>
@@ -81,4 +95,18 @@ fn vsock_connect(cid: u32, port: u32) -> io::Result<tokio::net::UnixStream> {
     let std = std::os::unix::net::UnixStream::from(fd);
     std.set_nonblocking(true)?;
     tokio::net::UnixStream::from_std(std)
+}
+
+#[cfg(test)]
+mod tests {
+    #[tokio::test]
+    async fn connect_errors_name_the_cause() {
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = free.local_addr().unwrap().to_string();
+        drop(free);
+        let err = super::channel(&addr).await.unwrap_err();
+        assert!(err.to_lowercase().contains("refused"), "{err}");
+        let err = super::channel("unix:///nonexistent/axed.sock").await.unwrap_err();
+        assert!(err.contains("No such file or directory"), "{err}");
+    }
 }

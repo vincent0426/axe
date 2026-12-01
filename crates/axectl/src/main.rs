@@ -218,7 +218,7 @@ struct Clients {
 async fn clients(cli: &Cli) -> Result<Clients, String> {
     let channel = connect::channel(&cli.addr).await?;
     let auth = match &cli.token {
-        Some(t) => Some(format!("Bearer {t}").parse().map_err(|_| "token is not valid ASCII".to_string())?),
+        Some(t) => Some(format!("Bearer {t}").parse().map_err(|_| "token must be printable ASCII".to_string())?),
         None => None,
     };
     let auth = Auth(auth);
