@@ -621,8 +621,14 @@ mod tests {
     /// Raising a hard limit takes privilege the requested user lacks.
     #[test]
     fn limits_are_set_before_the_user_is_changed() {
-        if !rustix::process::getuid().is_root() {
-            eprintln!("skipping: needs root");
+        // Restoring this process's own hard limit afterwards takes
+        // CAP_SYS_RESOURCE (bit 24), which root lacks in an unprivileged
+        // container.
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let effective = status.lines().find_map(|l| l.strip_prefix("CapEff:\t")).unwrap();
+        let sys_resource = u64::from_str_radix(effective, 16).unwrap() & (1 << 24) != 0;
+        if !rustix::process::getuid().is_root() || !sys_resource {
+            eprintln!("skipping: needs root with CAP_SYS_RESOURCE");
             return;
         }
         use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
