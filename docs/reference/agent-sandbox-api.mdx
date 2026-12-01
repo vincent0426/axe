@@ -307,7 +307,7 @@ Runs a command with bounded output and reports the outcome instead of failing.
 | `config` | ProcessConfig | What to run. |
 | `stdout_limit_bytes` | optional uint64 | Bytes kept from stdout. Unset uses `--execute-default-stdout-limit-bytes`, or `--execute-max-stdout-limit-bytes` when no default is set. Must be positive and at most the maximum when one is set; otherwise `INVALID_ARGUMENT`. Whatever the request or flags say, axed keeps at most 256 MiB. |
 | `stderr_limit_bytes` | optional uint64 | The same for stderr. |
-| `time_limit` | Duration | Kill the tree after this much running time. Unset uses `--execute-default-time-limit`, or `--execute-max-time-limit` when no default is set. Must be positive and at most `--execute-max-time-limit` when that is set; otherwise `INVALID_ARGUMENT`. |
+| `time_limit` | Duration | Kill the tree after this much running time. Unset uses `--execute-default-time-limit`, or `--execute-max-time-limit` when no default is set. Must be a valid protobuf duration, positive, at most about 292 years (Go's `time.Duration`), and at most `--execute-max-time-limit` when that is set; otherwise `INVALID_ARGUMENT`. |
 
 | Response field | Type | Meaning |
 | --- | --- | --- |
@@ -330,6 +330,8 @@ Writes `input` bytes to the process's stdin, or closes it with `eof`. An empty p
 | Unknown process, including a `Start` process that has finished | `NOT_FOUND` |
 | `eof` on a PTY process (write `0x04` instead) | `FAILED_PRECONDITION` |
 | Writing after `eof` | `FAILED_PRECONDITION` |
+
+A second `eof` succeeds and does nothing.
 
 ### SendSignal
 
