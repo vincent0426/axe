@@ -119,8 +119,11 @@ fn read_file(path: &Path) -> Result<Sha, String> {
 
 /// Reloads `token` from `path` whenever an entry in its directory changes
 /// (which covers editors that replace the file and Kubernetes swapping a
-/// Secret's symlinks) and on SIGHUP. Runs until the runtime stops.
-pub async fn watch_file(token: Token, path: PathBuf) {
+/// Secret's symlinks) and on SIGHUP. The watch and the signal handler are in
+/// place when this returns, and the file is reread then, so a change made
+/// since `token` was read is not missed. The future runs until the runtime
+/// stops.
+pub fn watch_file(token: Token, path: PathBuf) -> impl std::future::Future<Output = ()> {
     let mut hup = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) {
         Ok(s) => Some(s),
         Err(e) => {
@@ -131,26 +134,29 @@ pub async fn watch_file(token: Token, path: PathBuf) {
     let inotify = watch_dir(&path)
         .inspect_err(|e| tracing::warn!(error = %e, "cannot watch the auth token file; reload it with SIGHUP"))
         .ok();
-    let mut buf = [0u8; 4096];
-    loop {
-        tokio::select! {
-            Some(()) = async { hup.as_mut()?.recv().await } => {}
-            Some(changed) = async {
-                let fd = inotify.as_ref()?;
-                Some(fd.readable().await.map(|mut guard| {
-                    // Any event means rereading the file; drain them all.
-                    while rustix::io::read(fd.get_ref().as_fd(), &mut buf).is_ok() {}
-                    guard.clear_ready();
-                }))
-            } => {
-                if let Err(e) = changed {
-                    tracing::warn!(error = %e, "auth token watch failed; reload it with SIGHUP");
-                    return std::future::pending().await;
+    token.reload(&path);
+    async move {
+        let mut buf = [0u8; 4096];
+        loop {
+            tokio::select! {
+                Some(()) = async { hup.as_mut()?.recv().await } => {}
+                Some(changed) = async {
+                    let fd = inotify.as_ref()?;
+                    Some(fd.readable().await.map(|mut guard| {
+                        // Any event means rereading the file; drain them all.
+                        while rustix::io::read(fd.get_ref().as_fd(), &mut buf).is_ok() {}
+                        guard.clear_ready();
+                    }))
+                } => {
+                    if let Err(e) = changed {
+                        tracing::warn!(error = %e, "auth token watch failed; reload it with SIGHUP");
+                        return std::future::pending().await;
+                    }
                 }
+                else => return,
             }
-            else => return,
+            token.reload(&path);
         }
-        token.reload(&path);
     }
 }
 
@@ -234,9 +240,8 @@ mod tests {
         let path = file(dir.path(), "old");
         let token = Token::from_args(None, Some(&path)).unwrap();
         tokio::spawn(watch_file(token.clone(), path.clone()));
-        // Give the watch time to arm, then replace the file the way an
-        // editor or Kubernetes does: write elsewhere and rename over it.
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Replace the file the way an editor or Kubernetes does: write
+        // elsewhere and rename over it.
         let staged = dir.path().join("staged");
         std::fs::write(&staged, "new").unwrap();
         std::fs::rename(&staged, &path).unwrap();
@@ -247,5 +252,15 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         panic!("the replaced token was not loaded");
+    }
+
+    #[tokio::test]
+    async fn a_change_before_the_watch_starts_is_not_missed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = file(dir.path(), "old");
+        let token = Token::from_args(None, Some(&path)).unwrap();
+        std::fs::write(&path, "new").unwrap();
+        let _watch = watch_file(token.clone(), path);
+        assert!(token.valid("new"));
     }
 }
