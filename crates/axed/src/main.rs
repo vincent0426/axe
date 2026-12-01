@@ -251,6 +251,10 @@ fn init_logging(args: &Args) {
 /// `--shutdown-timeout` deadline that the remaining work must meet.
 #[allow(clippy::expect_used, reason = "a select arm guarded by is_some")]
 async fn run(args: Args, original_open_files: Option<u64>) -> Result<Instant, Box<dyn std::error::Error>> {
+    // Before anything is served: a signal that came before its handler
+    // would kill axed outright, leaving its processes running.
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let mut int = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     let rest_port = args.sandboxd.rest_port;
     if args.listen.is_empty() && args.grpc_port == rest_port && rest_port != 0 {
         return Err(format!("--grpc-port and --rest-port must differ (both {})", args.grpc_port).into());
@@ -395,8 +399,6 @@ async fn run(args: Args, original_open_files: Option<u64>) -> Result<Instant, Bo
         "axed listening"
     );
 
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    let mut int = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     // A server that stops on its own still takes the normal shutdown path,
     // so the processes it leaves are stopped rather than orphaned.
     let failure: Option<String> = loop {
