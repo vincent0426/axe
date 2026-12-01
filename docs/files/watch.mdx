@@ -67,7 +67,7 @@ With `recursive`, axed watches the directory and every subdirectory below it. It
 
 A file created inside a new directory in the instant before axed starts watching that directory is not reported. If you need every file, list a new directory when you see its `CREATE`.
 
-If some subdirectories cannot be watched, usually because the kernel's inotify watch limit (`fs.inotify.max_user_watches`) is reached, you get one non-terminal error that counts them and names the first few. `axectl watch` prints it as:
+If some subdirectories cannot be watched, usually because the kernel's inotify watch limit (`fs.inotify.max_user_watches`) is reached, or because their path from the sandbox root is longer than 4,096 bytes (`PATH_MAX`), you get one non-terminal error that counts them and names the first few. `axectl watch` prints it as:
 
 ```text
 axectl: watch: recursive watch incomplete: 1200 subdirectories could not be watched: ...

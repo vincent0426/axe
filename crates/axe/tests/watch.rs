@@ -118,8 +118,8 @@ async fn recursive_watch_of_a_very_deep_tree_does_not_overflow() {
         dir = openat(&dir, "d", OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty()).unwrap();
     }
     let root = Root::new(tmp.path()).unwrap();
-    // Past the kernel's inotify watch limit the watch is incomplete and
-    // says so; it must not take the process down either way.
+    // Too deep to cover whole, so the watch is incomplete and says so; it
+    // must not take the process down.
     Watcher::new(&root, ".", true).unwrap();
 }
 
@@ -204,4 +204,25 @@ async fn a_removed_watched_tree_is_forgotten_and_watching_continues() {
     collect_until(&mut w, |e| e.contains(&change(ChangeKind::Create, "big"))).await;
     std::fs::write(tmp.path().join("big/again"), "x").unwrap();
     collect_until(&mut w, |e| e.contains(&change(ChangeKind::Create, "big/again"))).await;
+}
+
+#[tokio::test]
+async fn recursive_watch_leaves_out_directories_past_path_max_and_says_so() {
+    use rustix::fs::{Mode, OFlags, mkdirat, openat};
+    let tmp = tempfile::tempdir().unwrap();
+    // 17 levels of 255-byte names: the deepest path is longer than PATH_MAX.
+    let name = "n".repeat(255);
+    let mut dir: std::os::fd::OwnedFd = std::fs::File::open(tmp.path()).unwrap().into();
+    for _ in 0..17 {
+        mkdirat(&dir, name.as_str(), Mode::from_raw_mode(0o755)).unwrap();
+        dir = openat(&dir, name.as_str(), OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty()).unwrap();
+    }
+    let root = Root::new(tmp.path()).unwrap();
+    let mut w = Watcher::new(&root, "", true).unwrap();
+    let events = tokio::time::timeout(Duration::from_secs(3), w.next_batch(WINDOW)).await.expect("nothing reported");
+    let events = events.unwrap();
+    assert!(
+        matches!(events.as_slice(), [Event::Error { message, terminal: false }] if message.contains(" 1 subdirectories")),
+        "{events:?}"
+    );
 }

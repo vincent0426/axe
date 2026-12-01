@@ -65,6 +65,10 @@ const MAX_REPORTED_FAILURES: usize = 16;
 pub const MAX_BATCH_EVENTS: usize = 4096;
 /// New directories waiting for their contents to be watched.
 const MAX_QUEUED_SCANS: usize = 4096;
+/// Longest root-relative path of a watched directory: `PATH_MAX`. Every
+/// watch records its path, so without a cap a deep chain costs memory
+/// quadratic in its depth.
+const MAX_PATH_BYTES: usize = libc::PATH_MAX as usize;
 
 /// Subdirectories a recursive watch could not cover: a count, and the first
 /// few by name. A huge tree past the inotify limit fails on every one.
@@ -160,6 +164,9 @@ impl Shared {
     /// wanted; the lock spans the syscall, so an event for the new watch
     /// is never read before its path is recorded.
     fn add(&self, dir: &OwnedFd, rel: &Path, scan: Option<&Path>) -> rustix::io::Result<Option<i32>> {
+        if rel.as_os_str().len() > MAX_PATH_BYTES {
+            return Err(Errno::NAMETOOLONG);
+        }
         let mut dirs = self.dirs();
         if scan.is_some() && dirs.scanning.as_deref() != scan {
             return Ok(None);
