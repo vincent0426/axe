@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use axe::fs::Root;
-use axe::watch::{ChangeKind, Event, Watcher};
+use axe::watch::{ChangeKind, Event, MAX_BATCH_EVENTS, Watcher};
 
 const WINDOW: Duration = Duration::from_millis(50);
 
@@ -138,7 +138,8 @@ async fn a_flood_of_events_is_split_into_bounded_batches() {
         b.write_all(b"x").unwrap();
     }
     let first = w.next_batch(WINDOW).await.unwrap();
-    assert!(first.len() <= 8192, "one batch held {} events", first.len());
+    // The last read may overshoot by one buffer of 16 KiB, at least 16 bytes per event.
+    assert!(first.len() <= MAX_BATCH_EVENTS + 1024, "one batch held {} events", first.len());
     let mut writes = first.len();
     while writes < WRITES {
         let batch = tokio::time::timeout(Duration::from_secs(3), w.next_batch(WINDOW)).await.expect("events lost");
@@ -173,13 +174,14 @@ async fn recursive_watch_covers_a_tree_moved_in() {
     std::fs::rename(tmp.path().join("staging/x"), tmp.path().join("root/x")).unwrap();
     collect_until(&mut w, |e| e.contains(&change(ChangeKind::Create, "x"))).await;
 
-    // The contents are covered in the background; keep touching until they are.
+    // The contents are covered in the background; keep touching until they
+    // are. A write there before then makes no event, so do not wait for one.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     for i in 0.. {
         assert!(tokio::time::Instant::now() < deadline, "x/y/z was never watched");
         let name = format!("x/y/z/f{i}");
         std::fs::write(tmp.path().join("root").join(&name), "x").unwrap();
-        let batch = w.next_batch(WINDOW).await.unwrap();
+        let batch = tokio::time::timeout(WINDOW * 4, w.next_batch(WINDOW)).await.unwrap_or(Ok(Vec::new())).unwrap();
         if batch.contains(&change(ChangeKind::Create, &name)) {
             break;
         }
