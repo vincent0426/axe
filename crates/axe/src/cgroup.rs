@@ -210,7 +210,16 @@ impl Cgroup {
     }
 
     pub fn is_frozen(&self) -> bool {
-        self.read("cgroup.events").is_ok_and(|e| e.lines().any(|l| l.trim() == "frozen 1"))
+        self.event("frozen 1")
+    }
+
+    /// Whether any task is in the cgroup.
+    pub fn is_populated(&self) -> bool {
+        self.event("populated 1")
+    }
+
+    fn event(&self, line: &str) -> bool {
+        self.read("cgroup.events").is_ok_and(|e| e.lines().any(|l| l.trim() == line))
     }
 
     /// Kills every task in the cgroup. Without `cgroup.kill` the cgroup is

@@ -77,7 +77,7 @@ Time spent stopped by `System.Freeze` is not suspended time. The sandbox keeps r
 
 ## Before a snapshot: Freeze
 
-`System.Freeze` stops every running process tree through its cgroup (`cgroup.freeze`), so nothing changes state while the platform captures memory. It waits for every tree to change state, up to `timeout` (0 means 5 seconds), and returns `changed` and `total`.
+`System.Freeze` stops every process tree through its cgroup (`cgroup.freeze`), so nothing changes state while the platform captures memory. That includes background jobs a finished command left running, as an Agent Sandbox command does. It waits for every tree to change state, up to `timeout` (0 means 5 seconds), and returns `changed` and `total`, the number of trees that had tasks in them.
 
 <Tabs>
   <Tab title="axectl">

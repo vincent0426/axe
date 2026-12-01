@@ -541,40 +541,42 @@ impl Supervisor {
         })
     }
 
-    /// Freezes (or thaws) every running process tree through its cgroup, as
-    /// a quiesce point before a snapshot. Returns how many trees changed
-    /// state before `timeout`. From a freeze until the thaw, spawns fail
-    /// with `Frozen`, so no process runs while the rest are stopped.
-    pub async fn set_frozen(&self, frozen: bool, timeout: Duration) -> Result<usize> {
+    /// Freezes (or thaws) every process tree through its cgroup, as a
+    /// quiesce point before a snapshot: running processes, and what
+    /// finished ones left running ([`Leftovers::Leave`]). Returns how many
+    /// trees changed state before `timeout`, and how many there were. From
+    /// a freeze until the thaw, spawns fail with `Frozen`, so no process
+    /// runs while the rest are stopped.
+    pub async fn set_frozen(&self, frozen: bool, timeout: Duration) -> Result<(usize, usize)> {
         if self.cgroups.is_none() {
             return Err(Error::FailedPrecondition("freezing processes requires cgroup v2 delegation".into()));
         }
         // Spawns already launching finish first, so none escapes the freeze.
-        loop {
+        let mut trees: Vec<Arc<Cgroup>> = loop {
             {
                 let mut reg = self.lock();
                 reg.frozen = frozen;
                 if reg.starting.is_empty() {
-                    break;
+                    break reg.processes.values().filter_map(|e| e.process.cgroup.clone()).collect();
                 }
             }
             tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-        let running: Vec<_> = self.list().into_iter().filter(|p| matches!(p.status(), Status::Running)).collect();
-        let cgroups: Vec<_> = running.iter().filter_map(|p| p.cgroup.as_deref()).collect();
-        let requested = crate::cgroup::request_frozen_all(&cgroups, frozen).inspect_err(|_| {
+        };
+        trees.extend(self.lingering().iter().cloned());
+        let trees: Vec<_> = trees.iter().map(|cg| &**cg).filter(|cg| cg.is_populated()).collect();
+        let requested = crate::cgroup::request_frozen_all(&trees, frozen).inspect_err(|_| {
             if frozen {
                 self.lock().frozen = false;
             }
         })?;
-        let deadline = tokio::time::Instant::now() + timeout;
-        loop {
-            let done = requested.iter().filter(|cg| cg.is_frozen() == frozen).count();
-            if done == requested.len() || tokio::time::Instant::now() >= deadline {
-                return Ok(done);
+        let changed = || requested.iter().filter(|cg| cg.is_frozen() == frozen).count();
+        let settled = async {
+            while changed() < requested.len() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
             }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        };
+        let _ = tokio::time::timeout(timeout, settled).await;
+        Ok((changed(), requested.len()))
     }
 
     /// Whether processes are frozen: from [`Supervisor::set_frozen`] with
@@ -672,5 +674,37 @@ fn fingerprint(command: &Command, opts: &SpawnOptions) -> u64 {
 async fn wait_all<F: std::future::Future>(futs: impl Iterator<Item = F>) {
     for f in futs {
         f.await;
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::disallowed_methods, reason = "tests remove the cgroup they made")]
+mod tests {
+    use super::*;
+    use crate::cgroup::tests::test_cgroup;
+    use crate::process::{Leftovers, WorkDir};
+
+    /// A background job whose leader exited ([`Leftovers::Leave`]) must stop
+    /// with everything else, or it keeps changing state during a snapshot.
+    #[tokio::test]
+    async fn freezing_stops_trees_that_finished_processes_left_running() {
+        let Some(base) = test_cgroup() else { return };
+        let sup = Supervisor::new(Config::default(), Some(Cgroups::for_test(&base))).unwrap();
+        let mut command = Command::new(["sh", "-c", "sleep 30 >/dev/null 2>&1 &"], WorkDir::new("/".into()));
+        command.leftovers = Leftovers::Leave;
+        let (process, _) = sup.spawn(command, SpawnOptions::default()).unwrap();
+        process.wait().await;
+        while sup.lingering().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        let job = Arc::clone(&sup.lingering()[0]);
+
+        assert_eq!(sup.set_frozen(true, Duration::MAX).await.unwrap(), (1, 1), "an unbounded wait is allowed");
+        assert!(job.is_frozen());
+        assert_eq!(sup.set_frozen(false, Duration::from_secs(5)).await.unwrap(), (1, 1));
+        assert!(!job.is_frozen());
+
+        sup.shutdown(Duration::ZERO).await;
+        let _ = std::fs::remove_dir(&base);
     }
 }

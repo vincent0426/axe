@@ -506,7 +506,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Without cgroups, processes run in their own process groups under rlimits, `cpu_millis` is refused, and `supervisor.set_frozen(frozen, timeout).await` fails with `Error::FailedPrecondition`. With cgroups, `set_frozen` freezes or thaws every running tree and returns how many changed state before the timeout. From a freeze until the thaw, `spawn` and `capture` fail with `Error::Frozen`, so nothing starts while the rest are stopped; `supervisor.is_frozen()` tells whether that is the case.
+Without cgroups, processes run in their own process groups under rlimits, `cpu_millis` is refused, and `supervisor.set_frozen(frozen, timeout).await` fails with `Error::FailedPrecondition`. With cgroups, `set_frozen` freezes or thaws every process tree, including what finished processes left running with `Leftovers::Leave`, and returns how many trees changed state before the timeout and how many there were. From a freeze until the thaw, `spawn` and `capture` fail with `Error::Frozen`, so nothing starts while the rest are stopped; `supervisor.is_frozen()` tells whether that is the case.
 
 `cgroups.reserve_memory(bytes)` sets `memory.min` on the leaf your program moved into, so reclaim takes the supervised trees' memory first. It fails without the memory controller. axed reserves 16 MiB.
 

@@ -104,7 +104,7 @@ impl pb::system_server::System for System {
         let sup = &self.daemon.supervisor;
         // Without cgroups nothing can be frozen, so there is nothing to thaw.
         let thawed = match req.thaw && sup.cgroups().is_some() {
-            true => sup.set_frozen(false, FREEZE_TIMEOUT).await.map_err(status)? as u32,
+            true => sup.set_frozen(false, FREEZE_TIMEOUT).await.map_err(status)?.0 as u32,
             false => 0,
         };
         Ok(Response::new(pb::ConfigureResponse {
@@ -127,8 +127,7 @@ impl pb::system_server::System for System {
         let timeout = req.timeout.map(|d| crate::exec::duration(d, "timeout")).transpose()?.unwrap_or_default();
         let timeout = if timeout.is_zero() { FREEZE_TIMEOUT } else { timeout };
         let sup = &self.daemon.supervisor;
-        let total = sup.list().iter().filter(|p| matches!(p.status(), axe::Status::Running)).count() as u32;
-        let changed = sup.set_frozen(req.frozen, timeout).await.map_err(status)? as u32;
-        Ok(Response::new(pb::FreezeResponse { changed, total }))
+        let (changed, total) = sup.set_frozen(req.frozen, timeout).await.map_err(status)?;
+        Ok(Response::new(pb::FreezeResponse { changed: changed as u32, total: total as u32 }))
     }
 }
