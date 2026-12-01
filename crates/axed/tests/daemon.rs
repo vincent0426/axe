@@ -1798,3 +1798,29 @@ async fn starts_are_refused_while_frozen_and_configure_thaws() {
     assert!(!system.health(pb::HealthRequest {}).await.unwrap().into_inner().frozen);
     procs.start(start_request(spec("true"))).await.expect("starts work again after the thaw");
 }
+
+/// With `--on-sigterm stay`, SIGTERM only reports the eviction. SIGINT
+/// shuts down: processes are stopped while the listeners still serve, so
+/// a client waiting on one learns why it ended, and axed exits cleanly.
+#[tokio::test]
+async fn sigterm_can_report_eviction_and_shutdown_stops_processes_before_the_listeners() {
+    let mut d = start(&["--on-sigterm", "stay"]).await;
+    let mut procs = ProcessesClient::new(d.channel.clone());
+    let mut system = SystemClient::new(d.channel.clone());
+    let p = procs.start(start_request(spec("sleep 60"))).await.unwrap().into_inner();
+    let waiting = tokio::spawn(async move { wait(&mut procs, &p.id).await });
+    // SAFETY: signals the daemon this test started.
+    unsafe { libc::kill(d.child.id() as i32, libc::SIGTERM) };
+    settle_async("SIGTERM reports the eviction", || {
+        let mut system = system.clone();
+        async move { system.health(pb::HealthRequest {}).await.unwrap().into_inner().eviction_pending }
+    })
+    .await;
+    assert!(system.health(pb::HealthRequest {}).await.unwrap().into_inner().ready, "still serving after SIGTERM");
+
+    // SAFETY: as above.
+    unsafe { libc::kill(d.child.id() as i32, libc::SIGINT) };
+    let ended = tokio::time::timeout(Duration::from_secs(10), waiting).await.unwrap().unwrap();
+    assert_eq!(exit_reason(&ended), pb::ExitReason::Shutdown);
+    assert!(d.child.wait().unwrap().success());
+}
