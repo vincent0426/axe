@@ -85,13 +85,13 @@ Everything else in the templates stays as it is: `runAsNonRoot`, `allowPrivilege
 
 ## Flags
 
-axed accepts sandboxd's command line as Go parses it: every sandboxd flag with the same defaults except `--stream-chunk-size` (see [compatibility](/reference/sandboxd-compatibility)), single-dash flags such as `-root-dir`, Go durations such as `1.5s`, and controller-runtime's `--zap-*` logging flags. Existing `command` and `args` work unchanged.
+axed accepts sandboxd's command line as Go parses it: every sandboxd flag with the same defaults (`--stream-chunk-size`'s default of `0` selects a larger size; see [compatibility](/reference/sandboxd-compatibility)), single-dash flags such as `-root-dir`, Go durations such as `1.5s`, and controller-runtime's `--zap-*` logging flags. Existing `command` and `args` work unchanged.
 
 axed also has its own flags, such as `--retain`, `--output-budget` and `--cgroups`. See the [axed reference](/reference/axed) for all of them, and [sandboxd compatibility](/reference/sandboxd-compatibility) for every place axed intentionally behaves differently.
 
 ## Try it locally
 
-Run the image with the same restrictions a sandbox pod has: a non-root user, no capabilities, no privilege escalation, and a writable workspace.
+Build it as `axe` (`docker build -t axe .`) and run it with the same restrictions a sandbox pod has: a non-root user, no capabilities, no privilege escalation, and a writable workspace.
 
 ```sh
 docker run -d --name axe-pod --user 1000:1000 --cap-drop ALL --security-opt no-new-privileges \
