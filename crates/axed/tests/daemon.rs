@@ -765,6 +765,17 @@ async fn serves_over_vsock_and_trusts_only_the_host_without_auth() {
     };
     assert_eq!(health(port).await, Ok(true));
     health(open).await.expect_err("a local peer reached an auth=none vsock listener");
+
+    // Refusing local peers must not slow the listener down for the host.
+    use tokio::io::AsyncReadExt;
+    let started = Instant::now();
+    let refused = (0..40).map(|_| async move {
+        let mut conn = vsock_connect(1, open).unwrap();
+        let _ = conn.read(&mut [0; 1]).await;
+    });
+    futures::future::join_all(refused).await;
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(1), "40 local peers took {took:?} to refuse");
 }
 
 fn vsock_connect(cid: u32, port: u32) -> std::io::Result<tokio::net::UnixStream> {

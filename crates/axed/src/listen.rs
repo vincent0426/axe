@@ -317,11 +317,14 @@ impl Acceptor {
                     // SAFETY: accept4 returned a new descriptor we now own.
                     Ok(Ok(c)) => {
                         let std = unsafe { std::os::unix::net::UnixStream::from_raw_fd(c) };
+                        // Not an accept failure: the next accept must not
+                        // back off, or code in the guest could stall the
+                        // host's connections by connecting over and over.
                         if *host_only && vsock_peer_is_local(&std)? {
-                            return Err(io::Error::new(
-                                io::ErrorKind::PermissionDenied,
-                                "refused a vsock connection from inside the guest on an auth=none listener",
-                            ));
+                            tracing::debug!(
+                                "refused a vsock connection from inside the guest on an auth=none listener"
+                            );
+                            continue;
                         }
                         return Ok(Conn::Unix(UnixStream::from_std(std)?));
                     }
