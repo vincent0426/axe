@@ -16,7 +16,7 @@ Starting with the first tagged version, each release publishes images to the Git
 
 | Image | Contents |
 | --- | --- |
-| `ghcr.io/vincent0426/axe:X.Y.Z` | The [default image](#the-default-image). Also tagged `X.Y` and `latest`. |
+| `ghcr.io/vincent0426/axe:X.Y.Z` | The [default image](#the-default-image). Also tagged `X.Y` and `latest`, except for prereleases. |
 | `ghcr.io/vincent0426/axe:X.Y.Z-static` | The [static binaries](#the-static-binaries) alone. |
 
 Both are built for `linux/amd64` and `linux/arm64`. Each release also attaches `axed` and `axectl` as static musl archives for `x86_64` and `aarch64`, a `SHA256SUMS` file and an SPDX SBOM. Each release signs its images and checksums with Sigstore keyless signing and records build provenance.

@@ -94,7 +94,7 @@ Every process reserves its full retention from a global budget, `axed --output-b
 When a new start does not fit, axed evicts the oldest finished process records until it does. If running processes alone hold the whole budget or every slot, the start fails with `RESOURCE_EXHAUSTED`:
 
 ```text
-axectl: resource exhausted: running processes hold the whole budget (3 processes, 3145728 output bytes reserved)
+axectl: resource exhausted (BUDGET_EXHAUSTED): running processes hold the whole budget (3 processes, 3145728 output bytes reserved)
 ```
 
 To fit more concurrent processes, lower their retention or raise `--output-budget`. The budget is never smaller than `--max-retain`.

@@ -39,7 +39,7 @@ AXE is one implementation of that component that any platform can use. It keeps 
 ## Quickstart
 
 > [!NOTE]
-> **Prebuilt images.** No version has been released yet, so build from a checkout as shown below. Starting with the first tagged version, each release publishes `ghcr.io/vincent0426/axe:X.Y.Z` (the default image, also tagged `X.Y` and `latest`) and `ghcr.io/vincent0426/axe:X.Y.Z-static` for amd64 and arm64, and attaches static binaries to its [GitHub release](https://github.com/vincent0426/axe/releases). See [Installation](https://axe-engine.mintlify.site/installation#prebuilt-images).
+> **Prebuilt images.** No version has been released yet, so build from a checkout as shown below. Starting with the first tagged version, each release publishes `ghcr.io/vincent0426/axe:X.Y.Z` (the default image, also tagged `X.Y` and `latest` except for prereleases) and `ghcr.io/vincent0426/axe:X.Y.Z-static` for amd64 and arm64, and attaches static binaries to its [GitHub release](https://github.com/vincent0426/axe/releases). See [Installation](https://axe-engine.mintlify.site/installation#prebuilt-images).
 
 ### Replace sandboxd
 

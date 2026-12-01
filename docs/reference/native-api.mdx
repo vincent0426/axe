@@ -367,7 +367,7 @@ Streams the entries of a directory in lexical order, each directory before its c
 | `path` | string | The directory. |
 | `depth` | uint32 | `1` lists direct children; `0` means unlimited. |
 
-Symlinks are reported with their target's metadata and never descended into. Broken symlinks and symlinks that point outside the root are left out. A listing of any depth, direct children included, fails with `INVALID_ARGUMENT` once it passes 100,000 entries, or once the names it returns, each a path from the listed directory, add up to more than 32 MiB. The whole listing is read before the first entry is sent.
+Symlinks are reported with their target's metadata and never descended into. Broken symlinks and symlinks that point outside the root are left out. A listing of any depth, direct children included, fails with `INVALID_ARGUMENT` once it passes 100,000 entries, or once the names it returns, each a path from the listed directory, add up to more than 32 MiB. A `path` that is a file, not a directory, fails with `ALREADY_EXISTS`. The whole listing is read before the first entry is sent.
 
 ### MakeDir
 

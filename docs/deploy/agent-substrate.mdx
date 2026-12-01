@@ -33,7 +33,7 @@ By default axed also serves the Kubernetes Agent Sandbox API, including a REST l
 
 ## Point the wakeup probe at /readyz
 
-axed serves `GET /readyz` on `--rest-port` (8080 by default), as `ate-env-guest` does, so the template's wakeup probe needs only the port changed. It answers without a token, the same as `GET /v1/health`, and returns 503 while axed shuts down. A gRPC probe can use `grpc.health.v1` on any listener instead.
+`ate-env-guest` serves the guest API and `GET /readyz` together on one port (`:80` by default). axed splits them: the guest API is on `--grpc-port` (9090 by default) and any `--listen` endpoint, and `GET /readyz` is on `--rest-port` (8080 by default). Point clients of the guest API at the gRPC port; the template's wakeup probe needs only its port changed. It answers without a token, the same as `GET /v1/health`, and returns 503 while axed shuts down. A gRPC probe can use `grpc.health.v1` on any listener instead.
 
 ## Check eviction state
 

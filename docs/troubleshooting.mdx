@@ -129,7 +129,7 @@ Processes do not survive an axed restart. See [Design decisions](/design#scope).
 axectl: unauthenticated: missing or invalid bearer token
 ```
 
-axed has a token configured and the call did not carry it. Every call needs it except REST `GET /v1/health` and calls on listeners marked `?auth=none`. gRPC reflection needs it too, so `grpcurl list` fails without it.
+axed has a token configured and the call did not carry it. Every call needs it except REST `GET /v1/health` and `GET /readyz`, `grpc.health.v1`, and calls on listeners marked `?auth=none`. gRPC reflection needs it too, so `grpcurl list` fails without it.
 
 - With `axectl`, set `AXE_TOKEN` or pass `--token`.
 - Other clients send `Authorization: Bearer <token>` or `X-Sandboxd-Token: <token>`, as an HTTP header or gRPC metadata.
@@ -159,7 +159,7 @@ axed caps open client connections at half its descriptor limit, between 16 and 6
 
 ### EMFILE ("Too many open files")
 
-The connection cap leaves the other half of axed's descriptor limit for processes and files. If axed itself runs out anyway, a call fails with `INTERNAL` over gRPC or 500 over REST, with the operating system's message, and failed accepts are retried after a short pause. Processes axed starts have their own descriptor tables. They inherit axed's raised limit unless the start request sets `open_files`, so a process that reports `EMFILE` hit its own limit, not axed's. Raise the hard limit as above. Failed accepts appear at debug level with `AXE_LOG=debug`.
+The connection cap leaves the other half of axed's descriptor limit for processes and files. If axed itself runs out anyway, a call fails with `INTERNAL` over gRPC or 500 over REST, with the operating system's message, and failed accepts are retried after a short pause. Processes axed starts have their own descriptor tables. They get the soft limit axed started with, not the one axed raised for itself, unless the start request sets `open_files`, so a process that reports `EMFILE` hit its own limit, not axed's. Raise the hard limit as above. Failed accepts appear at debug level with `AXE_LOG=debug`.
 
 ### RESOURCE_EXHAUSTED on a watch
 

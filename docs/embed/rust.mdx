@@ -70,7 +70,7 @@ The engine reaps every child of your program from one thread with `wait4(-1)`. I
 
 | Field | Type | Meaning |
 | --- | --- | --- |
-| `retain_bytes` | `usize` | Output kept for replay. `0` selects `Config::default_retain_bytes`. Values above `Config::max_retain_bytes` fail with `Error::InvalidArgument`. Values below `Config::chunk_size` are raised to it. |
+| `retain_bytes` | `usize` | Output kept for replay. `0` selects `Config::default_retain_bytes`. Values above `Config::max_retain_bytes` fail with `Error::LimitExceeded`. Values below `Config::chunk_size` are raised to it. |
 | `keep` | `bool` | Keep the record after exit, so you can look it up, reattach and read the exit. Records that are not kept vanish when the process finishes, and anything left in its process group is killed, unless the command's `leftovers` is `Leftovers::Leave`. |
 | `attach` | `Option<Delivery>` | `Some(Delivery::Lossless)` returns a lossless reader at offset 0: the process blocks when you stop reading and its retention is full, like a terminal. `Some(Delivery::Lossy)` returns a lossy reader that never slows the process and gets `Item::Gap` for evicted bytes. `None` returns no reader. |
 | `name` | `Option<String>` | Unique among running processes. Spawning a second running process with the same name fails with `Error::NameInUse`. The name frees when the process exits, and still finds the most recent kept process with it. |
@@ -169,7 +169,7 @@ It prints:
 [stdout @7] line 2
 [stdout @14] line 3
 [stderr @21] done
-exit code 3, timed out false
+exit code 3, reason Exited
 ```
 
 Offsets count bytes in one log that combines stdout and stderr, so the interleaving survives replay. `Chunk::stream_offset` gives the position within the chunk's own stream, for protocols that address the two separately.
@@ -206,7 +206,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ### Retry a capture safely
 
-`supervisor.capture_once(command, limits, request_id, retain_bytes).await` is a capture you can repeat, for a caller that may lose the first answer, as a client does across a snapshot. The process is kept like a spawn with `keep`, retaining `retain_bytes` of output (`0` for the default), and it runs to the end even if the future is dropped. Repeating the call with the same request id, command and limits collects the first run's process instead of starting another, reading its output back from the retained log, so the command runs once. Once that output or the record is evicted, the repeat fails with `Error::RequestExpired`.
+`supervisor.capture_once(command, limits, request_id, retain_bytes).await` is a capture you can repeat, for a caller that may lose the first answer, as a client does across a snapshot. The process is kept like a spawn with `keep`, retaining `retain_bytes` of output (`0` for the default), and it runs to the end even if the future is dropped. Repeating the call with the same request id, command (its `Limits` included) and `retain_bytes` collects the first run's process instead of starting another, reading its output back from the retained log, so the command runs once. Once that output or the record is evicted, the repeat fails with `Error::RequestExpired`.
 
 ```rust examples/capture_once.rs
 use axe::fs::Root;
@@ -365,6 +365,7 @@ The output log behind `process.output()` is read-only to you. Only the engine wr
 | `Killed` | `process.kill_tree()`, or `supervisor.remove(id, IfRunning::Kill)` of a running process. |
 | `OwnerGone` | An `Owned` handle was dropped while the process ran, including a dropped `capture` future. |
 | `Shutdown` | `supervisor.shutdown` stopped it. |
+| `Unknown` | The leader was reaped but its status was lost; `status` is `ExitStatus::Unknown`. |
 
 When the engine kills a tree, the first cause it acted on wins, whatever status that left. A process that had already exited on its own when the engine acted keeps `Exited` or `Signaled`.
 

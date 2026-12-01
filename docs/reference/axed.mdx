@@ -82,7 +82,7 @@ At startup `axed` raises its soft `RLIMIT_NOFILE` to the hard limit, as Go progr
 </ParamField>
 
 <ParamField path="--max-retain" type="SIZE" default="64MiB">
-  Most output a client may ask to keep per process. A larger request fails with `INVALID_ARGUMENT` (`LIMIT_EXCEEDED`). Raised to at least `--retain` and the chunk size.
+  Most output a client may ask to keep per process. A larger request fails with `INVALID_ARGUMENT` (`LIMIT_EXCEEDED`). Startup fails if `--retain` exceeds it. Raised to at least the chunk size.
 </ParamField>
 
 <ParamField path="--output-budget" type="SIZE" default="256MiB">
@@ -241,7 +241,7 @@ These flags affect only the Agent Sandbox adapter.
   **sandboxd.** The same as the stdout maximum, for stderr.
 </ParamField>
 
-Whatever these flags say, unary execution keeps at most 256 MiB per stream. With no limit configured, `axed` drops output past that and `Execute` fails with `RESOURCE_EXHAUSTED`.
+Whatever these flags say, unary execution keeps at most 256 MiB per stream. `Execute` has no fields to report truncation or a time limit, so it fails with `RESOURCE_EXHAUSTED` when output is truncated, by these limits or by that cap, and when the time limit is exceeded. `ExecuteWithLimits` reports both outcomes in its response.
 
 ## Signals
 

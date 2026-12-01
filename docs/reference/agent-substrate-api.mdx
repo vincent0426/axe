@@ -23,7 +23,7 @@ The services use the same auth as every other gRPC service. With a token configu
 
 | RPC | Supported | Notes |
 | --- | --- | --- |
-| `ProcessService.StartProcess` | Yes | `timeout` counts running time. Without one, `--default-timeout` applies when set. |
+| `ProcessService.StartProcess` | Yes | `timeout` counts running time. Without one, `--default-timeout` applies, or `--max-timeout` when only that is set. |
 | `ProcessService.GetProcess` | Yes | |
 | `ProcessService.StreamProcessOutput` | Yes | Per-stream offsets, exact while the bytes are retained. |
 | `ProcessService.WriteProcessInput` | Yes | |
@@ -61,7 +61,7 @@ Launches a process in the background and returns its `Process` once it is runnin
 | `cwd` | Working directory inside `--root-dir`. Empty means the root. An absolute path under the root is accepted; an absolute path outside it, or a path that climbs above it, fails with `PERMISSION_DENIED`, as in `FileSystemService`. A missing directory fails with `NOT_FOUND`, a non-directory with `INVALID_ARGUMENT`. |
 | `env` | Added to the daemon's environment. |
 | `stdin` | Open a stdin pipe for `WriteProcessInput`. Without it stdin is `/dev/null`. |
-| `timeout` | Kill the process tree with `SIGKILL` after this much running time. Time the sandbox spends suspended does not count, unlike the wall-clock timeout the proto describes. Unset or zero means no timeout; a negative timeout fails with `INVALID_ARGUMENT`. |
+| `timeout` | Kill the process tree with `SIGKILL` after this much running time. Time the sandbox spends suspended does not count, unlike the wall-clock timeout the proto describes. Unset or zero takes `--default-timeout`, or else `--max-timeout`; with neither set, there is no timeout. A negative timeout fails with `INVALID_ARGUMENT`. |
 
 Processes run on pipes; the API has no terminal option. Each keeps `--retain` bytes of output and stays queryable after it exits, until `--max-finished` newer processes have finished or the output budget needs the space.
 
@@ -107,10 +107,10 @@ The response's `bytes_written` is the total bytes written by this call. Writing 
 
 ### SignalProcess
 
-Delivers `signal` to the process group and returns the process state right after.
+Delivers `signal` to the process group and returns the process state as it was just before delivery, so the state is always `RUNNING`.
 
 - `SIGNAL_UNSPECIFIED` (0) or a negative number fails with `INVALID_ARGUMENT` (`signal is required`).
-- axed delivers any positive signal number, including ones the enum does not list.
+- axed delivers any positive signal number, including ones the enum does not list. A number the kernel rejects fails with `INVALID_ARGUMENT`.
 - A process that has exited fails with `FAILED_PRECONDITION`.
 
 ## FileSystemService

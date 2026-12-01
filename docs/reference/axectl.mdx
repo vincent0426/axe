@@ -121,7 +121,7 @@ axectl run [PROCESS OPTIONS] [-a] [-i] [--name NAME] [-l KEY=VALUE]... [--retain
 </ParamField>
 
 <ParamField path="--request-id" type="string">
-  Idempotency key. Running the same command again with the same key prints the first process's id instead of starting another, so a script can retry safely. The same key with a different command fails with `already exists (REQUEST_ID_CONFLICT)`.
+  Idempotency key. Running the same command again with the same key prints the first process's id instead of starting another, so a script can retry safely. The same key with a different command or options fails with `already exists (REQUEST_ID_CONFLICT)`.
 </ParamField>
 
 Uses `Processes.Start`, then `Processes.Attach` with `-a`.
@@ -195,7 +195,7 @@ Columns:
 | `ID` | The process id. |
 | `NAME` | The name, or `-`. |
 | `PID` | The leader's pid, or `-` once it has been reaped. |
-| `STATE` | `running`, or why the process ended: `exited` (on its own), `signaled` (by a signal, `axectl kill` included), `timed-out` (by `--timeout`), `oom-killed` (by the cgroup's memory limit), `killed` (by `rm -f`), `owner-gone` (the `exec` or call that owned it ended) or `shutdown` (axed stopped it). |
+| `STATE` | `running`, or why the process ended: `exited` (on its own), `signaled` (by a signal, `axectl kill` included), `timed-out` (by `--timeout`), `oom-killed` (by the cgroup's memory limit), `killed` (by `rm -f`), `owner-gone` (the `exec` or call that owned it ended), `shutdown` (axed stopped it) or `unknown` (its exit status was lost; `EXIT` is `-1`). |
 | `EXIT` | The exit code, or `-` while running. |
 | `CPU` | CPU seconds, user and system. |
 | `MEM` | Memory in use while running, the peak after exit, or `-` when unknown. |

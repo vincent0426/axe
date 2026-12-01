@@ -61,7 +61,7 @@ You can also give a process a name:
 ```sh
 axectl run --name build -- make
 axectl run --name build -- make
-# axectl: already exists: name "build" belongs to running process 44f52f99...
+# axectl: already exists (NAME_IN_USE): name "build" belongs to running process 44f52f99...
 ```
 
 In the API, every call that takes a process uses `ProcessRef`, a oneof of `id` and `name`. `axectl` treats any argument of exactly 32 hex digits as an id and anything else as a name, so avoid names that look like ids.

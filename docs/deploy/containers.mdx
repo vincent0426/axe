@@ -105,6 +105,6 @@ Set daemon-wide limits on axed's command line:
 | `--max-processes` | `1024` | Processes tracked at once, running or finished |
 | `--max-finished` | `256` | Finished processes kept for reattach |
 
-axed caps client connections at half the descriptor limit (`ulimit -n`), clamped between 16 and 65,536, and splits the cap evenly among the listeners and the REST port. See the [axed reference](/reference/axed) for every flag.
+axed caps client connections at half the hard descriptor limit (`ulimit -Hn`), clamped between 16 and 65,536, and splits the cap evenly among the listeners and the REST port. See the [axed reference](/reference/axed) for every flag.
 
 Set the container's own CPU and memory limits too. They bound axed and everything it runs together.

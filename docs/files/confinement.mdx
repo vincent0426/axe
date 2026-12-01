@@ -78,7 +78,7 @@ Directory walks, such as recursive list, copy, remove and watch, keep only the c
 | Absolute path outside the root | `PERMISSION_DENIED` | Taken relative to the root |
 | More than 40 symlinks, or a loop | `INVALID_ARGUMENT`: too many levels of symbolic links | 400 `INVALID_ARGUMENT` |
 | More than 256 levels deep | `INVALID_ARGUMENT`: path is nested more than 256 levels deep | 400 `INVALID_ARGUMENT` |
-| A component that is missing, or is a file where a directory is needed | `NOT_FOUND` | 404 `NOT_FOUND` |
+| A component that is missing, or an intermediate component that is a file | `NOT_FOUND` | 404 `NOT_FOUND` |
 | Permission denied by the filesystem while resolving | `PERMISSION_DENIED` | 403 `PERMISSION_DENIED` |
 
 For process working directories, the same cases fail the start: `PERMISSION_DENIED` for an escape, `NOT_FOUND` for a missing directory, and `INVALID_ARGUMENT` for a path that is not a directory.

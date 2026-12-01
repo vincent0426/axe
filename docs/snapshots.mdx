@@ -21,7 +21,7 @@ A memory snapshot captures the whole sandbox, so everything axed holds comes bac
 What does not survive is every client connection. Streams such as `Attach`, `Run`, `Watch` and `Files.Write` break, and some platforms (Agent Substrate) cancel them before the snapshot is taken. A replace or create-only upload that had not committed leaves nothing behind. Clients must start watches again.
 
 <Warning>
-  A broken `Run` stream kills its process unless you set `detach`, and a broken `Exec` call kills its process too. Start long-running work with `Start`, or with `Run` and `detach: true`, if it must survive a snapshot.
+  A broken `Run` stream kills its process unless you set `detach`, and a broken `Exec` call without a `request_id` kills its process too. Start long-running work with `Start`, or with `Run` and `detach: true`, if it must survive a snapshot.
 </Warning>
 
 ## Reconnect a client
