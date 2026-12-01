@@ -4,7 +4,7 @@ All notable changes to AXE are recorded here. The format follows [Keep a Changel
 
 ## [Unreleased]
 
-The first public release. Nothing has been tagged yet; this section lists what the first version will contain.
+The first public release. It is compatible with agent-sandbox commit [`36756fe`](https://github.com/kubernetes-sigs/agent-sandbox/commit/36756fec635f943e578436665c225c748f4de0c1) and Agent Substrate env commit [`28041b5`](https://github.com/agent-substrate/env/commit/28041b5fc1946acf6b532ab2e4030dcd0ac7f478), the versions its end-to-end suites test against.
 
 ### Added
 
