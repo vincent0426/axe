@@ -69,8 +69,9 @@ impl Cgroups {
             )));
         }
         mkdir(&leaf_path)?;
+        let has_kill = leaf_path.join("cgroup.kill").exists();
         let base_dir = Arc::new(open_dir(None, &base).context(|| format!("open {}", base.display()))?);
-        remove_stale(&base, &base_dir, leaf);
+        remove_stale(&base, &base_dir, leaf, has_kill);
         for pid in procs {
             // Kernel threads and exiting tasks cannot move; ignore them.
             let _ = fs::write(leaf_path.join("cgroup.procs"), pid.to_string());
@@ -86,7 +87,6 @@ impl Cgroups {
                 tracing::warn!(controller = c, error = %e, "cgroup controller unavailable; limits that need it will fail");
             }
         }
-        let has_kill = leaf_path.join("cgroup.kill").exists();
         if !has_kill {
             tracing::info!("no cgroup.kill; trees are killed by freezing them and killing each task");
         }
@@ -347,9 +347,8 @@ pub(crate) fn request_frozen_all<'a>(cgroups: &[&'a Cgroup], frozen: bool) -> Re
 
 /// Removes per-process cgroups (`p` and a process id) left by an earlier
 /// run, with whatever still runs in them. `leaf` is never one of them.
-fn remove_stale(base: &Path, base_dir: &Arc<OwnedFd>, leaf: &str) {
+fn remove_stale(base: &Path, base_dir: &Arc<OwnedFd>, leaf: &str, has_kill: bool) {
     let Ok(entries) = fs::read_dir(base) else { return };
-    let has_kill = base.join("cgroup.kill").exists();
     for e in entries.flatten() {
         let name = e.file_name();
         let stale = name
@@ -442,7 +441,7 @@ pub(crate) mod tests {
         for d in ["p1", "p23", id.as_str(), "axed", "p", "px1", "other", "pab12"] {
             fs::create_dir(base.path().join(d)).unwrap();
         }
-        remove_stale(base.path(), &Cgroups::for_test(base.path()).base_dir, "pab12");
+        remove_stale(base.path(), &Cgroups::for_test(base.path()).base_dir, "pab12", false);
         let mut left: Vec<_> =
             fs::read_dir(base.path()).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
         left.sort();
