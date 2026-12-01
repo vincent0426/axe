@@ -220,10 +220,11 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/assets"
           mv "$RUNNER_TEMP"/dist/*.tar.gz "$RUNNER_TEMP/assets/"
-      # Cargo.lock lists every crate compiled into the binaries.
+      # Cargo.lock alone: scanning the checkout would also list the actions
+      # in .github/workflows as if they were in the binaries.
       - uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
         with:
-          path: .
+          file: Cargo.lock
           format: spdx-json
           output-file: ${{ runner.temp }}/assets/axe-${{ needs.gate.outputs.version }}.spdx.json
           upload-artifact: false
