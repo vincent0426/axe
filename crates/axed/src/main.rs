@@ -195,7 +195,7 @@ impl Daemon {
         if spec.is_empty() {
             return Ok(self.default_user);
         }
-        exec::user(spec).await
+        exec::user(spec).await.map(Some)
     }
 }
 
@@ -206,7 +206,7 @@ const OWN_OOM_SCORE_ADJ: i32 = -900;
 /// Memory set aside for axed with `memory.min` on its own cgroup leaf.
 const MEMORY_RESERVE: u64 = 16 << 20;
 
-#[allow(clippy::expect_used, reason = "startup invariants: the runtime builder and a select arm guarded by is_some")]
+#[allow(clippy::expect_used, reason = "building the runtime fails only if the system cannot start threads")]
 fn main() {
     let args = Args::parse_from(agent_sandbox::flags::normalize(std::env::args_os()));
     init_logging(&args);
@@ -249,7 +249,7 @@ fn init_logging(args: &Args) {
 
 /// Serves until a shutdown signal, then shuts down gracefully. Returns the
 /// `--shutdown-timeout` deadline that the remaining work must meet.
-#[allow(clippy::expect_used, reason = "startup invariants: the runtime builder and a select arm guarded by is_some")]
+#[allow(clippy::expect_used, reason = "a select arm guarded by is_some")]
 async fn run(args: Args, original_open_files: Option<u64>) -> Result<Instant, Box<dyn std::error::Error>> {
     let rest_port = args.sandboxd.rest_port;
     if args.listen.is_empty() && args.grpc_port == rest_port && rest_port != 0 {

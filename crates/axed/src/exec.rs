@@ -30,14 +30,11 @@ pub fn duration(d: prost_types::Duration, name: &str) -> Result<std::time::Durat
 
 /// Resolves "name", "uid" or "uid:gid" against /etc/passwd, on the blocking
 /// pool since it reads a file.
-pub async fn user(spec: String) -> Result<Option<User>, Status> {
-    if spec.is_empty() {
-        return Ok(None);
-    }
+pub async fn user(spec: String) -> Result<User, Status> {
     let resolved = tokio::task::spawn_blocking(move || User::resolve(&spec))
         .await
         .map_err(|e| Status::internal(format!("user lookup: {e}")))?;
-    resolved.map(Some).map_err(|e| match e {
+    resolved.map_err(|e| match e {
         axe::Error::InvalidArgument(m) => Status::invalid_argument(m),
         axe::Error::NotFound(m) => Status::not_found(m),
         e => Status::internal(e.to_string()),
