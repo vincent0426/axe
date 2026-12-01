@@ -45,7 +45,7 @@ You need Docker, `git` and `openssl`.
     `axectl info` prints the daemon's version, instance id, and limits. In a script or CI job with no terminal, use `-i` instead of `-it`.
 
     <Tip>
-      On Linux you can run `axectl` on the host instead. Start axed with `-p 9090:9090` added to `docker run` so the port is published, copy `axectl` out of the image with `docker create` and `docker cp` (see [Installation](/installation#the-static-binaries)), and set `AXE_ADDR=127.0.0.1:9090` and `AXE_TOKEN="$(cat token)"`.
+      On Linux you can run `axectl` on the host instead. Start axed with `-p 9090:9090` added to `docker run` so the port is published, copy `/usr/local/bin/axectl` out of the image with `docker create` and `docker cp` (as [Installation](/installation#the-static-binaries) does from the `static` image), and set `AXE_ADDR=127.0.0.1:9090` and `AXE_TOKEN="$(cat token)"`.
     </Tip>
   </Step>
 
@@ -60,15 +60,15 @@ You need Docker, `git` and `openssl`.
   </Step>
 
   <Step title="Check on it">
-    List processes. The `OUTPUT` column is the number of bytes the process has written so far.
+    List processes. The `OUTPUT` column is the number of bytes the process has written so far. `CPU` and `MEM` end in `*` because, without a cgroup, they cover only the leader.
 
     ```sh
     axectl ps
     ```
 
     ```text
-    ID                                NAME         PID      STATE      EXIT     OUTPUT  COMMAND
-    3488d52e997f479ea52172b7bef35c29  build        19       running    -            35  sh -c for i in $(seq 1 300); do echo step $i; sleep 1; done
+    ID                                NAME         PID      STATE      EXIT      CPU       MEM    OUTPUT  COMMAND
+    3488d52e997f479ea52172b7bef35c29  build        19       running    -        0.0*   1.2MiB*        35  sh -c for i in $(seq 1 300); do echo step $i; sleep 1; done
     ```
 
     Print everything retained so far with `axectl logs build`.
@@ -110,7 +110,7 @@ You need Docker, `git` and `openssl`.
     axectl wait build; echo $?
     ```
 
-    It prints `143`. A process killed by a signal reports 128 plus the signal number, and SIGTERM is 15. Remove the finished record with `axectl rm build`.
+    `axectl wait` prints `signaled 143`, and `echo` prints `143`. A process killed by a signal reports 128 plus the signal number, and SIGTERM is 15. Remove the finished record with `axectl rm build`.
   </Step>
 
   <Step title="Clean up">
