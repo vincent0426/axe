@@ -191,7 +191,7 @@ impl Cgroup {
     }
 
     fn write(&self, file: &str, value: &str) -> io::Result<()> {
-        self.file(file, OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC)?.write_all(value.as_bytes())
+        self.file(file, OFlags::WRONLY | OFlags::TRUNC)?.write_all(value.as_bytes())
     }
 
     fn read(&self, file: &str) -> io::Result<String> {
@@ -381,8 +381,38 @@ fn read_pids(path: &Path) -> Result<Vec<u32>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// A fresh cgroup under this process's own, or `None` without a
+    /// writable cgroup v2 hierarchy.
+    pub(crate) fn test_cgroup() -> Option<PathBuf> {
+        let own = fs::read_to_string("/proc/self/cgroup").ok()?;
+        let rel = own.lines().find_map(|l| l.strip_prefix("0::"))?;
+        let dir = Path::new("/sys/fs/cgroup")
+            .join(rel.trim_start_matches('/'))
+            .join(format!("axe-test-{}", ProcessId::random()));
+        match fs::create_dir(&dir) {
+            Ok(()) => Some(dir),
+            Err(e) => {
+                eprintln!("skipping: no writable cgroup v2 ({e})");
+                None
+            }
+        }
+    }
+
+    /// cgroupfs refuses to create files, with EACCES: an interface file the
+    /// kernel lacks, such as `memory.swap.max` without swap accounting,
+    /// must still read as missing.
+    #[test]
+    fn an_interface_file_the_kernel_lacks_is_not_found() {
+        let Some(base) = test_cgroup() else { return };
+        let cg = Cgroups::for_test(&base).create(ProcessId::random(), &Limits::default()).unwrap();
+        let err = cg.write("memory.swap.max.absent", "0").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound, "{err}");
+        cg.destroy();
+        let _ = fs::remove_dir(&base);
+    }
 
     #[test]
     fn an_existing_per_process_cgroup_is_never_reused() {
@@ -420,11 +450,13 @@ mod tests {
         let cgroups = Cgroups::for_test(base.path());
         let cg = |name: &str| {
             fs::create_dir(base.path().join(name)).unwrap();
+            fs::write(base.path().join(name).join("cgroup.freeze"), "0").unwrap();
             Cgroup::open(base.path(), &cgroups.base_dir, name.into(), true).unwrap()
         };
         let (live, gone, broken) = (cg("live"), cg("gone"), cg("broken"));
-        fs::remove_dir(&gone.path).unwrap();
-        fs::create_dir_all(broken.path.join("cgroup.freeze")).unwrap();
+        fs::remove_dir_all(&gone.path).unwrap();
+        fs::remove_file(broken.path.join("cgroup.freeze")).unwrap();
+        fs::create_dir(broken.path.join("cgroup.freeze")).unwrap();
         let freeze_state = || fs::read_to_string(live.path.join("cgroup.freeze")).unwrap();
 
         let done = request_frozen_all(&[&live, &gone], true).unwrap();
@@ -444,6 +476,7 @@ mod tests {
         #[allow(clippy::zombie_processes, reason = "the reaper thread waits for every child")]
         let child = crate::reaper::Reaper::global().spawn_locked(|| sleep.spawn().map(|c| c.id() as i32)).unwrap();
         fs::write(dir.path().join("cgroup.procs"), format!("{}\n", child.pid)).unwrap();
+        fs::write(dir.path().join("cgroup.freeze"), "0").unwrap();
         let base = dir.path().parent().unwrap();
         let name = dir.path().file_name().unwrap().to_str().unwrap().to_string();
         let cg = Cgroup::open(base, &Cgroups::for_test(base).base_dir, name, false).unwrap();
@@ -451,6 +484,5 @@ mod tests {
         let exit = child.exit.blocking_recv().unwrap();
         assert_eq!(exit.status, crate::ExitStatus::Signaled(libc::SIGKILL));
         assert_eq!(fs::read_to_string(dir.path().join("cgroup.freeze")).unwrap(), "0", "thawed afterwards");
-        assert!(!dir.path().join("cgroup.kill").exists(), "the missing file was never written");
     }
 }

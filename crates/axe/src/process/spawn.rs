@@ -388,10 +388,11 @@ fn open_pty(size: Option<WinSize>) -> Result<(OwnedFd, OwnedFd)> {
 mod tests {
     use std::io::Read;
     use std::os::unix::fs::PermissionsExt;
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
 
     use super::clone::Mode;
     use super::*;
+    use crate::cgroup::tests::test_cgroup;
     use crate::process::{User, WorkDir};
     use crate::reaper::ExitStatus;
 
@@ -648,22 +649,5 @@ mod tests {
         let built = environment(&env, false);
         assert!(started.elapsed() < Duration::from_secs(2), "took {:?}", started.elapsed());
         assert!(built.len() >= env.len());
-    }
-
-    /// A fresh cgroup under this process's own, or `None` without a
-    /// writable cgroup v2 hierarchy.
-    fn test_cgroup() -> Option<PathBuf> {
-        let own = std::fs::read_to_string("/proc/self/cgroup").ok()?;
-        let rel = own.lines().find_map(|l| l.strip_prefix("0::"))?;
-        let dir = Path::new("/sys/fs/cgroup")
-            .join(rel.trim_start_matches('/'))
-            .join(format!("axe-spawn-test-{}", ProcessId::random()));
-        match std::fs::create_dir(&dir) {
-            Ok(()) => Some(dir),
-            Err(e) => {
-                eprintln!("skipping: no writable cgroup v2 ({e})");
-                None
-            }
-        }
     }
 }
