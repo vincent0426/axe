@@ -123,7 +123,10 @@ pub fn normalize(args: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
                 return arg;
             }
             match s.strip_prefix('-') {
-                Some(rest) if !rest.starts_with('-') && rest.len() > 1 => format!("--{rest}").into(),
+                // A negative number is a value, as in `-child-oom-score-adj -100`.
+                Some(rest) if !rest.starts_with('-') && rest.len() > 1 && rest.parse::<f64>().is_err() => {
+                    format!("--{rest}").into()
+                }
                 _ => arg,
             }
         })
@@ -245,5 +248,11 @@ mod tests {
             normalize(["axed", "-root-dir=/w", "-V", "--grpc-port", "1", "-zap-devel", "--", "-x"].map(OsString::from));
         let want = ["axed", "--root-dir=/w", "-V", "--grpc-port", "1", "--zap-devel", "--", "-x"];
         assert_eq!(got, want.map(OsString::from));
+    }
+
+    #[test]
+    fn negative_numbers_stay_values() {
+        let got = normalize(["axed", "-child-oom-score-adj", "-100", "-1.5"].map(OsString::from));
+        assert_eq!(got, ["axed", "--child-oom-score-adj", "-100", "-1.5"].map(OsString::from));
     }
 }
