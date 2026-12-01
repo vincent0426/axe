@@ -10,9 +10,8 @@ use rustix::fs::{AtFlags, FileType, Mode, OFlags};
 use rustix::io::Errno;
 
 use super::{
-    Final, MAX_ANCESTORS, PendingWrite, Root, Transfer, Walk, WriteMode, dir_identity, errno, escape, not_found,
-    open_dir, open_subdir, read_dir_names, remove_tree, rename_into_place, reopen_parent, safe_mode, stat_located,
-    temp_name,
+    Final, PendingWrite, Root, Transfer, Walk, WriteMode, ancestry, dir_identity, errno, not_found, open_dir,
+    open_subdir, read_dir_names, remove_tree, rename_into_place, reopen_parent, safe_mode, stat_located, temp_name,
 };
 use crate::error::{Error, Result};
 
@@ -109,26 +108,7 @@ impl Root {
     fn is_within(&self, dir: &OwnedFd, parent: &OwnedFd, name: &OsStr) -> Result<bool> {
         let Ok(target) = rustix::fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) else { return Ok(false) };
         let target = (target.st_dev, target.st_ino);
-        let root = dir_identity(&self.fd)?;
-        let mut cur = dir.try_clone().map_err(|e| Error::io("dup", e))?;
-        let mut id = dir_identity(&cur)?;
-        // Bounded because concurrent renames can keep moving the walk deeper.
-        for _ in 0..MAX_ANCESTORS {
-            if id == target {
-                return Ok(true);
-            }
-            if id == root {
-                return Ok(false);
-            }
-            cur = rustix::fs::openat(&cur, "..", OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())
-                .map_err(|e| errno("open parent", e))?;
-            let parent = dir_identity(&cur)?;
-            if parent == id {
-                return Err(escape());
-            }
-            id = parent;
-        }
-        Err(Error::InvalidArgument("directory tree is too deep".into()))
+        Ok(dir_identity(dir)? == target || ancestry(dir, self.id)?.contains(&target))
     }
 }
 

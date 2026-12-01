@@ -3,8 +3,8 @@
 //! A walk keeps only the current directory open, so depth is not bounded by
 //! descriptors. It climbs back through `..`, checked against the identity
 //! recorded on the way down: a subtree moved mid-walk must not steer the
-//! walk elsewhere, including out of the root. Callers open children with [`open_subdir`],
-//! which never follows a symlink.
+//! walk elsewhere, including out of the root. Callers open children with
+//! [`open_subdir`], which never follows a symlink.
 
 use std::ffi::{OsStr, OsString};
 use std::os::fd::OwnedFd;
@@ -12,7 +12,7 @@ use std::os::unix::ffi::OsStrExt;
 
 use rustix::fs::{Mode, OFlags};
 
-use super::{MAX_DIR_ENTRIES, errno};
+use super::{MAX_ANCESTORS, MAX_DIR_ENTRIES, errno, escape};
 use crate::error::{Error, Result};
 
 /// A walk in progress. Each open level carries caller data `T`.
@@ -143,4 +143,26 @@ pub(crate) fn read_dir_names_upto(dir: &OwnedFd, limit: usize) -> Result<(Vec<Os
 pub(crate) fn dir_identity(fd: &OwnedFd) -> Result<(u64, u64)> {
     let st = rustix::fs::fstat(fd).map_err(|e| errno("stat", e))?;
     Ok((st.st_dev, st.st_ino))
+}
+
+/// The identities of the directories above `dir`, nearest first, up to and
+/// including the root, whose identity is `root`.
+pub(crate) fn ancestry(dir: &OwnedFd, root: (u64, u64)) -> Result<Vec<(u64, u64)>> {
+    let mut ids = Vec::new();
+    let mut cur = dir.try_clone().map_err(|e| Error::io("dup", e))?;
+    let mut id = dir_identity(&cur)?;
+    while id != root {
+        if ids.len() >= MAX_ANCESTORS {
+            return Err(Error::InvalidArgument("directory tree is too deep".into()));
+        }
+        cur = rustix::fs::openat(&cur, "..", OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())
+            .map_err(|e| errno("open parent", e))?;
+        let parent = dir_identity(&cur)?;
+        if parent == id {
+            return Err(escape());
+        }
+        ids.push(parent);
+        id = parent;
+    }
+    Ok(ids)
 }

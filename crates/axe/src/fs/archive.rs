@@ -83,7 +83,7 @@ impl Root {
             let perm = header.mode().map_err(fail)?;
             let path = item.path().map_err(fail)?.into_owned();
             let clean = clean(&path);
-            if clean.as_os_str().is_empty() || clean == Path::new(".") {
+            if clean == Path::new(".") {
                 continue;
             }
             if clean.is_absolute() || clean.components().any(|c| c == Component::ParentDir) {

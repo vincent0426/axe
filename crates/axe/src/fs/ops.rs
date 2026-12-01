@@ -271,15 +271,15 @@ impl PendingWrite {
                 e => errno("link", e),
             }),
             (Temp::Unnamed(f), WriteMode::Replace) => {
-                let (temp_name, _) = loop {
+                let temp = loop {
                     let candidate = temp_name();
                     match link_unnamed(&f, &self.dir, &candidate) {
-                        Ok(()) => break (candidate, ()),
+                        Ok(()) => break candidate,
                         Err(Errno::EXIST) => continue,
                         Err(e) => return Err(errno("link", e)),
                     }
                 };
-                rename_into_place(&self.dir, &temp_name, &self.name)
+                rename_into_place(&self.dir, &temp, &self.name)
             }
             (Temp::Named(_, temp_name), WriteMode::CreateOnly) => {
                 let r = rustix::fs::linkat(&self.dir, &temp_name, &self.dir, &self.name, AtFlags::empty());

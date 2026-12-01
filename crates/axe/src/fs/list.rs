@@ -5,11 +5,11 @@ use std::ffi::OsString;
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 
-use rustix::fs::{AtFlags, FileType, Mode, OFlags};
+use rustix::fs::{AtFlags, FileType};
 
 use super::{
-    Entry, Final, Kind, MAX_ANCESTORS, MAX_DIR_ENTRIES, Root, Walk, dir_identity, entry, errno, escape, open_dir,
-    open_subdir, read_dir_names_upto, stat_located,
+    Entry, Final, Kind, MAX_DIR_ENTRIES, Root, Walk, ancestry, entry, open_dir, open_subdir, read_dir_names_upto,
+    stat_located,
 };
 use crate::error::{Error, Result};
 
@@ -101,26 +101,4 @@ impl Root {
         let loc = self.resolve(base, &ancestors, VecDeque::from([name]), Final::Follow, false).ok()?;
         stat_located(&loc).ok().flatten()
     }
-}
-
-/// The identities of the directories above `dir`, nearest first, up to and
-/// including the root, whose identity is `root`.
-fn ancestry(dir: &OwnedFd, root: (u64, u64)) -> Result<Vec<(u64, u64)>> {
-    let mut ids = Vec::new();
-    let mut cur = dir.try_clone().map_err(|e| Error::io("dup", e))?;
-    let mut id = dir_identity(&cur)?;
-    while id != root {
-        if ids.len() >= MAX_ANCESTORS {
-            return Err(Error::InvalidArgument("directory tree is too deep".into()));
-        }
-        cur = rustix::fs::openat(&cur, "..", OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())
-            .map_err(|e| errno("open parent", e))?;
-        let parent = dir_identity(&cur)?;
-        if parent == id {
-            return Err(escape());
-        }
-        ids.push(parent);
-        id = parent;
-    }
-    Ok(ids)
 }

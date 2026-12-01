@@ -39,7 +39,7 @@ pub use ops::PendingWrite;
 use ops::{remove_tree, rename_into_place, temp_name};
 use resolve::{Final, clean, display_name, open_dir, stat_located};
 pub(crate) use walk::{Walk, open_subdir, read_dir_names};
-use walk::{dir_identity, read_dir_names_upto, reopen_parent};
+use walk::{ancestry, dir_identity, read_dir_names_upto, reopen_parent};
 
 const MAX_SYMLINKS: usize = 40;
 /// Resolution holds a descriptor per directory level, so a deeper path
