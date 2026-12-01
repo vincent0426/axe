@@ -90,7 +90,7 @@ Uploads go to an `O_TMPFILE` in the target directory and are linked into place o
 
 ### Transports are listeners, not code paths
 
-Containers and gVisor reach their guest daemon over TCP. Kata and Firecracker guests without networking use vsock. A provider's supervisor or a bind-mounted host socket uses a Unix socket. Socket activation and pre-bound sockets arrive as inherited descriptors. axed serves the same gRPC services on any number of `--listen` endpoints at once and binds them all before serving any. Each endpoint has its own auth policy: TCP always requires the token when one is configured, while vsock and Unix sockets may opt out, because there the channel is the trust boundary.
+Containers and gVisor reach their guest daemon over TCP. Kata and Firecracker guests without networking use vsock. A provider's supervisor or a bind-mounted host socket uses a Unix socket. Socket activation and pre-bound sockets arrive as inherited descriptors. axed serves the same gRPC services on any number of `--listen` endpoints at once and binds them all before serving any. Each endpoint has its own auth policy: TCP always requires the token when one is configured, while vsock, Unix sockets and inherited descriptors may opt out, because there the channel is the trust boundary.
 
 ### Cgroups when delegated, process groups otherwise
 

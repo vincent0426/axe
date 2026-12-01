@@ -53,7 +53,7 @@ A name made of 32 hex digits is always read as an id. Names are unique among run
 | `1` | `watch` ended because of an error that stopped the watch. |
 | `130` | `axectl` received `SIGINT` (Ctrl-C outside raw mode). |
 | `143` | `axectl` itself received `SIGTERM`. |
-| `125` | `axectl` failed: it could not connect, the daemon returned an error, an argument was invalid, or the stream of `exec`, `attach` or `run -a` ended before the process's exit arrived (`the stream ended before the process exited`). The message goes to stderr, prefixed with `axectl:`. |
+| `125` | `axectl` failed: it could not connect, the daemon returned an error, an argument was invalid, or the stream of `exec`, `attach` or `run -a` ended before the process was described or before its exit arrived (`stream ended before the process was described`, `the stream ended before the process exited`). The message goes to stderr, prefixed with `axectl:`. |
 | `2` | The command line did not parse. |
 
 `axectl` clamps exit codes outside 0 to 255 to that range. `125`, `130` and `143` are ambiguous. A process can exit with any of them itself, `130` also means a process killed by `SIGINT`, and `143` a process killed by `SIGTERM`.
