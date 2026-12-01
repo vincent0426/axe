@@ -138,7 +138,10 @@ async fn handle(State(daemon): State<Arc<Daemon>>, headers: HeaderMap, body: Byt
         Err(e) => return error(StatusCode::BAD_REQUEST, Value::Null, PARSE_ERROR, &format!("invalid JSON: {e}")),
     };
     let method = message.get("method").and_then(Value::as_str);
-    let Some(id) = message.get("id").filter(|id| id.is_string() || id.is_number()).cloned() else {
+    if message.get("id").is_some_and(|id| !id.is_string() && !id.is_number()) {
+        return error(StatusCode::BAD_REQUEST, Value::Null, INVALID_REQUEST, "id must be a string or a number");
+    }
+    let Some(id) = message.get("id").cloned() else {
         // Notifications, and responses to requests this server never sends.
         return match method.is_some() || message.contains_key("result") || message.contains_key("error") {
             true => StatusCode::ACCEPTED.into_response(),

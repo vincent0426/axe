@@ -235,6 +235,8 @@ fn the_endpoint_takes_single_json_rpc_messages_by_post() {
     assert!(get.head.contains("allow: post"), "{}", get.head);
     let batch = d.http("POST", &[], r#"[{"jsonrpc":"2.0","id":1,"method":"ping"}]"#);
     assert_eq!((batch.status, batch.json()["error"]["code"].clone()), (400, json!(-32600)));
+    let null_id = d.http("POST", &[], r#"{"jsonrpc":"2.0","id":null,"method":"ping"}"#);
+    assert_eq!((null_id.status, null_id.json()["error"]["code"].clone()), (400, json!(-32600)));
     let garbage = d.http("POST", &[], "{not json");
     assert_eq!((garbage.status, garbage.json()["error"]["code"].clone()), (400, json!(-32700)));
     let unknown_tool = d.legacy("tools/call", json!({ "name": "nope", "arguments": {} }));
@@ -317,6 +319,11 @@ fn output_larger_than_max_bytes_is_read_in_pieces_without_splitting_characters()
     let d = start(false, &[]);
     let (s, first) = d.data("run", json!({ "command": "printf 'aé%.0s' $(seq 100)", "max_bytes": 100 }));
     assert!(s["next_offset"].as_u64().unwrap() <= 100 && !first.contains('\u{fffd}'), "{first}");
+    assert_eq!(
+        (s["state"].as_str(), s["output_end"].as_u64()),
+        (Some("exited"), Some(300)),
+        "run waits for the exit past max_bytes"
+    );
     let id = s["id"].clone();
     let mut all = first;
     let mut offset = s["next_offset"].as_u64().unwrap();

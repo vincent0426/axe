@@ -62,6 +62,8 @@ Each result has a text part for the model and `structuredContent` for code: proc
 
 `run` returns after `wait_seconds` even if the command is still running, so a build or a dev server never blocks the agent or hits the client's request timeout. The process keeps running whether or not the client stays connected. Continue with `read_output` from the returned `next_offset`: each call returns only what is new, and a character is never split between calls.
 
+A background job the command starts, such as `npm run dev &`, keeps running after the command exits. While it holds the command's output open, axed waits up to 5 seconds for more output before reporting the exit. Redirect the job's output, as in `npm run dev > dev.log 2>&1 &`, and the exit is reported at once.
+
 `wait_seconds` is at most 300. Keep it below your client's request timeout, which is 60 seconds in the TypeScript SDK by default.
 
 ### Limits

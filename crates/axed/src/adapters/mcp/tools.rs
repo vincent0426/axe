@@ -340,8 +340,8 @@ struct Read {
     dropped: u64,
 }
 
-/// Reads output from `from` (the oldest retained byte for `None`) until the
-/// process exits, `max` bytes have been read, or `wait` passes.
+/// Reads up to `max` bytes of output from `from` (the oldest retained byte
+/// for `None`), waiting up to `wait` for the process to exit.
 async fn collect(process: &Arc<Process>, from: Option<u64>, wait: Duration, max: usize) -> Result<Read, Failure> {
     let deadline = tokio::time::Instant::now() + wait;
     let window = process.output().window();
@@ -368,6 +368,11 @@ async fn collect(process: &Arc<Process>, from: Option<u64>, wait: Duration, max:
             Event::Exited(_) => break,
         }
         read.next = next;
+    }
+    // Output beyond `max` waits for the next call; the exit is still worth
+    // waiting for.
+    if read.data.len() >= max {
+        let _ = tokio::time::timeout_at(deadline, process.wait()).await;
     }
     // A character split across reads is returned whole by the next one.
     let more = read.next < process.output().window().end || matches!(process.status(), Status::Running);
