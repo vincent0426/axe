@@ -269,8 +269,13 @@ fn run_returns_the_exit_and_output_of_a_command_that_finishes() {
     assert_eq!(s["state"], "exited");
     assert_eq!(s["exit_code"], 3);
     let ws = d.root.path().join("ws/sub").canonicalize().unwrap();
-    assert!(text.contains(&format!("{}\nhello\n", ws.display())), "{text}");
+    assert!(text.contains(&format!("{}\n", ws.display())) && text.contains("hello\n"), "{text}");
     assert!(text.contains("oops\n") && text.contains("exited with code 3"), "{text}");
+    assert_eq!(
+        s["output"].as_str().unwrap(),
+        text.split("[process").next().unwrap(),
+        "structured content carries the output"
+    );
 
     let (s, _) = d.ok("run", json!({ "command": "cat", "input": "fed in" }));
     assert_eq!(d.data("read_output", json!({ "process": s["id"] })).1, "fed in");
@@ -346,6 +351,7 @@ fn files_are_written_atomically_read_back_and_listed_inside_the_root() {
     assert_eq!(std::fs::read(d.root.path().join("ws/blob")).unwrap(), [0, 255, 1, 2]);
     let (s, b64) = d.data("read_file", json!({ "path": "blob" }));
     assert_eq!((s["encoding"].as_str(), b64.as_str()), (Some("base64"), "AP8BAg=="));
+    assert_eq!(s["content"], "AP8BAg==", "structured content carries the file");
 
     let (s, listing) = d.ok("list_dir", json!({}));
     assert!(listing.contains("deep/\n") && listing.contains("run.sh\t19 bytes"), "{listing}");

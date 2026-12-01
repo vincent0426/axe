@@ -211,7 +211,8 @@ impl From<tonic::Status> for Failure {
 type Outcome = Result<Map<String, Value>, Failure>;
 
 /// A result for the model: `texts` as text blocks, and `structured` for
-/// clients that read structured content.
+/// clients that read structured content. Clients may show the model either
+/// one, so each must carry everything the call returned.
 fn reply(texts: impl IntoIterator<Item = String>, structured: Value) -> Outcome {
     let content: Vec<Value> =
         texts.into_iter().filter(|t| !t.is_empty()).map(|t| json!({ "type": "text", "text": t })).collect();
@@ -409,8 +410,10 @@ fn exit_reason(r: ExitReason) -> &'static str {
 fn describe(process: &Process, read: Read) -> Outcome {
     let id = process.id().to_string();
     let end = process.output().window().end;
+    let output = String::from_utf8_lossy(&read.data).into_owned();
     let mut s = json!({
         "id": id,
+        "output": output,
         "next_offset": read.next,
         "output_end": end,
         "dropped_bytes": read.dropped,
@@ -452,7 +455,7 @@ fn describe(process: &Process, read: Read) -> Outcome {
     } else if matches!(process.status(), Status::Running) {
         status.push_str(&format!("\n[read_output with offset {} for what it prints next]", read.next));
     }
-    reply([String::from_utf8_lossy(&read.data).into_owned(), status], s)
+    reply([output, status], s)
 }
 
 #[derive(Deserialize)]
@@ -627,7 +630,14 @@ async fn read_file(daemon: &Daemon, args: Value) -> Outcome {
     if next < size {
         status.push(format!("[read_file with offset {next} for the rest]"));
     }
-    let s = json!({ "path": a.path, "size": size, "offset": offset, "next_offset": next, "encoding": encoding });
+    let s = json!({
+        "path": a.path,
+        "content": content,
+        "encoding": encoding,
+        "size": size,
+        "offset": offset,
+        "next_offset": next,
+    });
     reply([content, status.join("\n")], s)
 }
 
