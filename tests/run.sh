@@ -2,7 +2,7 @@
 # Runs one end-to-end suite. The Rust unit and integration tests run with
 # `scripts/dev cargo test --workspace`.
 #
-#   tests/run.sh go | python | go-sandboxd | python-sandboxd | kind | substrate | gvisor | gvisor-checkpoint | firecracker
+#   tests/run.sh go | python | go-sandboxd | python-sandboxd | kind | substrate | mcp | gvisor | gvisor-checkpoint | firecracker
 set -euo pipefail
 shopt -s inherit_errexit
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -15,6 +15,7 @@ case "$suite" in
   python-sandboxd)   DAEMON=sandboxd exec "$here/agent-sandbox/python.sh" "$@" ;; # the same suite against upstream sandboxd
   kind)              exec "$here/agent-sandbox/kind.sh" "$@" ;;   # upstream templates and TypeScript SDK on kind
   substrate)         exec "$here/agent-substrate/run.sh" "$@" ;;  # Agent Substrate's guest tests
+  mcp)               exec "$here/mcp/run.sh" "$@" ;;              # the official MCP SDKs against --mcp-listen
   gvisor)            exec "$here/gvisor/run.sh" "$@" ;;           # engine tests and a probe under runsc
   gvisor-checkpoint) exec "$here/gvisor/checkpoint.sh" "$@" ;;    # checkpoint and restore under runsc
   firecracker)       exec "$here/firecracker/run.sh" "$@" ;;      # axed as a microVM's PID 1 over vsock

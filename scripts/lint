@@ -38,7 +38,11 @@ step "shell helpers"
 bash "$repo/tests/lib/test.sh"
 
 step "python"
-python3 -m py_compile "$repo/tests/agent-sandbox/test_axe_conformance.py" "$repo/tests/firecracker/vsock_proxy.py"
+python3 -m py_compile "$repo/tests/agent-sandbox/test_axe_conformance.py" "$repo/tests/firecracker/vsock_proxy.py" \
+  "$repo/tests/mcp/test_mcp.py"
+
+step "MCP clients: node --check"
+node --check "$repo/tests/mcp/clients.mjs"
 
 step "Go conformance suite: go vet against the pinned SDK"
 export_pinned "$AGENT_SANDBOX_URL" "$AGENT_SANDBOX_COMMIT" "$work/agent-sandbox"
