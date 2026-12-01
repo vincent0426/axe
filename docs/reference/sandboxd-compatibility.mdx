@@ -22,7 +22,7 @@ The protos in [`proto/process`](https://github.com/vincent0426/axe/tree/main/pro
 | `oom_score_adj` of processes | Inherited from the daemon | Each process raises its own to `--child-oom-score-adj` (default `500`) before it execs, and axed lowers its own to `-900` when it has `CAP_SYS_RESOURCE` | The kernel's OOM killer must pick a runaway command, not the daemon that is often PID 1 |
 | Request messages over 4 MiB, such as a huge environment | `RESOURCE_EXHAUSTED` from grpc-go | `OUT_OF_RANGE` from tonic | Both gRPC libraries refuse the message before the service sees it, each with its own code |
 | Malformed commands | A NUL byte in an argument or variable fails with `INTERNAL` or `NOT_FOUND`; an empty program name with `INTERNAL` `exec: no command` | A NUL byte fails with `INVALID_ARGUMENT` before anything starts; an empty program name with `PERMISSION_DENIED`, as `execvp` reports it | axed checks the command before it starts the process and reports what the kernel said |
-| Errors on the adapter's gRPC services | A code and message | The same code and message; the errors listed in [Reasons](/reference/errors#reasons) also carry a `google.rpc.ErrorInfo` detail | One mapping for every API. Clients that ignore details see no difference |
+| Errors on the adapter's gRPC services | A code and message | The same code. The message can be worded differently, for example `cwd: path traversal outside sandbox root is forbidden` where sandboxd says `cwd: access denied: path "../../etc": path escapes sandbox root`. The errors listed in [Reasons](/reference/errors#reasons) also carry a `google.rpc.ErrorInfo` detail | One mapping for every API. Clients branch on the code, not the text |
 
 ## Filesystem REST API
 
