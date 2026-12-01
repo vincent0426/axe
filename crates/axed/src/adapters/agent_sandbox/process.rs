@@ -101,16 +101,7 @@ impl ExecutionPolicy {
     }
 
     fn resolve(&self, req: Option<&pb::ExecuteWithLimitsRequest>) -> Result<ExecLimits, Status> {
-        let requested = match req.and_then(|r| r.time_limit.as_ref()) {
-            None => None,
-            Some(d) => {
-                let d = Duration::try_from(*d)
-                    .ok()
-                    .filter(|d| !d.is_zero())
-                    .ok_or_else(|| Status::invalid_argument("time_limit must be positive"))?;
-                Some(d)
-            }
-        };
+        let requested = req.and_then(|r| r.time_limit).map(time_limit).transpose()?;
         if let (Some(r), Some(m)) = (requested, self.max_time_limit)
             && r > m
         {
@@ -143,6 +134,27 @@ impl ExecutionPolicy {
                 self.max_stderr,
             )?,
         })
+    }
+}
+
+/// A requested `time_limit`, refused as sandboxd refuses it: a duration the
+/// protobuf spec calls invalid, or one that is not positive or does not fit
+/// in a Go `time.Duration` (an int64 of nanoseconds).
+fn time_limit(d: prost_types::Duration) -> Result<Duration, Status> {
+    const MAX_SECONDS: i64 = 315_576_000_000;
+    let valid = d.seconds.abs() <= MAX_SECONDS
+        && d.nanos.abs() < 1_000_000_000
+        && !(d.seconds < 0 && d.nanos > 0 || d.seconds > 0 && d.nanos < 0);
+    if !valid {
+        return Err(Status::invalid_argument(format!(
+            "invalid time_limit: duration (seconds:{} nanos:{}) is not a valid protobuf duration",
+            d.seconds, d.nanos
+        )));
+    }
+    let nanos = i128::from(d.seconds) * 1_000_000_000 + i128::from(d.nanos);
+    match u64::try_from(nanos) {
+        Ok(n) if n > 0 && nanos <= i128::from(i64::MAX) => Ok(Duration::from_nanos(n)),
+        _ => Err(Status::invalid_argument("time_limit must be positive and fit in a Go duration")),
     }
 }
 
@@ -345,6 +357,18 @@ mod tests {
         let checks = checks.into_inner();
         assert!(checks <= 2 * N as usize, "{checks} liveness checks for {N} numbers");
         assert_eq!(numbers.get(1), Some(id(0)));
+    }
+
+    /// sandboxd refuses these instead of normalizing or saturating them.
+    #[test]
+    fn time_limits_are_refused_as_sandboxd_refuses_them() {
+        let d = |seconds, nanos| prost_types::Duration { seconds, nanos };
+        for bad in [d(1, -1), d(-1, 1), d(0, 1_000_000_000), d(9_300_000_000, 0), d(-1, 0), d(0, 0)] {
+            let err = time_limit(bad).unwrap_err();
+            assert_eq!(err.code(), tonic::Code::InvalidArgument, "{bad:?}");
+        }
+        assert_eq!(time_limit(d(1, 500)).unwrap(), Duration::new(1, 500));
+        assert_eq!(time_limit(d(9_223_372_036, 854_775_807)).unwrap(), Duration::from_nanos(i64::MAX as u64));
     }
 
     #[test]
