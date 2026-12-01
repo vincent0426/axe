@@ -605,3 +605,13 @@ fn the_root_working_directory_follows_a_renamed_root() {
     assert_eq!(root.dir("").unwrap().path(), base.join("after"));
     assert_eq!(root.dir(".").unwrap().path(), base.join("after"));
 }
+
+#[test]
+fn paths_with_a_nul_byte_are_invalid_arguments() {
+    let sb = Sandbox::new();
+    let invalid = |r: Result<(), Error>| assert!(matches!(r, Err(Error::InvalidArgument(_))), "{r:?}");
+    invalid(sb.root.stat("a\0b").map(drop));
+    invalid(sb.root.create("dir\0/f", 0o644, WriteMode::Replace).map(drop));
+    invalid(sb.root.mkdir("a\0b", 0o755, true));
+    invalid(sb.root.transfer("missing", "a\0b", Transfer::Copy, false));
+}

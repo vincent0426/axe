@@ -63,9 +63,12 @@ impl Root {
         [&self.path, &self.lexical].into_iter().find_map(|r| p.strip_prefix(r).ok())
     }
 
-    /// Refuses an absolute path outside a strict root, before anything
-    /// touches the filesystem.
-    pub(super) fn reject_outside(&self, request: &str) -> Result<()> {
+    /// Refuses a path no file can have, or an absolute path outside a strict
+    /// root, before anything touches the filesystem.
+    pub(super) fn check_request(&self, request: &str) -> Result<()> {
+        if request.contains('\0') {
+            return Err(Error::InvalidArgument("path contains a NUL byte".into()));
+        }
         let p = clean(Path::new(request));
         if !self.lenient && p.is_absolute() && self.below(&p).is_none() {
             return Err(escape());
@@ -76,7 +79,7 @@ impl Root {
     /// Splits a request path into components below the root.
     #[allow(clippy::expect_used, reason = "strip_prefix(\"/\") runs only on absolute paths")]
     fn components(&self, request: &str) -> Result<VecDeque<OsString>> {
-        self.reject_outside(request)?;
+        self.check_request(request)?;
         let p = clean(Path::new(request));
         let rel: &Path =
             if p.is_absolute() { self.below(&p).unwrap_or_else(|| p.strip_prefix("/").expect("absolute")) } else { &p };
@@ -98,7 +101,6 @@ impl Root {
     /// Resolves `request`. With `create_parents`, missing intermediate
     /// directories are created (mode 0755). A missing final component is
     /// returned as a location, not an error.
-    #[allow(clippy::expect_used, reason = "the root descriptor never leaves the stack until the final return")]
     pub(super) fn locate(&self, request: &str, last: Final, create_parents: bool) -> Result<Located> {
         let queue = self.components(request)?;
         self.resolve(self.dup_fd()?, &[], queue, last, create_parents)
