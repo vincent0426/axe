@@ -4,6 +4,8 @@ All notable changes to AXE are recorded here. The format follows [Keep a Changel
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-01
+
 The first public release. It is compatible with agent-sandbox commit [`36756fe`](https://github.com/kubernetes-sigs/agent-sandbox/commit/36756fec635f943e578436665c225c748f4de0c1) and Agent Substrate env commit [`28041b5`](https://github.com/agent-substrate/env/commit/28041b5fc1946acf6b532ab2e4030dcd0ac7f478), the versions its end-to-end suites test against.
 
 ### Added
@@ -29,4 +31,5 @@ The first public release. It is compatible with agent-sandbox commit [`36756fe`]
 - End-to-end suites (`tests/run.sh`) for the Agent Sandbox Go and Python SDKs, upstream's templates on kind, Agent Substrate's guest tests, gVisor with checkpoint and restore, and Firecracker with snapshot and restore.
 - Documentation at [axe-engine.mintlify.site](https://axe-engine.mintlify.site), with benchmark results against sandboxd.
 
-[Unreleased]: https://github.com/vincent0426/axe/commits/main
+[Unreleased]: https://github.com/vincent0426/axe/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/vincent0426/axe/releases/tag/v0.1.0

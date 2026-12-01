@@ -3,7 +3,7 @@ title: "Installation"
 description: "Build the default image, copy the static binaries into your own image or rootfs, or build from source."
 ---
 
-This page shows the ways to get `axed` and `axectl`: the default image, the static binaries for your own image or microVM rootfs, and a source build. No version has been released yet, so today each path starts from a checkout.
+This page shows the ways to get `axed` and `axectl`: the default image, the static binaries for your own image or microVM rootfs, and a source build. Each release publishes prebuilt images and binaries; the sections after that build the same artifacts from a checkout:
 
 ```sh
 git clone https://github.com/vincent0426/axe.git
@@ -12,7 +12,11 @@ cd axe
 
 ## Prebuilt images
 
-Starting with the first tagged version, each release publishes images to the GitHub Container Registry and attaches static binaries to its [GitHub release](https://github.com/vincent0426/axe/releases). None exist yet. Until then, build from a checkout as shown below.
+Each release publishes images to the GitHub Container Registry and attaches static binaries to its [GitHub release](https://github.com/vincent0426/axe/releases).
+
+```sh
+docker run --rm -p 8080:8080 -p 9090:9090 ghcr.io/vincent0426/axe:latest
+```
 
 | Image | Contents |
 | --- | --- |
