@@ -72,6 +72,11 @@ struct Args {
     /// Serve Agent Substrate's guest API (ateenv.v1alpha) on every listener.
     #[arg(long)]
     agent_substrate: bool,
+    /// Serve the Model Context Protocol, tools for agents to run commands
+    /// and handle files, at /mcp on this endpoint. Takes the same URIs as
+    /// --listen. Repeatable. Off unless given.
+    #[arg(long = "mcp-listen", value_name = "URI")]
+    mcp_listen: Vec<Listen>,
     /// What SIGTERM does.
     #[arg(long, value_enum, default_value = "shutdown")]
     on_sigterm: OnSigterm,
@@ -325,10 +330,14 @@ async fn run(args: Args, original_open_files: Option<u64>) -> Result<Instant, Bo
         original_open_files,
         policy,
         default_user,
-        adapters: [(args.agent_sandbox, "agent-sandbox"), (args.agent_substrate, "agent-substrate")]
-            .into_iter()
-            .filter_map(|(on, name)| on.then_some(name))
-            .collect(),
+        adapters: [
+            (args.agent_sandbox, "agent-sandbox"),
+            (args.agent_substrate, "agent-substrate"),
+            (!args.mcp_listen.is_empty(), "mcp"),
+        ]
+        .into_iter()
+        .filter_map(|(on, name)| on.then_some(name))
+        .collect(),
     });
     if let Some(path) = &args.auth_token_file {
         tokio::spawn(auth::watch_file(token.clone(), path.clone()));
@@ -339,12 +348,16 @@ async fn run(args: Args, original_open_files: Option<u64>) -> Result<Instant, Bo
     } else {
         args.listen.clone()
     };
-    listen::check_unique(&listens)?;
+    listen::check_unique(&[listens.as_slice(), &args.mcp_listen].concat())?;
     // Bind every endpoint before serving any, so a client that gets an
     // answer knows the daemon is fully up, and a bad endpoint fails startup.
     let mut acceptors = Vec::new();
     for l in &listens {
         acceptors.push((l, l.bind().await.map_err(|e| format!("listen {}: {e}", l.endpoint))?));
+    }
+    let mut mcp_acceptors = Vec::new();
+    for l in &args.mcp_listen {
+        mcp_acceptors.push((l, l.bind().await.map_err(|e| format!("mcp listen {}: {e}", l.endpoint))?));
     }
     let rest_listener = match args.agent_sandbox {
         true => {
@@ -353,7 +366,8 @@ async fn run(args: Args, original_open_files: Option<u64>) -> Result<Instant, Bo
         }
         false => None,
     };
-    let open_tcp = args.agent_sandbox || listens.iter().any(|l| matches!(l.endpoint, Endpoint::Tcp(_)));
+    let open_tcp =
+        args.agent_sandbox || listens.iter().chain(&args.mcp_listen).any(|l| matches!(l.endpoint, Endpoint::Tcp(_)));
     if open_tcp && !token.enabled() {
         tracing::warn!(
             "no auth token configured: anyone who can reach the TCP ports can run commands; set --auth-token-file or --auth-token-sha256"
@@ -361,8 +375,11 @@ async fn run(args: Args, original_open_files: Option<u64>) -> Result<Instant, Bo
     }
     let (health, health_service) = tonic_health::server::health_reporter();
     health.set_service_status("", tonic_health::ServingStatus::Serving).await;
-    let mut limits = listen::ConnectionLimit::split_rlimit(acceptors.len() + usize::from(rest_listener.is_some()));
+    let mut limits = listen::ConnectionLimit::split_rlimit(
+        acceptors.len() + mcp_acceptors.len() + usize::from(rest_listener.is_some()),
+    );
     let rest_limit = rest_listener.as_ref().and_then(|_| limits.pop());
+    let mcp_limits = limits.split_off(acceptors.len());
     let mut servers = tokio::task::JoinSet::new();
     let mut endpoints = Vec::new();
     for ((l, acceptor), limit) in acceptors.into_iter().zip(limits) {
@@ -370,8 +387,15 @@ async fn run(args: Args, original_open_files: Option<u64>) -> Result<Instant, Bo
         let router =
             grpc_router(&daemon, token, args.agent_sandbox, args.agent_substrate)?.add_service(health_service.clone());
         let incoming = acceptor.incoming(limit, nonzero(args.grpc_idle_timeout));
-        servers.spawn(router.serve_with_incoming_shutdown(incoming, wait_for(shutdown_rx.clone())));
+        let serve = router.serve_with_incoming_shutdown(incoming, wait_for(shutdown_rx.clone()));
+        servers.spawn(async move { serve.await.map_err(|e| format!("grpc server stopped: {e}")) });
         endpoints.push(l.endpoint.to_string());
+    }
+    for ((l, acceptor), limit) in mcp_acceptors.into_iter().zip(mcp_limits) {
+        let token = if l.auth { token.clone() } else { auth::Token::default() };
+        let serve = adapters::mcp::serve(acceptor, Arc::clone(&daemon), token, limit, wait_for(shutdown_rx.clone()));
+        servers.spawn(async move { serve.await.map_err(|e| format!("mcp server stopped: {e}")) });
+        endpoints.push(format!("{}{}", l.endpoint, adapters::mcp::PATH));
     }
     let mut rest_task = if let (Some(rest_listener), Some(limit)) = (rest_listener, rest_limit) {
         endpoints.push(format!("rest://{}", rest_listener.local_addr()?));
@@ -391,6 +415,7 @@ async fn run(args: Args, original_open_files: Option<u64>) -> Result<Instant, Bo
         listen = ?endpoints,
         agent_sandbox = args.agent_sandbox,
         agent_substrate = args.agent_substrate,
+        mcp = !args.mcp_listen.is_empty(),
         root = %daemon.root.path().display(),
         instance = supervisor.lifecycle().instance(),
         pid1 = std::process::id() == 1,
@@ -412,7 +437,10 @@ async fn run(args: Args, original_open_files: Option<u64>) -> Result<Instant, Bo
                 break None;
             }
             _ = int.recv() => break None,
-            Some(r) = servers.join_next() => break Some(format!("grpc server stopped: {r:?}")),
+            Some(r) = servers.join_next() => break Some(match r {
+                Ok(Err(e)) => e,
+                r => format!("server stopped: {r:?}"),
+            }),
             r = async { rest_task.as_mut().expect("guarded").await }, if rest_task.is_some() => {
                 rest_task = None;
                 break Some(format!("rest server stopped: {r:?}"));

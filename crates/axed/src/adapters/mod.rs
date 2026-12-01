@@ -3,3 +3,4 @@
 
 pub mod agent_sandbox;
 pub mod agent_substrate;
+pub mod mcp;

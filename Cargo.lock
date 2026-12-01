@@ -142,6 +142,7 @@ dependencies = [
  "axe",
  "axe-proto",
  "axum",
+ "base64",
  "bytes",
  "clap",
  "futures",

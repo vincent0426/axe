@@ -13,6 +13,7 @@ categories = ["os::linux-apis", "network-programming", "command-line-utilities"]
 
 [dependencies]
 axum = { version = "0.8", default-features = false, features = ["multipart"] }
+base64 = "0.22"
 bytes.workspace = true
 clap.workspace = true
 futures.workspace = true

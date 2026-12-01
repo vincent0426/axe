@@ -1826,3 +1826,17 @@ async fn sigterm_can_report_eviction_and_shutdown_stops_processes_before_the_lis
     assert_eq!(exit_reason(&ended), pb::ExitReason::Shutdown);
     assert!(d.child.wait().unwrap().success());
 }
+
+#[tokio::test]
+async fn mcp_is_served_only_on_mcp_listeners() {
+    let d = start(&[]).await;
+    let info = SystemClient::new(d.channel.clone()).info(pb::InfoRequest {}).await.unwrap().into_inner();
+    assert!(!info.adapters.iter().any(|a| a == "mcp"), "{:?}", info.adapters);
+    let rest = http(d.rest_port, "POST /mcp HTTP/1.1\r\n\r\n").await;
+    assert!(rest.starts_with("HTTP/1.1 404"), "{rest}");
+
+    let socket = d.root.path().join("mcp.sock");
+    let d = start(&[&format!("--mcp-listen=unix://{}?auth=none", socket.display())]).await;
+    let info = SystemClient::new(d.channel.clone()).info(pb::InfoRequest {}).await.unwrap().into_inner();
+    assert!(info.adapters.iter().any(|a| a == "mcp"), "{:?}", info.adapters);
+}
