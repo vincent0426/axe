@@ -21,8 +21,8 @@ Environment:
   AXE_METADATA    "1" when axed runs with the metadata env fixture
                    (SANDBOX_CONFORMANCE=yes, SANDBOX_API_TOKEN=..., OTHER_CONFORMANCE=no).
   AXE_TARGET      "sandboxd" when the daemon is upstream sandboxd (tests/run.sh
-                   python-sandboxd). Every test passes there too; a test of an
-                   intended difference (docs/reference/sandboxd-compatibility.mdx)
+                   python-sandboxd). Every test must pass there too. A future test
+                   of an intended difference (docs/reference/sandboxd-compatibility.mdx)
                    must skip when it is set, with a reason naming that page.
 """
 

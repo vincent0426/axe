@@ -16,8 +16,8 @@
 //	AXE_METADATA   "1" when axed was started with the metadata env fixture
 //	                (SANDBOX_CONFORMANCE=yes, SANDBOX_API_TOKEN=..., OTHER_CONFORMANCE=no).
 //	AXE_TARGET     "sandboxd" when the daemon is upstream sandboxd (tests/run.sh
-//	                go-sandboxd). Every test passes there too; a test of an
-//	                intended difference (docs/reference/sandboxd-compatibility.mdx)
+//	                go-sandboxd). Every test must pass there too. A future test
+//	                of an intended difference (docs/reference/sandboxd-compatibility.mdx)
 //	                must skip when it is set, with a reason naming that page.
 package sandbox
 
@@ -338,7 +338,7 @@ func TestAXEStart_IncrementalOutput(t *testing.T) {
 	require.Equal(t, "late", res.Stdout)
 	require.Equal(t, "problem", res.Stderr)
 	require.Equal(t, 7, res.ExitCode)
-	// After exit + EOF the handle refuses further requests locally.
+	// Recv after EOF keeps returning EOF.
 	_, err = h.Recv()
 	require.ErrorIs(t, err, io.EOF)
 }
@@ -806,8 +806,7 @@ func TestAXEFiles_ExtractErrors(t *testing.T) {
 
 func TestAXEFiles_DeleteSandboxRootRejected(t *testing.T) {
 	sb := axeSandbox(t)
-	// The SDK refuses to name the root for Delete, so use an absolute path
-	// that cleans to it on the server side only through the root prefix.
+	// The SDK refuses "/" client-side; the absolute root path reaches the server.
 	err := sb.Delete(axeCtx(t), axeEnvOrFail(t).root, false)
 	requireHTTPStatus(t, err, http.StatusConflict)
 }
@@ -1185,6 +1184,23 @@ func drainFor(ch <-chan FileEvent, d time.Duration) {
 	}
 }
 
+// requireClosed fails unless ch closes within d, skipping any events still
+// queued before the close.
+func requireClosed(t *testing.T, ch <-chan FileEvent, d time.Duration, msg string) {
+	t.Helper()
+	timer := time.After(d)
+	for {
+		select {
+		case _, ok := <-ch:
+			if !ok {
+				return
+			}
+		case <-timer:
+			t.Fatal(msg)
+		}
+	}
+}
+
 func TestAXEWatch_DirEvents(t *testing.T) {
 	sb := axeSandbox(t)
 	ctx, cancel := context.WithCancel(axeCtx(t))
@@ -1220,9 +1236,7 @@ func TestAXEWatch_DirEvents(t *testing.T) {
 	nextEvent(t, ch, 3*time.Second, is(FileEventRemove, dir+"/renamed.txt"))
 
 	cancel()
-	drainFor(ch, 3*time.Second)
-	_, open := <-ch
-	require.False(t, open, "channel closes after cancel")
+	requireClosed(t, ch, 3*time.Second, "channel did not close after cancel")
 }
 
 func TestAXEWatch_Recursive(t *testing.T) {
@@ -1251,7 +1265,8 @@ func TestAXEWatch_Recursive(t *testing.T) {
 		_, err = sb.Run(ctx, "echo hi >> "+dir+"/later/y.txt")
 		require.NoError(t, err)
 		select {
-		case ev := <-ch:
+		case ev, ok := <-ch:
+			require.True(t, ok, "watch ended before reporting the nested file")
 			if strings.HasPrefix(ev.Path, dir+"/later/y.txt") {
 				return
 			}
@@ -1311,8 +1326,7 @@ func TestAXEWatch_Errors(t *testing.T) {
 		ev := nextEvent(t, ch, 3*time.Second, func(FileEvent) bool { return true })
 		require.Equal(t, FileEventError, ev.Type, path)
 		require.Contains(t, ev.Error, wantCode, path)
-		_, open := <-ch
-		require.False(t, open, "terminal error closes the channel")
+		requireClosed(t, ch, 3*time.Second, path+": terminal error did not close the channel")
 	}
 }
 
@@ -1327,12 +1341,7 @@ func TestAXEWatch_WatchedDirRemoved(t *testing.T) {
 	primeWatch(t, sb, ch, dir+"/gone")
 	require.NoError(t, sb.Delete(ctx, dir+"/gone", true))
 	nextEvent(t, ch, 3*time.Second, func(ev FileEvent) bool { return ev.Type == FileEventError })
-	select {
-	case _, open := <-ch:
-		require.False(t, open, "removing the watched directory ends the stream")
-	case <-time.After(3 * time.Second):
-		t.Fatal("stream did not end after the watched directory was removed")
-	}
+	requireClosed(t, ch, 3*time.Second, "stream did not end after the watched directory was removed")
 }
 
 // ---------------------------------------------------------------------------
