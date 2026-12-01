@@ -527,8 +527,8 @@ mod tests {
         }
     }
 
-    /// The child's exit is reaped first, then more orphans' exits than the
-    /// reaper used to keep, all before the spawn registers its child.
+    /// The child's exit is reaped first, then many orphans' exits, all
+    /// before the spawn registers its child.
     #[test]
     fn a_spawns_exit_survives_many_orphan_exits_before_it_registers() {
         let reaper = Reaper::global();
@@ -581,6 +581,7 @@ mod tests {
             .unwrap();
         assert_eq!(spawned.exit.blocking_recv().unwrap().status, ExitStatus::Signaled(libc::SIGKILL));
     }
+
     /// Starts a child at exactly `pid` that exits with `code` at once, and
     /// returns its pidfd, or `None` without the privilege to pick a pid.
     fn start_at(pid: i32, code: i32) -> Option<OwnedFd> {
