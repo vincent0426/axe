@@ -1618,9 +1618,11 @@ async fn children_get_a_raised_oom_score() {
     let r = ProcessesClient::new(d.channel.clone()).exec(exec()).await.unwrap().into_inner();
     assert_eq!(r.stdout, &b"500\n"[..]);
     let own = std::fs::read_to_string(format!("/proc/{}/oom_score_adj", d.child.id())).unwrap();
-    if has_capability(CAP_SYS_RESOURCE) {
-        assert_eq!(own.trim(), "-900", "axed lowers its own score when it may");
+    if !has_capability(CAP_SYS_RESOURCE) {
+        eprintln!("skipping the rest: lowering a score needs CAP_SYS_RESOURCE");
+        return;
     }
+    assert_eq!(own.trim(), "-900", "axed lowers its own score when it may");
     let d = start(&["--child-oom-score-adj", "-1"]).await;
     let r = ProcessesClient::new(d.channel.clone()).exec(exec()).await.unwrap().into_inner();
     assert_eq!(r.stdout, &b"-1\n"[..]);
