@@ -58,6 +58,7 @@ pub async fn serve(
         .route("/v1/files", any(files))
         .route("/v1/files/", any(files))
         .route("/v1/files/{*path}", any(files))
+        .fallback(|| async { go_error(StatusCode::NOT_FOUND, "404 page not found") })
         .layer(DefaultBodyLimit::disable())
         .layer(middleware::from_fn_with_state(token, authenticate))
         .with_state(daemon);
@@ -156,8 +157,18 @@ async fn authenticate(State(token): State<Token>, req: Request, next: Next) -> R
     resp
 }
 
+/// A plain-text error as Go's `http.Error` writes it.
+fn go_error(status: StatusCode, message: &str) -> Response {
+    let headers = [(header::CONTENT_TYPE, "text/plain; charset=utf-8"), (header::X_CONTENT_TYPE_OPTIONS, "nosniff")];
+    (status, headers, format!("{message}\n")).into_response()
+}
+
+/// Go's `ServeMux` answer to a method no route takes. `allow` lists the
+/// methods the path does take, sorted as Go sorts them.
 fn method_not_allowed(allow: &'static str) -> Response {
-    (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, allow)], "method not allowed\n").into_response()
+    let mut resp = go_error(StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed");
+    resp.headers_mut().insert(header::ALLOW, HeaderValue::from_static(allow));
+    resp
 }
 
 #[derive(Serialize)]
@@ -302,7 +313,7 @@ async fn files(State(d): State<Arc<Daemon>>, req: Request) -> Response {
         Method::PUT => put_file(d, req).await,
         Method::DELETE => delete_file(d, req).await,
         Method::POST => post_file(d, req).await,
-        _ => return method_not_allowed("GET, HEAD, PUT, DELETE, POST"),
+        _ => return method_not_allowed("DELETE, GET, HEAD, POST, PUT"),
     };
     result.unwrap_or_else(IntoResponse::into_response)
 }
@@ -400,12 +411,12 @@ async fn serve_file(
         Err(RangeError::NoOverlap) if size == 0 => Vec::new(),
         Err(e) => return Ok(range_error(e, size)),
     };
-    let base = octets(builder(StatusCode::OK)).header(header::ACCEPT_RANGES, "bytes");
+    let base = builder(StatusCode::OK).header(header::ACCEPT_RANGES, "bytes");
     let (base, start, len) = match ranges.as_slice() {
-        [] => (base.status(StatusCode::OK), 0, size),
+        [] => (octets(base), 0, size),
         [r] => {
-            let base = base.status(StatusCode::PARTIAL_CONTENT).header(header::CONTENT_RANGE, r.content_range(size));
-            (base, r.start, r.length)
+            let base = octets(base.status(StatusCode::PARTIAL_CONTENT));
+            (base.header(header::CONTENT_RANGE, r.content_range(size)), r.start, r.length)
         }
         _ => return Ok(multipart(base, file, &ranges, size)),
     };
@@ -703,7 +714,8 @@ async fn file_part(req: Request) -> Result<BodyStream, ApiError> {
         .headers()
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|ct| ct.trim_start().to_ascii_lowercase().starts_with("multipart/form-data"));
+        .and_then(|ct| ct.split(';').next())
+        .is_some_and(|media_type| media_type.trim().eq_ignore_ascii_case("multipart/form-data"));
     if !is_multipart {
         return Ok(Box::pin(req.into_body().into_data_stream().map_err(std::io::Error::other)));
     }
@@ -1027,6 +1039,28 @@ mod tests {
         // If-Range still compares it, as Go only treats year 1 as unset there.
         let range = [("range", "bytes=0-1"), ("if-range", old)];
         assert_eq!(preconditions(&headers(&range), epoch), Serve(Some(b"bytes=0-1")));
+    }
+
+    /// Only the media type `multipart/form-data`, in any case, is a form, as
+    /// Go's `mime.ParseMediaType` decides; any other body is the file.
+    #[tokio::test]
+    async fn only_form_data_bodies_are_parsed_as_forms() {
+        let upload = |content_type: &'static str| async move {
+            let req = axum::http::Request::builder()
+                .method("PUT")
+                .header(header::CONTENT_TYPE, content_type)
+                .body(Body::from("--b\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\nPAY\r\n--b--\r\n"))
+                .unwrap();
+            let body = file_part(req).await.ok().expect("an upload body");
+            body.try_fold(Vec::new(), |mut all, b| async move {
+                all.extend_from_slice(&b);
+                Ok(all)
+            })
+            .await
+            .unwrap()
+        };
+        assert_eq!(&upload("Multipart/Form-Data; boundary=b").await[..], b"PAY");
+        assert!(upload("multipart/form-datax; boundary=b").await.starts_with(b"--b"));
     }
 
     /// The task reading a multipart upload holds the request body, so it

@@ -1016,6 +1016,34 @@ async fn rest_paths_stay_inside_the_root() {
     assert!(!Path::new("/etc/axe-escape").exists());
 }
 
+/// Requests no handler takes, and multi-range downloads, get the headers
+/// and bodies sandboxd's Go server sends.
+#[tokio::test]
+async fn rest_answers_match_the_go_server() {
+    let d = start(&[]).await;
+    let port = d.rest_port;
+    let lower = |s: String| s.to_ascii_lowercase();
+
+    let reply = lower(http(port, "PATCH /v1/files/x HTTP/1.1\r\n\r\n").await);
+    assert!(reply.starts_with("http/1.1 405"), "{reply}");
+    assert!(reply.contains("allow: delete, get, head, post, put\r\n"), "{reply}");
+    assert!(reply.contains("x-content-type-options: nosniff"), "{reply}");
+    assert!(reply.ends_with("\r\n\r\nmethod not allowed\n"), "{reply}");
+
+    let reply = lower(http(port, "GET /nope HTTP/1.1\r\n\r\n").await);
+    assert!(reply.starts_with("http/1.1 404"), "{reply}");
+    assert!(reply.contains("content-type: text/plain; charset=utf-8"), "{reply}");
+    assert!(reply.ends_with("\r\n\r\n404 page not found\n"), "{reply}");
+
+    std::fs::write(d.root.path().join("ws/f"), "hello world").unwrap();
+    let reply = lower(http(port, "GET /v1/files/f HTTP/1.1\r\nRange: bytes=0-1,4-5\r\n\r\n").await);
+    assert!(reply.starts_with("http/1.1 206"), "{reply}");
+    let head = reply.split("\r\n\r\n").next().unwrap();
+    let types: Vec<_> = head.lines().filter(|l| l.starts_with("content-type:")).collect();
+    assert_eq!(types.len(), 1, "{head}");
+    assert!(types[0].starts_with("content-type: multipart/byteranges; boundary="), "{head}");
+}
+
 /// Clients of one listener cannot take every connection slot: a TCP client
 /// holding all of its slots must not lock out the Unix socket.
 #[tokio::test]
