@@ -338,16 +338,6 @@ fn output_larger_than_max_bytes_is_read_in_pieces_without_splitting_characters()
 }
 
 #[test]
-fn a_page_of_output_defaults_to_32_kib() {
-    let d = start(false, &[]);
-    let (s, out) = d.data("run", json!({ "command": "head -c 100000 /dev/zero | tr '\\0' a" }));
-    assert_eq!(
-        (out.len(), s["next_offset"].as_u64(), s["output_end"].as_u64()),
-        (32 << 10, Some(32 << 10), Some(100000))
-    );
-}
-
-#[test]
 fn files_are_written_atomically_read_back_and_listed_inside_the_root() {
     let d = start(false, &[]);
     d.ok("write_file", json!({ "path": "deep/new/notes.txt", "content": "line one\n" }));

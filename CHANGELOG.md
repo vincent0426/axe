@@ -4,10 +4,6 @@ All notable changes to AXE are recorded here. The format follows [Keep a Changel
 
 ## [Unreleased]
 
-### Changed
-
-- MCP tools return at most 32 KiB per call by default, down from 64 KiB. A 64 KiB page could exceed an agent host's tool result limit; Claude Code saves such a result to a file instead of showing it to the model. `max_bytes` still goes up to 1 MiB.
-
 ## [0.2.0] - 2026-12-01
 
 Compatible with agent-sandbox commit [`36756fe`](https://github.com/kubernetes-sigs/agent-sandbox/commit/36756fec635f943e578436665c225c748f4de0c1) and Agent Substrate env commit [`28041b5`](https://github.com/agent-substrate/env/commit/28041b5fc1946acf6b532ab2e4030dcd0ac7f478), the versions its end-to-end suites test against.

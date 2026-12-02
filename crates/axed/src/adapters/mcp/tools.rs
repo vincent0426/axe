@@ -19,7 +19,7 @@ use crate::Daemon;
 use crate::exec;
 use crate::fileio::blocking;
 
-const DEFAULT_MAX_BYTES: usize = 32 << 10;
+const DEFAULT_MAX_BYTES: usize = 64 << 10;
 const MAX_BYTES: usize = 1 << 20;
 const RUN_WAIT: f64 = 30.0;
 const KILL_WAIT: f64 = 5.0;
@@ -33,7 +33,10 @@ pub fn list() -> Value {
     let process = json!({ "type": "string", "description": "Process id, or the name given to run." });
     let max_bytes = json!({
         "type": "integer", "minimum": 1, "maximum": MAX_BYTES,
-        "description": format!("Most bytes to return (default {DEFAULT_MAX_BYTES}, at most {MAX_BYTES}).")
+        "description": format!(
+            "Most bytes to return (default {DEFAULT_MAX_BYTES}, at most {MAX_BYTES}). Pass less if your client limits \
+            the size of a tool result."
+        )
     });
     let read_only = json!({ "readOnlyHint": true, "openWorldHint": false });
     json!([

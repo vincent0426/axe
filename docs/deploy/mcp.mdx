@@ -93,7 +93,7 @@ A background job the command starts, such as `npm run dev &`, keeps running afte
 
 ### Limits
 
-- Each call returns at most `max_bytes` of output or file content (default 32 KiB, at most 1 MiB). The rest is read from `next_offset`. Agent hosts limit the size of a tool result, and a larger `max_bytes` can exceed it: Claude Code, for example, saves an oversized result to a local file instead of showing it to the model.
+- Each call returns at most `max_bytes` of output or file content (default 64 KiB, at most 1 MiB). The rest is read from `next_offset`. Agent hosts limit the size of a tool result: Claude Code, for example, saves a result over about 50,000 characters to a local file and has the model read that file instead. An agent that cannot read local files should pass a smaller `max_bytes`, such as 32768.
 - axed keeps `--retain` bytes of output per process (default 1 MiB). Output older than that is discarded, and the next read reports how much as `dropped_bytes`.
 - `list_dir` fails on a listing of more than 2,000 entries or 1 MiB of names. List a subdirectory or a smaller `depth`.
 - A request is at most 16 MiB, which bounds a `write_file`, base64 included.
