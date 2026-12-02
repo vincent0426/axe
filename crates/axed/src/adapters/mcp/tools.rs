@@ -19,7 +19,7 @@ use crate::Daemon;
 use crate::exec;
 use crate::fileio::blocking;
 
-const DEFAULT_MAX_BYTES: usize = 64 << 10;
+const DEFAULT_MAX_BYTES: usize = 32 << 10;
 const MAX_BYTES: usize = 1 << 20;
 const RUN_WAIT: f64 = 30.0;
 const KILL_WAIT: f64 = 5.0;
