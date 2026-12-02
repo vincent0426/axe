@@ -5,7 +5,7 @@ description: "The Linux features AXE uses, what each is for, and what happens wh
 mode: "wide"
 ---
 
-This page lists what the engine and `axed` need from the Linux environment they run in, and how they fall back when a feature is missing. For how each platform was tested, see the deploy guides: [containers](/deploy/containers), [gVisor](/deploy/gvisor), [Firecracker](/deploy/firecracker), [Agent Sandbox](/deploy/agent-sandbox) and [Agent Substrate](/deploy/agent-substrate).
+What the engine and `axed` need from the Linux environment they run in, and how they fall back when a feature is missing. For how each platform was tested, see the deploy guides: [containers](/deploy/containers), [gVisor](/deploy/gvisor), [Firecracker](/deploy/firecracker), [Agent Sandbox](/deploy/agent-sandbox) and [Agent Substrate](/deploy/agent-substrate).
 
 AXE builds for Linux on x86_64 and aarch64 only. The `axe` crate refuses to compile for any other operating system or architecture: it starts processes with raw `clone` system calls written for those two.
 
@@ -78,7 +78,7 @@ Without them, the call fails and the rest of the daemon is unaffected. Entropy i
 
 | Resource | Limit |
 | --- | --- |
-| Client connections | Half of `RLIMIT_NOFILE` (axed raises its soft limit to the hard limit at startup), between 16 and 65,536, split evenly among the listeners and the REST port |
+| Client connections | Half of `RLIMIT_NOFILE` (axed raises its soft limit to the hard limit at startup), between 16 and 65,536, split evenly among the `--listen` endpoints, the `--mcp-listen` endpoints and the REST port |
 | Concurrent directory watches, all APIs together | 64. Each holds an inotify instance, and the kernel's per-user inotify limits are shared with everything else in the sandbox. |
 | Path depth | 256 components |
 | Symlinks followed while resolving one path | 40 |

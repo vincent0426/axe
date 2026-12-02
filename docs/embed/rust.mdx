@@ -5,7 +5,7 @@ description: "Link the axe crate into your own agent: supervise processes, repla
 mode: "wide"
 ---
 
-This page shows how to use the `axe` crate directly from a Rust program. You get the same engine `axed` runs, with no network code and no daemon.
+The `axe` crate is the engine `axed` runs, with no network code and no daemon.
 
 <Warning>
   `axe` builds on Linux only. On any other target the crate stops with `compile_error!("axe targets Linux")`. On macOS, build and run inside a Linux container, as described in [Develop on macOS](#develop-on-macos).
@@ -39,7 +39,7 @@ The engine reaps every child of your program from one thread with `wait4(-1)`. I
 | Type | Module | What it is |
 | --- | --- | --- |
 | `Supervisor` | `axe` | The registry of processes. Spawns, looks up, removes, freezes, and shuts down. Created with `Supervisor::new(Config, Option<Cgroups>)`, which returns `Result<Arc<Supervisor>>`. |
-| `Config` | `axe` | Retention, budgets and table sizes. `Config::default()` matches `axed`'s defaults. |
+| `Config` | `axe` | Retention, budgets and table sizes. `Config::default()` matches `axed`'s defaults, except that `axed` sets `child_oom_score_adj` to 500. |
 | `Command` | `axe` | What to run: `argv`, `env`, `cwd`, `stdio`, `limits`, `user`, `leftovers`. Build it with `Command::new(argv, cwd)` and set fields directly. |
 | `WorkDir` | `axe` | A working directory inside a `Root`, from `root.dir(path)`. Only a `Root` can make one, so a `Command` always starts inside the workspace. |
 | `SpawnOptions` | `axe` | How the supervisor tracks a spawn: `retain_bytes`, `keep`, `attach`, `name`, `request_id`, `labels`. |
@@ -55,7 +55,7 @@ The engine reaps every child of your program from one thread with `wait4(-1)`. I
 | `Watcher` | `axe::watch` | Change notifications for a directory under a `Root`, over inotify. |
 | `Lifecycle` | `axe::lifecycle` | Instance id, resume detection and running-time clock. Reach it with `supervisor.lifecycle()`. |
 | `Cgroups` | `axe::cgroup` | A delegated cgroup v2 subtree, from `Cgroups::setup`. Gives whole-tree kill, memory, CPU and task limits, OOM detection and freezing. |
-| `Error`, `Result` | `axe` | Every fallible call returns `axe::Result<T>`. `Error` is `#[non_exhaustive]`, so a `match` needs a fallback arm. See [Errors](/reference/errors). |
+| `Error`, `Result` | `axe` | Fallible calls return `axe::Result<T>`, except `Watcher::next_batch`, which returns `std::io::Result`. `Error` is `#[non_exhaustive]`, so a `match` needs a fallback arm. See [Errors](/reference/errors). |
 
 ### How they fit
 
@@ -122,7 +122,7 @@ A `WorkDir` holds the directory's host path as `Root` resolved it, and the kerne
 
 This program runs a command, prints each chunk with its stream and offset, and reports the exit.
 
-```rust examples/stream.rs
+```rust src/main.rs
 use std::io::Write;
 use std::time::Duration;
 
@@ -172,7 +172,7 @@ It prints:
 exit code 3, reason Exited
 ```
 
-Offsets count bytes in one log that combines stdout and stderr, so the interleaving survives replay. `Chunk::stream_offset` gives the position within the chunk's own stream, for protocols that address the two separately.
+Offsets count bytes in one log that combines stdout and stderr, so the interleaving survives replay. The chunk's `stream_offset` field gives the position within the chunk's own stream, for protocols that address the two separately.
 
 `process.events(reader, replay)` turns any reader into output followed by the exit. `Replay::Follow` waits for output until the log ends, then yields `Event::Exited`. `Replay::Snapshot` yields only what is retained now, and ends with `Event::Exited` only if the process has already exited. Gaps appear if the reader is lossy, or once at the start if it was opened at an offset already evicted. `events.next()` is cancel-safe, so it can sit in a `tokio::select!`.
 
@@ -180,7 +180,7 @@ Offsets count bytes in one log that combines stdout and stderr, so the interleav
 
 `supervisor.capture(command, limits).await` runs a command, keeps a prefix of each stream, and returns `Captured { exit, stdout, stderr, elapsed }`. Each stream is a `Capture { data, truncated }`.
 
-```rust examples/capture.rs
+```rust src/main.rs
 use axe::fs::Root;
 use axe::{CaptureLimits, Command, Config, Supervisor};
 
@@ -208,7 +208,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 `supervisor.capture_once(command, limits, request_id, retain_bytes).await` is a capture you can repeat, for a caller that may lose the first answer, as a client does across a snapshot. The process is kept like a spawn with `keep`, retaining `retain_bytes` of output (`0` for the default), and it runs to the end even if the future is dropped. Repeating the call with the same request id, command (its `Limits` included) and `retain_bytes` collects the first run's process instead of starting another, reading its output back from the retained log, so the command runs once. Once that output or the record is evicted, the repeat fails with `Error::RequestExpired`.
 
-```rust examples/capture_once.rs
+```rust src/main.rs
 use axe::fs::Root;
 use axe::{CaptureLimits, Command, Config, Supervisor};
 
@@ -229,7 +229,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 `Owned::new(process)` wraps an `Arc<Process>`. When the `Owned` is dropped while the process is still running, it kills the tree with `kill_tree`. Use it to give a process the lifetime of a request or a connection: hold the `Owned` in the task serving the client, and the process dies when the client goes away. `Owned` dereferences to `Process`, and `owned.process()` gives the `Arc` back.
 
-```rust examples/owned.rs
+```rust src/main.rs
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -264,7 +264,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 A detached process has no reader at spawn. Its output goes to a bounded log that you can read later from any retained offset.
 
-```rust examples/detached.rs
+```rust src/main.rs
 use std::time::Duration;
 
 use axe::fs::Root;
@@ -403,7 +403,7 @@ Use `signal` with `SIGTERM` or `SIGINT` to ask a process to stop and let it clea
 
 `root.lenient()?` returns a second handle on the same directory that takes an absolute path outside the root as relative to it, so `/etc/passwd` names `etc/passwd` inside the root. That is the Kubernetes Agent Sandbox convention, and axed uses it for that protocol only. Confinement is the same in both modes. `..` and symlinks still cannot leave the root.
 
-```rust examples/files.rs
+```rust src/main.rs
 use std::io::{Read, Write};
 use std::time::Duration;
 
@@ -470,7 +470,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 Pass `Some(Cgroups)` to `Supervisor::new` to place each process in its own cgroup, named `p` plus its process id. `Cgroups::setup(Path::new("/sys/fs/cgroup"), leaf)` takes over the cgroup your program runs in: it moves your program into a child cgroup named `leaf` (axed passes `axed`), removes per-process cgroups left by an earlier run (killing anything still in them), and enables the `cpu`, `memory` and `pids` controllers for per-process children. It fails with `Error::FailedPrecondition` when cgroup v2 is not mounted in unified mode, or when other processes share the cgroup and your program is not PID 1.
 
-```rust examples/cgroups.rs
+```rust src/main.rs
 use std::path::Path;
 use std::time::Duration;
 

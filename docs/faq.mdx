@@ -13,11 +13,11 @@ AXE implements the core they share once, as an engine library and a daemon, `axe
 - **Agent Substrate's guest.** With `--agent-substrate`, axed serves the `ateenv.v1alpha` guest API in place of `ate-env-guest`. Agent Substrate's own guest tests pass against it, except one that configures a log size cap axed does not have. See [Agent Substrate](/deploy/agent-substrate).
 - **envd.** AXE does not speak envd's protocol. A platform that wants AXE in its place would need an adapter for it.
 
-Beyond those protocols, axed serves its own API, [`axe.v1`](/reference/native-api), which adds what the others lack: processes that outlive their clients, replay from any byte offset, idempotent starts, and suspend and restore that do not break timeouts.
+Beyond those protocols, axed serves its own API, [`axe.v1`](/reference/native-api), which adds what the others lack: processes that outlive their clients, replay from any byte offset, idempotent starts, and suspend and restore that do not break timeouts. With `--mcp-listen`, axed also serves MCP tools that an agent calls directly. See [Agents over MCP](/deploy/mcp).
 
 ## Is AXE an isolation boundary?
 
-No. The sandbox AXE runs in is the boundary: a container, gVisor, Firecracker or Kata. Anything that can reach axed's API can run any command as axed's user, by design, so your platform must make sure only it can reach axed.
+No. The sandbox AXE runs in is the boundary: a container, gVisor or Firecracker. Anything that can reach axed's API can run any command as axed's user, by design, so your platform must make sure only it can reach axed.
 
 Inside the sandbox, AXE treats the code it runs as hostile and protects itself and the workspace:
 
@@ -31,10 +31,6 @@ Confinement applies to requests axed serves. It does not stop the processes you 
 ## Does AXE run on macOS?
 
 It builds on macOS through `scripts/dev`, which runs cargo in a Linux container. It runs on Linux only. The `axe` crate refuses to compile for any other target, because it depends on Linux features such as `waitid`, `O_PATH`, inotify and cgroup v2. See [Installation](/installation#build-from-source).
-
-## Does AXE work with Kata Containers?
-
-It has not been tested. Kata guests reach their agent over vsock, the transport the [Firecracker](/deploy/firecracker) setup uses, so the same `vsock://` listener should apply. Support stays unconfirmed until it is tested.
 
 ## Does AXE need Kubernetes?
 

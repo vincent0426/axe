@@ -4,9 +4,7 @@ sidebarTitle: "Snapshots"
 description: "What survives a sandbox snapshot, how clients reconnect, how axed detects resumes, and how to use Freeze and Configure around a snapshot."
 ---
 
-This page explains what happens to axed and its processes when the platform suspends and restores the sandbox, how your client picks up where it left off, and which hooks you can call before and after a snapshot.
-
-axed does not take snapshots. The platform does, usually without telling the guest: gVisor's `runsc checkpoint`, Firecracker and Cloud Hypervisor snapshots, or Agent Substrate's suspend.
+axed does not take snapshots. The platform does, usually without telling the guest: gVisor's `runsc checkpoint`, Firecracker snapshots, or Agent Substrate's suspend.
 
 ## What survives
 

@@ -4,8 +4,6 @@ description: "How axed keeps process output, replays it from a byte offset, foll
 mode: "wide"
 ---
 
-This page explains how axed stores what a process writes, how you replay it from any byte offset after a disconnect, and how retention and the global output budget bound its memory.
-
 ## One log per process
 
 Each process has one output log that holds stdout and stderr interleaved in the order the process wrote them. Every byte has an absolute offset, starting at 0. Each output event carries its `offset`, its `stream` (stdout or stderr) and its `data`. A process on a terminal reports everything as stdout.
@@ -105,7 +103,7 @@ To fit more concurrent processes, lower their retention or raise `--output-budge
 
 ## Finished process records
 
-When a process started with `Start`, `Run` or `Exec` with a `request_id` exits, axed keeps its record, so you can still read its output and exit status and reattach by id or name. Records leave in three ways:
+When a process started with `Start`, `Run`, `Exec` with a `request_id`, the Agent Substrate API or MCP's `run` exits, axed keeps its record, so you can still read its output and exit status and reattach by id or name. Records leave in three ways:
 
 - When more than `--max-finished` (default `256`) records are finished, axed forgets the oldest.
 - When a new start needs budget or a slot, axed forgets the oldest finished records first.

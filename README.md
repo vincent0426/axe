@@ -17,15 +17,15 @@
 
 Every sandbox platform for AI agents needs a component inside the sandbox that runs commands, streams their output, and reads and writes files for the agent outside. Each platform writes its own: E2B has `envd`, Kubernetes Agent Sandbox has `sandboxd`, Agent Substrate has its guest, and Kata has its agent.
 
-AXE is one implementation of that component that any platform can use. It keeps processes running when clients disconnect, replays their output from any point, survives snapshot and restore, and confines file access so untrusted code cannot escape the workspace. It does this in a few megabytes of memory.
+AXE is one implementation of that component that any platform can use. It keeps processes running when clients disconnect, replays their output from any point, survives snapshot and restore, and confines file access so untrusted code cannot escape the workspace.
 
 > [!NOTE]
-> **Scope.** AXE runs *inside* a sandbox. It does not create, isolate or schedule sandboxes. Containers, gVisor, Firecracker or Kata provide the isolation, and AXE runs in whatever they provide.
+> **Scope.** AXE runs *inside* a sandbox. It does not create, isolate or schedule sandboxes. Containers, gVisor or Firecracker provide the isolation, and AXE runs in whatever they provide.
 
 ## How it works
 
 - **An engine library.** `crates/axe` supervises processes, keeps their output, confines file access and applies resource limits. It has no network code, so you can link it into your own agent.
-- **A daemon.** `axed` serves the engine over gRPC and REST, on TCP, Unix sockets or vsock. It is usually the sandbox's first process.
+- **A daemon.** `axed` serves the engine over gRPC, REST and MCP, on TCP, Unix sockets, vsock or an inherited descriptor. It is usually the sandbox's first process.
 - **Adapters for existing protocols.** `axed` speaks Kubernetes Agent Sandbox's and Agent Substrate's APIs, so their existing clients work without changes. With `--mcp-listen`, it also serves MCP tools that agents can use directly.
 
 ## Why AXE
@@ -111,7 +111,6 @@ File transfers are about even. [Full results](https://axe-engine.mintlify.site/b
 | Agent Substrate | Supported, as a drop-in guest |
 | gVisor | Supported, including checkpoint and restore |
 | Firecracker | Supported, including snapshot and restore |
-| Kata Containers | Not tested yet |
 
 The [deployment guides](https://axe-engine.mintlify.site/deploy/agent-sandbox) cover each platform, and [platform requirements](https://axe-engine.mintlify.site/reference/platform-requirements) list what AXE needs from Linux.
 
@@ -121,7 +120,7 @@ The full documentation is at [axe-engine.mintlify.site](https://axe-engine.mintl
 
 - [Quickstart](https://axe-engine.mintlify.site/quickstart): a five-minute session with the daemon and `axectl`.
 - [Architecture](https://axe-engine.mintlify.site/architecture): how the engine, the daemon and the adapters fit together.
-- [Deploy](https://axe-engine.mintlify.site/deploy/agent-sandbox): Kubernetes Agent Sandbox, Agent Substrate, Firecracker, gVisor and plain containers.
+- [Deploy](https://axe-engine.mintlify.site/deploy/agent-sandbox): Kubernetes Agent Sandbox, Agent Substrate, Firecracker, gVisor, plain containers, and agents over MCP.
 - [Embed in Rust](https://axe-engine.mintlify.site/embed/rust): use the engine as a library.
 - [Reference](https://axe-engine.mintlify.site/reference/axed): flags, CLI, APIs, error codes and sandboxd compatibility.
 

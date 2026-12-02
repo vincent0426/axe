@@ -5,8 +5,6 @@ description: "Start detached or attached processes, name and label them, retry s
 mode: "wide"
 ---
 
-This page shows how to start a process with axed and choose how long it lives. You will also name and label processes, make retries safe, and set the environment, working directory, user and output retention.
-
 The examples use the `axectl` wrapper from the [quickstart](/quickstart). The gRPC examples use `grpcurl` against `axe.v1` on port 9090; add `-H "authorization: Bearer $TOKEN"` when axed requires a token. The [native API reference](/reference/native-api) covers every field.
 
 ## Choose a lifetime
@@ -132,7 +130,7 @@ axed resolves a relative working directory inside the root, so `-w src` runs in 
 A uid with no `/etc/passwd` entry runs with a gid equal to the uid. An unknown user name fails with `NOT_FOUND`. Switching users needs privilege. axed sets the process's uid and gid, so when axed itself runs unprivileged (as in the default image, user 1000), a `user` that changes either fails with `PERMISSION_DENIED`. To run processes as another user, run axed as root or give it `CAP_SETUID` and `CAP_SETGID`.
 
 <Note>
-  The Agent Sandbox `ProcessConfig` carries `command`, `env_vars` and `cwd`. It has no user, name, labels or request id. axed always resolves its `cwd` relative to the root, so `/src` there means `/workspace/src`.
+  The Agent Sandbox `ProcessConfig` carries `command`, `env_vars` and `cwd`. It has no user, name, labels or request id. axed takes an absolute `cwd` outside the root as relative to it, so `/src` there means `/workspace/src`.
 </Note>
 
 ## Set retention per process

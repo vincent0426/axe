@@ -5,7 +5,7 @@ description: "How axed resolves every client path inside the root directory, how
 mode: "wide"
 ---
 
-This page explains how axed resolves the paths clients send, so you can predict which requests succeed and which are refused. The rules apply to every file operation, to watches, and to process working directories, in the native API and the Agent Sandbox API alike.
+The rules on this page apply to every file operation, to watches, and to process working directories, in every API axed serves.
 
 ## The root
 
@@ -55,7 +55,7 @@ Operations treat the last component differently:
 
 ## Absolute paths
 
-| Path | Native `Files` | Agent Sandbox REST | Native and Substrate process `cwd` | Agent Sandbox process `cwd` |
+| Path | Native `Files`, Substrate and MCP files | Agent Sandbox REST | Native, Substrate and MCP process `cwd` | Agent Sandbox process `cwd` |
 | --- | --- | --- | --- | --- |
 | `/workspace/src` (under the root) | Taken as `src` | Taken as `src` | Taken as `src` | Taken as `src` |
 | `/etc` (outside the root) | Refused with `PERMISSION_DENIED` | Taken as `etc` under the root | Refused with `PERMISSION_DENIED` | Taken as `etc` under the root |

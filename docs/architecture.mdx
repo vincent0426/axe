@@ -3,10 +3,8 @@ title: "Architecture"
 description: "How callers, the sandbox boundary, the axed daemon and the axe engine fit together."
 ---
 
-This page shows the parts of AXE, what each one is responsible for, and the path a request takes from a client to a running process.
-
-<img className="block dark:hidden" src="/assets/architecture-light.png" alt="Callers outside the sandbox (Agent Sandbox SDKs, Agent Substrate, your platform) reach axed over gRPC and REST. Inside the sandbox, axed holds the native API, the Agent Sandbox adapter and the Agent Substrate adapter on top of TCP, vsock, Unix socket and inherited fd transports. Below it the axe engine provides processes, the output log, lifecycle, confined files, the watcher, cgroups v2, budgets and timeouts, on the Linux kernel." />
-<img className="hidden dark:block" src="/assets/architecture-dark.png" alt="Callers outside the sandbox (Agent Sandbox SDKs, Agent Substrate, your platform) reach axed over gRPC and REST. Inside the sandbox, axed holds the native API, the Agent Sandbox adapter and the Agent Substrate adapter on top of TCP, vsock, Unix socket and inherited fd transports. Below it the axe engine provides processes, the output log, lifecycle, confined files, the watcher, cgroups v2, budgets and timeouts, on the Linux kernel." />
+<img className="block dark:hidden" src="/assets/architecture-light.png" alt="Callers outside the sandbox (Agent Sandbox SDKs, Agent Substrate, AI agents over MCP, your platform) reach axed over gRPC, REST and MCP. Inside the sandbox, axed holds the native API, the Agent Sandbox adapter, the Agent Substrate adapter and the MCP adapter on top of TCP, vsock, Unix socket and inherited fd transports. Below it the axe engine provides processes, the output log, lifecycle, confined files, the watcher, cgroups v2, budgets and timeouts, on the Linux kernel. The sandbox is isolated by a container, gVisor or Firecracker." />
+<img className="hidden dark:block" src="/assets/architecture-dark.png" alt="Callers outside the sandbox (Agent Sandbox SDKs, Agent Substrate, AI agents over MCP, your platform) reach axed over gRPC, REST and MCP. Inside the sandbox, axed holds the native API, the Agent Sandbox adapter, the Agent Substrate adapter and the MCP adapter on top of TCP, vsock, Unix socket and inherited fd transports. Below it the axe engine provides processes, the output log, lifecycle, confined files, the watcher, cgroups v2, budgets and timeouts, on the Linux kernel. The sandbox is isolated by a container, gVisor or Firecracker." />
 
 ## Callers
 
@@ -14,17 +12,18 @@ Callers live outside the sandbox. They are whatever needs to run commands or mov
 
 - The Kubernetes Agent Sandbox SDKs for Go, Python and TypeScript, unchanged.
 - Agent Substrate's control plane and guest clients.
+- AI agents that call axed's MCP tools directly.
 - Your own platform: an orchestrator, a CI system, a host agent, or `axectl`.
 
 ## The isolation boundary
 
-The sandbox platform draws the boundary: a container, gVisor, a Firecracker microVM or a Kata VM. AXE runs inside it and does not provide isolation itself. It assumes the code it runs is hostile and protects itself and the workspace from that code, but it is not what keeps that code away from the host. See [Security](/deploy/security).
+The sandbox platform draws the boundary: a container, gVisor or a Firecracker microVM. AXE runs inside it and does not provide isolation itself. It assumes the code it runs is hostile and protects itself and the workspace from that code, but it is not what keeps that code away from the host. See [Security](/deploy/security).
 
 ## axed, the daemon
 
 `axed` is a single static binary, usually the sandbox's first process (PID 1). It has three layers.
 
-**Transports.** axed accepts connections on any number of `--listen` endpoints at once: TCP for containers and gVisor, vsock for microVMs without guest networking, a Unix socket for a host supervisor or a bind-mounted socket, and an inherited descriptor (`fd://N`) for socket activation. Every listener serves the same gRPC services and has its own auth policy. axed serves the Agent Sandbox REST API separately, on `--rest-port`.
+**Transports.** axed accepts connections on any number of `--listen` endpoints at once: TCP for containers and gVisor, vsock for microVMs without guest networking, a Unix socket for a host supervisor or a bind-mounted socket, and an inherited descriptor (`fd://N`) for socket activation. Every listener serves the same gRPC services and has its own auth policy. axed serves the Agent Sandbox REST API separately, on `--rest-port`, and MCP on its own `--mcp-listen` endpoints, which take the same URIs.
 
 **The native API.** `axe.v1` has three services: `Processes`, `Files` and `System`. It is self-contained and imports no other project's types. See the [native API reference](/reference/native-api).
 

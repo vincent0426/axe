@@ -5,8 +5,6 @@ description: "Send signals to process groups, wait for exits and read exit codes
 mode: "wide"
 ---
 
-This page shows how to signal and kill processes, wait for them and read how they ended, and limit their running time and resources, with and without cgroups.
-
 ## Process groups and trees
 
 Every process axed starts leads its own process group. A process on a terminal also leads its own session. Children it starts join that group unless they create their own, as a shell with job control or `setsid` does.

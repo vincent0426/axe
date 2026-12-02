@@ -5,7 +5,7 @@ description: "The engine's error variants, how axed maps them to gRPC status cod
 mode: "wide"
 ---
 
-This page lists every error the engine returns, the gRPC code and REST response each becomes, and the errors the daemon adds on top. The mapping lives in [`crates/axed/src/errors.rs`](https://github.com/vincent0426/axe/blob/main/crates/axed/src/errors.rs), and the variants in [`crates/axe/src/error.rs`](https://github.com/vincent0426/axe/blob/main/crates/axe/src/error.rs).
+Every error the engine returns, the gRPC code and REST response each becomes, and the errors the daemon adds on top. The mapping lives in [`crates/axed/src/errors.rs`](https://github.com/vincent0426/axe/blob/main/crates/axed/src/errors.rs), and the variants in [`crates/axe/src/error.rs`](https://github.com/vincent0426/axe/blob/main/crates/axe/src/error.rs).
 
 ## Engine errors
 
@@ -143,6 +143,21 @@ These do not come from the engine.
 | `RESOURCE_EXHAUSTED` | `axe.v1`, `watcher.v1` | 64 watches already running across all APIs. axed checks the slot before the path, so this also answers a watch on a path that does not exist. |
 | `RESOURCE_EXHAUSTED` | `process.v1` | `Execute` exceeded its time limit, or its output was truncated. |
 | `INTERNAL` | `axe.v1`, `watcher.v1` | A watch failed after it started: `watch failed: ...`. |
+
+## MCP
+
+A tool that fails returns a result with `isError: true` and the error's text as its content, for the model to read. It carries no gRPC code or reason. Protocol failures are JSON-RPC errors:
+
+| Code | When |
+| --- | --- |
+| `-32700` | The body is not JSON. |
+| `-32600` | Not a single JSON-RPC request or notification, such as a batch. Also the body of a `401` (no valid token, with `WWW-Authenticate: Bearer`) and of a `403` (a request with an `Origin` header to an endpoint without a token). |
+| `-32601` | Unknown method. |
+| `-32602` | Bad `params`, or an unknown tool. |
+| `-32020` | The `MCP-Protocol-Version` or `Mcp-Method` header does not match the request (protocol 2026-07-28). |
+| `-32022` | Unsupported protocol version. `data` lists the supported ones. |
+
+See [Agents over MCP](/deploy/mcp).
 
 ## axectl
 

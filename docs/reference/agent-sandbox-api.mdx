@@ -5,7 +5,7 @@ description: "The sandboxd-compatible API axed serves: the REST endpoints on the
 mode: "wide"
 ---
 
-This page documents the Kubernetes Agent Sandbox runtime API as axed serves it: every REST endpoint with its parameters, status codes and bodies, and the `process.v1` and `watcher.v1` gRPC services. It is wire-compatible with sandboxd. [sandboxd compatibility](/reference/sandboxd-compatibility) lists every intentional difference.
+The Kubernetes Agent Sandbox runtime API as axed serves it: the REST endpoints and the `process.v1` and `watcher.v1` gRPC services. It is wire-compatible with sandboxd. [sandboxd compatibility](/reference/sandboxd-compatibility) lists every intentional difference.
 
 The API is on by default. Turn it off with `--agent-sandbox=false`, which closes the REST port and removes the two gRPC services.
 
@@ -174,7 +174,7 @@ The body is the file's contents: raw, or the part named `file` of a `multipart/f
   Create only: fail with `412 FAILED_PRECONDITION` (`path already exists`) if anything exists at the path. Only `*` is accepted; any other value is `400`. Not allowed with `type=directory`. With `append`, `append` is ignored and the upload is create-only.
 </ParamField>
 
-axed writes a regular upload to an unnamed temporary file and links it into place when the body is complete, so readers and watchers never see a partial file and a failed upload leaves nothing. axed creates missing parent directories.
+axed writes a regular upload to an unnamed `O_TMPFILE` (a `.axe-tmp-*` file on filesystems without it) and links it into place when the body is complete, so the path never holds a partial file, watchers never report the temporary file, and a failed upload leaves nothing. axed creates missing parent directories.
 
 | Status | When |
 | --- | --- |

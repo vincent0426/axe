@@ -3,8 +3,6 @@ title: "Agent Substrate"
 description: "Run axed as the guest daemon in Agent Substrate actors in place of ate-env-guest."
 ---
 
-This page shows how to run axed as the guest daemon inside Agent Substrate actors, in place of `ate-env-guest`, and what has been tested.
-
 ## What Agent Substrate expects
 
 Agent Substrate snapshots whole sandboxes without calling into the guest. It cancels client streams before a snapshot, may cold-boot from the persisted disk instead of restoring memory, and expects the main process to survive SIGTERM so the actor can be suspended. axed handles each of these:

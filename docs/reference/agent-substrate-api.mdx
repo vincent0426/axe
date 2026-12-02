@@ -5,7 +5,7 @@ description: "Agent Substrate's ateenv.v1alpha guest API as axed serves it: ever
 mode: "wide"
 ---
 
-This page documents the Agent Substrate guest data plane, `ateenv.v1alpha`, as axed serves it with `--agent-substrate`. It lets axed replace `ate-env-guest` inside Substrate actors. The proto is copied unchanged from agent-substrate/env: [`proto/ateenv/v1alpha/guest.proto`](https://github.com/vincent0426/axe/blob/main/proto/ateenv/v1alpha/guest.proto).
+Agent Substrate's guest data plane, `ateenv.v1alpha`, as axed serves it with `--agent-substrate`. It lets axed replace `ate-env-guest` inside Substrate actors. The proto is copied unchanged from agent-substrate/env: [`proto/ateenv/v1alpha/guest.proto`](https://github.com/vincent0426/axe/blob/main/proto/ateenv/v1alpha/guest.proto).
 
 [Deploy on Agent Substrate](/deploy/agent-substrate) covers templates, eviction and snapshots.
 
@@ -134,7 +134,7 @@ A client stream. axed reads `path`, `mode` and `seek_offset` from the first mess
 | --- | --- |
 | `path` | The file. Required. axed creates missing parent directories. |
 | `mode` | Permission bits. `0` means `0644`. With `seek_offset` `0` they apply to the replacement file, even when a file already existed. With a positive offset they apply only when the file is created. |
-| `seek_offset` | `0` replaces the file. Data goes to an unnamed temporary file that axed links into place when the stream ends cleanly, so readers never see it half written and a failed stream leaves the old file untouched. A positive offset edits the file in place, creating it if absent. Writing starts at the offset, axed extends a shorter file with zero bytes, and bytes after the written range stay. Negative fails with `INVALID_ARGUMENT`. |
+| `seek_offset` | `0` replaces the file. Data goes to an unnamed `O_TMPFILE` (a `.axe-tmp-*` file on filesystems without it) that axed links into place when the stream ends cleanly, so readers never see it half written and a failed stream leaves the old file untouched. A positive offset edits the file in place, creating it if absent. Writing starts at the offset, axed extends a shorter file with zero bytes, and bytes after the written range stay. Negative fails with `INVALID_ARGUMENT`. |
 
 The response's `bytes_written` is the total across all chunks. A stream with no messages fails with `INVALID_ARGUMENT`.
 

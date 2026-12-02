@@ -5,7 +5,7 @@ description: "AXE's own gRPC API: the Processes, Files and System services, ever
 mode: "wide"
 ---
 
-This page documents `axe.v1`, the gRPC API axed serves on every `--listen` endpoint. It covers each service, each RPC, its messages, and the behavior the server implements. The source of truth is [`proto/axe/v1/axe.proto`](https://github.com/vincent0426/axe/blob/main/proto/axe/v1/axe.proto).
+`axe.v1` is the gRPC API axed serves on every `--listen` endpoint. The source of truth is [`proto/axe/v1/axe.proto`](https://github.com/vincent0426/axe/blob/main/proto/axe/v1/axe.proto).
 
 ## Connecting
 
@@ -14,7 +14,7 @@ This page documents `axe.v1`, the gRPC API axed serves on every `--listen` endpo
 - **Reflection.** axed serves `grpc.reflection.v1`. It lists only the services enabled on the daemon: `axe.v1` and whichever adapters are on. `grpcurl` and similar tools need no proto files. Reflection needs the token like every other service, except on `?auth=none` listeners.
 - **Keepalive.** The server pings every 20 seconds and drops a connection that does not answer within 10 seconds. A new connection must send the HTTP/2 preface and first frame within 10 seconds.
 - **Errors.** Engine errors map to gRPC codes as listed in [Errors](/reference/errors). The errors a client branches on also carry a `google.rpc.ErrorInfo` with a machine-readable reason, such as `NAME_IN_USE`. See [Reasons](/reference/errors#reasons).
-- **Health.** axed serves `grpc.health.v1` on every listener, without the token. The overall status (service `""`) is `SERVING` until shutdown starts, then `NOT_SERVING`. Kubernetes gRPC probes can use it.
+- **Health.** axed serves `grpc.health.v1` on every gRPC listener, without the token. The overall status (service `""`) is `SERVING` until shutdown starts, then `NOT_SERVING`. Kubernetes gRPC probes can use it.
 
 ```sh
 grpcurl -plaintext -H "authorization: Bearer $TOKEN" localhost:9090 list
@@ -451,7 +451,7 @@ Writes a file from a stream of `WriteChunk` messages: one `header`, any number o
 | `data` | | Bytes to write. |
 | `commit` | `size` | Optional. When set, the commit fails with `FAILED_PRECONDITION` unless exactly this many bytes arrived. |
 
-In `REPLACE` and `CREATE_ONLY` mode the data goes to an unnamed temporary file that appears at `path` only on commit. A stream that ends without a commit, for any reason (cancelled, disconnected, failed), leaves nothing behind and fails with `ABORTED`. `APPEND` writes in place as data arrives and is not atomic. Bytes written before a failure stay, and a stream that ends without a commit still fails with `ABORTED`.
+In `REPLACE` and `CREATE_ONLY` mode the data goes to a temporary file that appears at `path` only on commit: an unnamed `O_TMPFILE`, or a `.axe-tmp-*` file on filesystems without it. A stream that ends without a commit, for any reason (cancelled, disconnected, failed), leaves nothing behind and fails with `ABORTED`. `APPEND` writes in place as data arrives and is not atomic. Bytes written before a failure stay, and a stream that ends without a commit still fails with `ABORTED`.
 
 Errors:
 
@@ -516,7 +516,7 @@ rpc Info(InfoRequest) returns (InfoResponse);
 | `version` | string | axed's version. |
 | `instance_id` | string | Random id of this in-memory process table. Survives memory restores; changes on a cold boot. |
 | `generation` | uint64 | Suspend and restore cycles detected since the instance started. |
-| `resumed_at` | repeated Timestamp | When axed noticed the most recent resumes, oldest first. |
+| `resumed_at` | repeated Timestamp | When axed noticed the most recent resumes, at most 16, oldest first. |
 | `pid1` | bool | axed is PID 1. |
 | `subreaper` | bool | axed collects orphaned descendants (as PID 1 or a child subreaper). |
 | `cgroup` | string | The cgroup v2 directory axed manages; empty without cgroups. |

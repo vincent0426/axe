@@ -573,8 +573,8 @@ message InfoResponse {
   uint64 capture_budget_bytes = 13;
   // Whether Freeze works: it needs cgroups.
   bool freeze = 14;
-  // Provider protocols served next to axe.v1: "agent-sandbox",
-  // "agent-substrate".
+  // Protocols served next to axe.v1: "agent-sandbox", "agent-substrate",
+  // "mcp".
   repeated string adapters = 15;
   // Optional behaviors this daemon has, so clients need not compare
   // versions: "exit-reason", "live-usage", "exec-request-id",

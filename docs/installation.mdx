@@ -3,7 +3,7 @@ title: "Installation"
 description: "Build the default image, copy the static binaries into your own image or rootfs, or build from source."
 ---
 
-This page shows the ways to get `axed` and `axectl`: the default image, the static binaries for your own image or microVM rootfs, and a source build. Each release publishes prebuilt images and binaries; the sections after that build the same artifacts from a checkout:
+Each release publishes prebuilt images and binaries. The sections after [Prebuilt images](#prebuilt-images) build the same artifacts from a checkout:
 
 ```sh
 git clone https://github.com/vincent0426/axe.git
@@ -121,7 +121,7 @@ AXE builds and runs on Linux only. The workspace needs Rust 1.88 or later.
 
 ## Architectures
 
-The image builds for the architecture of the machine that builds it, for example `x86_64` on most Linux servers and `aarch64` (arm64) on Apple silicon through Docker. The repository has no cross-compilation setup; to get binaries for another architecture, build on a machine of that architecture or under emulation.
+A local build targets the architecture of the machine that builds it, for example `x86_64` on most Linux servers and `aarch64` (arm64) on Apple silicon through Docker. The repository has no cross-compilation setup; to get binaries for another architecture, use the [prebuilt images and binaries](#prebuilt-images), which cover both, or build on a machine of that architecture or under emulation.
 
 ## Next steps
 

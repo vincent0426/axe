@@ -4,7 +4,7 @@ sidebarTitle: "axectl"
 description: "Every axectl command and flag, its global options and environment, how it resolves process names, and its exit codes."
 ---
 
-`axectl` is the command-line client for AXE's native API (`axe.v1`). This page lists every command and flag. `axectl --help` and `axectl <command> --help` print the same.
+`axectl` is the command-line client for AXE's native API (`axe.v1`). `axectl --help` and `axectl <command> --help` print the same commands and flags.
 
 `axectl` talks to axed's gRPC port only. It does not use the Agent Sandbox REST port.
 
@@ -314,7 +314,7 @@ axectl info
 | `cgroup` | The cgroup v2 directory axed manages, or `-`. |
 | `retain` | Default and maximum retention per process, in bytes. |
 | `budget` | The output budget in bytes, and the process limit. |
-| `capture` | The capture budget for `Exec`, in bytes. |
+| `capture` | The capture budget shared by unary executions such as `Exec`, in bytes. |
 | `freeze` | Whether `freeze` works (it needs cgroups). |
 | `adapters` | Protocols served besides `axe.v1`, or `-`. |
 | `features` | Optional behaviors the daemon has, as `System.Info` lists them. |

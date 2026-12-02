@@ -5,17 +5,18 @@ description: "Start axed in Docker, run a long job, disconnect, replay its outpu
 
 In about five minutes you will start axed with a token, run a job that keeps running after you disconnect, replay its output from a byte offset, and open an interactive shell. Everything runs in Docker, so it works on Linux and macOS.
 
-You need Docker, `git` and `openssl`.
+You need Docker and `openssl`.
 
 <Steps>
-  <Step title="Build the image">
-    Clone the repository and build the default image. It holds both binaries: the `axed` daemon and the `axectl` CLI.
+  <Step title="Get the image">
+    Pull the default image and tag it `axe` for the commands below. It holds both binaries: the `axed` daemon and the `axectl` CLI.
 
     ```sh
-    git clone https://github.com/vincent0426/axe.git
-    cd axe
-    docker build -t axe .
+    docker pull ghcr.io/vincent0426/axe:latest
+    docker tag ghcr.io/vincent0426/axe:latest axe
     ```
+
+    To build it from a checkout instead, run `docker build -t axe .` in the repository. See [Installation](/installation).
   </Step>
 
   <Step title="Start axed with a token">
@@ -28,7 +29,7 @@ You need Docker, `git` and `openssl`.
       axe --auth-token-file /run/token
     ```
 
-    axed serves its native API on port 9090. It logs `cgroups unavailable; using process groups and rlimits`, which is expected in a container without a delegated cgroup. See [Containers and hosts](/deploy/containers) if you want cgroups.
+    The image runs as user 1000, so the token file must be readable by it. axed serves its native API on port 9090. It logs `cgroups unavailable; using process groups and rlimits`, which is expected in a container without a delegated cgroup. See [Containers and hosts](/deploy/containers) if you want cgroups.
   </Step>
 
   <Step title="Define the axectl wrapper">

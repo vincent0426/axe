@@ -4,11 +4,9 @@ description: "AXE's security model, bearer tokens, choosing a transport, and how
 mode: "wide"
 ---
 
-This page explains what AXE protects against and what it leaves to the sandbox, how to require a token, which transport to use, and how to report a vulnerability.
-
 ## Security model
 
-AXE is not an isolation boundary. The sandbox it runs in is: a container, gVisor, Firecracker or Kata. Anything that can reach axed's API can run any command as axed's user, by design. Your job is to make sure only your platform can reach it.
+AXE is not an isolation boundary. The sandbox it runs in is: a container, gVisor or Firecracker. Anything that can reach axed's API can run any command as axed's user, by design. Your job is to make sure only your platform can reach it.
 
 Inside the sandbox, AXE assumes the code it runs is hostile and protects itself and the workspace from that code:
 
@@ -18,7 +16,7 @@ Inside the sandbox, AXE assumes the code it runs is hostile and protects itself 
 - **No descriptors leak.** At startup axed marks every inherited descriptor close-on-exec. Processes it starts inherit only standard input, output and error.
 - **Untrusted input cannot crash the daemon.** axed is often PID 1, so a crash ends the sandbox. Deep directory trees, odd file times and files swapped for FIFOs are handled as input, not panics.
 - **axed outlives its children.** Under memory pressure the kernel kills supervised processes before axed. See [Memory pressure](#memory-pressure).
-- **Slow clients are cut off.** A gRPC connection must complete its HTTP/2 handshake within 10 seconds, and is closed after `--grpc-idle-timeout` (default `5m`) with no call open. REST connections idle, stuck writing or stalled mid-upload for `--http-idle-timeout` (default `60s`) are closed.
+- **Slow clients are cut off.** A gRPC connection must complete its HTTP/2 handshake within 10 seconds, and is closed after `--grpc-idle-timeout` (default `5m`) with no call open. REST connections idle, stuck writing or stalled mid-upload for `--http-idle-timeout` (default `60s`) are closed. MCP connections are closed after 5 minutes with no request open.
 
 [Design](/design) has the details.
 
@@ -96,7 +94,7 @@ Per-process memory limits (`Limits.memory_bytes`, or `--default-memory` and `--m
 
 ## Transports
 
-axed serves the same gRPC services on every `--listen` endpoint. Repeat `--listen` to serve several at once. Passing any `--listen` replaces the default listener on `tcp://LISTEN_HOST:GRPC_PORT`; add it back explicitly if you still want it.
+axed serves the same gRPC services on every `--listen` endpoint. Repeat `--listen` to serve several at once. Passing any `--listen` replaces the default listener on `tcp://LISTEN_HOST:GRPC_PORT`; add it back explicitly if you still want it. `--mcp-listen` takes the same URIs and options, and serves [MCP](/deploy/mcp) instead.
 
 | Transport | URI | Use it when |
 | --- | --- | --- |

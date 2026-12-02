@@ -3,7 +3,7 @@ title: "Firecracker"
 description: "Run axed as a Firecracker microVM's PID 1 over vsock, and keep processes running across snapshot and restore."
 ---
 
-This page shows how to run axed as the first process of a Firecracker microVM, reach it from the host over vsock, and snapshot and restore the VM with processes still running. This setup was tested with Firecracker v1.18.0 and a 6.1 guest kernel.
+This setup was tested with Firecracker v1.18.0 and a 6.1 guest kernel.
 
 You need a Linux host with read-write access to `/dev/kvm`, Docker, `curl`, `python3` and `mkfs.ext4`, the `firecracker` binary from a [Firecracker release](https://github.com/firecracker-microvm/firecracker/releases), and an uncompressed guest kernel (`vmlinux`), such as one of the 6.1 kernels Firecracker publishes for its own testing.
 
@@ -128,7 +128,3 @@ With Firecracker v1.18.0 and a 6.1 guest kernel, using the setup on this page:
 - Offset replay, PTYs, memory limits (`oom-killed`) and whole-tree kill work inside the microVM.
 - After pause, snapshot, 15 seconds stopped and restore: the instance id is unchanged, the detached process is still running and producing output, replay from offset 0 is intact, and `axectl resumed` records the resume.
 - A 20-second timeout fires after about 20 seconds of running time, not counting the 15 seconds stopped.
-
-<Note>
-  Kata Containers is not tested yet. Kata guests reach their agent over vsock, the transport this setup uses.
-</Note>

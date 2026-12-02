@@ -3,8 +3,6 @@ title: "Troubleshooting"
 description: "Symptoms you may see when running axed, what causes each one, and how to fix it."
 ---
 
-This page lists problems people hit when running axed, grouped by area. Each entry gives the symptom, the cause and the fix.
-
 axed logs to stderr as JSON by default. `--log-format text` is easier to read by eye, and `AXE_LOG=debug` adds detail such as failed accepts. `axectl info` shows whether axed is PID 1, whether it is a subreaper, and which cgroup it uses.
 
 ## Cgroups
@@ -132,7 +130,7 @@ axectl: unauthenticated: missing or invalid bearer token
 axed has a token configured and the call did not carry it. Every call needs it except REST `GET /v1/health` and `GET /readyz`, `grpc.health.v1`, and calls on listeners marked `?auth=none`. gRPC reflection needs it too, so `grpcurl list` fails without it.
 
 - With `axectl`, set `AXE_TOKEN` or pass `--token`.
-- Other clients send `Authorization: Bearer <token>` or `X-Sandboxd-Token: <token>`, as an HTTP header or gRPC metadata.
+- Other clients send `Authorization: Bearer <token>` or `X-Sandboxd-Token: <token>`, as an HTTP header or gRPC metadata. MCP endpoints accept only `Authorization: Bearer <token>`.
 - axed trims whitespace around the token in `--auth-token-file`. For `--auth-token-sha256`, hash the trimmed token: `printf %s "$(cat token)" | sha256sum`. Hashing the file directly includes any trailing newline and gives a different digest.
 
 ### "auth=none is not allowed on TCP listeners"
@@ -151,7 +149,7 @@ axed has an open TCP port and no token, so anyone who can reach the port can run
 
 ### Clients hang while connecting
 
-axed caps open client connections at half its descriptor limit, between 16 and 65,536, split evenly among its listeners and the REST port. A connection beyond a listener's share waits in the kernel's accept backlog until another closes, so it looks like a slow connect, not an error. At startup axed raises its soft `RLIMIT_NOFILE` to the hard limit, so the cap follows the hard limit.
+axed caps open client connections at half its descriptor limit, between 16 and 65,536, split evenly among its `--listen` and `--mcp-listen` endpoints and the REST port. A connection beyond a listener's share waits in the kernel's accept backlog until another closes, so it looks like a slow connect, not an error. At startup axed raises its soft `RLIMIT_NOFILE` to the hard limit, so the cap follows the hard limit.
 
 - Raise the hard limit where axed starts, for example `docker run --ulimit nofile=65536:65536`.
 - Close idle connections. axed closes a gRPC connection with no call open after `--grpc-idle-timeout` (default `5m`), and REST connections idle or stalled for `--http-idle-timeout` (default `60s`).
@@ -186,7 +184,7 @@ The reader asked for bytes the log had already evicted. Each process keeps only 
 ### A start fails with RESOURCE_EXHAUSTED
 
 ```text
-axectl: resource exhausted: running processes hold the whole budget (3 processes, 3145728 output bytes reserved)
+axectl: resource exhausted (BUDGET_EXHAUSTED): running processes hold the whole budget (3 processes, 3145728 output bytes reserved)
 ```
 
 Every process reserves its full retention from `--output-budget` (default `256MiB`) and a slot from `--max-processes` (default `1024`). axed evicts finished records to make room, and refuses the start when running processes alone fill the budget or the slots. Lower per-process retention, raise `--output-budget`, or remove processes you no longer need with `axectl rm`.

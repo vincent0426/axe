@@ -4,7 +4,7 @@ sidebarTitle: "axed"
 description: "Every axed flag with its type, default and meaning, plus value syntax, environment variables and signals."
 ---
 
-This page lists every flag `axed` accepts, grouped by what it controls. `axed --help` prints the same list. `axed --version` (or `-V`) prints the version.
+`axed --help` prints the same flags. `axed --version` (or `-V`) prints the version.
 
 ## Value syntax
 
@@ -40,7 +40,7 @@ Flags marked **sandboxd** have the same name, default and meaning as in sandboxd
 </ParamField>
 
 <ParamField path="--mcp-listen" type="URI, repeatable">
-  An endpoint that serves the [Model Context Protocol](/deploy/mcp) at `/mcp`: tools for agents to run commands and handle files. Takes the same URIs as `--listen`, including `?auth=none` on non-TCP endpoints, and never shares an endpoint with it. Off unless given; the other APIs are unaffected.
+  An endpoint that serves the [Model Context Protocol](/deploy/mcp) at `/mcp`: tools for agents to run commands and handle files. Takes the same URIs as `--listen`, including `?auth=none` on non-TCP endpoints, and never shares an endpoint with it. A connection with no request open is closed after 5 minutes; `--grpc-idle-timeout` does not apply. Off unless given; the other APIs are unaffected.
 </ParamField>
 
 <ParamField path="--listen-host" type="IP address or hostname" default="0.0.0.0">
@@ -65,7 +65,7 @@ Flags marked **sandboxd** have the same name, default and meaning as in sandboxd
   **sandboxd.** Hex SHA-256 digest of the bearer token, 64 hex digits. Conflicts with `--auth-token-file`.
 </ParamField>
 
-With a token configured, every call needs it except `GET /v1/health` and `GET /readyz` on the REST port and `grpc.health.v1` on every listener. gRPC reflection needs it too, except on `?auth=none` listeners. Clients send it as `Authorization: Bearer <token>` or `X-Sandboxd-Token: <token>`, as HTTP headers or gRPC metadata. MCP endpoints take only `Authorization: Bearer <token>`. Without a token, `axed` logs a warning at startup when any TCP port is open.
+With a token configured, every call needs it except `GET /v1/health` and `GET /readyz` on the REST port and `grpc.health.v1` on every gRPC listener. gRPC reflection needs it too, except on `?auth=none` listeners. Clients send it as `Authorization: Bearer <token>` or `X-Sandboxd-Token: <token>`, as HTTP headers or gRPC metadata. MCP endpoints take only `Authorization: Bearer <token>`. Without a token, `axed` logs a warning at startup when any TCP port is open.
 
 At startup `axed` raises its soft `RLIMIT_NOFILE` to the hard limit, as Go programs such as sandboxd do. Processes it starts get the original soft limit back, as Go's `os/exec` gives them, unless the request sets `open_files`. Open client connections are capped at half that limit, clamped between 16 and 65536. The cap is split evenly among the listeners, with the REST port and each `--mcp-listen` endpoint counting as one, and each gets at least one connection. Connections beyond a listener's share wait in that listener's accept backlog, so clients of one listener cannot use up the connections of another. A gRPC client must complete the HTTP/2 preface and first frame within 10 seconds of connecting.
 
@@ -195,7 +195,7 @@ On shutdown, `axed`:
   Serve Agent Substrate's guest API (`ateenv.v1alpha`) on every gRPC listener. Takes no value. See [Agent Substrate API](/reference/agent-substrate-api).
 </ParamField>
 
-`axed` always serves AXE's native API (`axe.v1`), gRPC reflection and `grpc.health.v1` on every listener. Health needs no token and reports `SERVING` until shutdown starts. Reflection lists only the services enabled by these flags, and needs the token like every other service. See [Native API](/reference/native-api).
+`axed` always serves AXE's native API (`axe.v1`), gRPC reflection and `grpc.health.v1` on every gRPC listener. Health needs no token and reports `SERVING` until shutdown starts. Reflection lists only the services enabled by these flags, and needs the token like every other service. See [Native API](/reference/native-api).
 
 ## Logging
 
@@ -258,7 +258,7 @@ Whatever these flags say, unary execution keeps at most 256 MiB per stream. `Exe
 `axed` accepts controller-runtime's logging flags so a sandboxd pod spec starts it unchanged.
 
 <ParamField path="--zap-devel" type="optional boolean" default="false">
-  Development logging: `text` format at `debug` level. Write it bare or with `=`: `--zap-devel`, `--zap-devel=false`. Accepts `true`, `false`, `yes`, `no`, `on`, `off`, `1`, `0`.
+  Development logging: `text` format at `debug` level. Write it bare or with `=`: `--zap-devel`, `--zap-devel=false`. Accepts `true`, `false`, `t`, `f`, `yes`, `no`, `y`, `n`, `on`, `off`, `1`, `0`, in any case.
 </ParamField>
 
 <ParamField path="--zap-encoder" type="json | console">

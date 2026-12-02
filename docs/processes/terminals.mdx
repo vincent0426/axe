@@ -4,8 +4,6 @@ sidebarTitle: "Terminals and input"
 description: "Run processes on a pseudo-terminal, write to stdin with retry-safe offsets, resize, and attach and detach interactively."
 ---
 
-This page shows how to give a process a terminal, write to its stdin so that retries never repeat input, resize the terminal, and attach and detach interactively.
-
 ## Start a process on a terminal
 
 Set `terminal` in `Spec` (`axectl -t`) to run the process on a pseudo-terminal instead of pipes. The process becomes the leader of a new session with the terminal as its controlling terminal.
