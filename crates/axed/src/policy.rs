@@ -66,6 +66,9 @@ fn show(d: Duration) -> String {
 
 #[cfg(test)]
 mod tests {
+    use proptest::option;
+    use proptest::prelude::*;
+
     use super::*;
 
     fn policy() -> Policy {
@@ -107,5 +110,49 @@ mod tests {
     fn defaults_above_their_ceilings_are_refused() {
         let p = Policy { max_timeout: Some(Duration::from_secs(30)), ..policy() };
         assert!(p.validated().unwrap_err().contains("--default-timeout"));
+    }
+
+    fn limits() -> impl Strategy<Value = Limits> {
+        // Small ranges, so requests, defaults and ceilings often meet.
+        (option::of(0..8u64), option::of(0..8u64), option::of(0..8u32), option::of(0..8u64)).prop_map(
+            |(secs, memory_bytes, max_tasks, open_files)| Limits {
+                timeout: secs.map(Duration::from_secs),
+                memory_bytes,
+                max_tasks,
+                open_files,
+                ..Limits::default()
+            },
+        )
+    }
+
+    proptest! {
+        /// Whatever is asked, a process never gets more than a ceiling, keeps
+        /// every limit it asked for, and only a request over a ceiling fails.
+        #[test]
+        fn a_result_respects_the_ceilings(
+            defaults in limits(),
+            max_timeout in option::of(0..8u64),
+            max_memory in option::of(0..8u64),
+            asked in limits(),
+        ) {
+            let max_timeout = max_timeout.map(Duration::from_secs);
+            let Ok(policy) = (Policy { defaults, max_timeout, max_memory }).validated() else { return Ok(()) };
+            let over = |v: Option<u64>, max: Option<u64>| v.zip(max).is_some_and(|(v, max)| v > max);
+            let over_timeout = asked.timeout.zip(max_timeout).is_some_and(|(t, max)| t > max);
+            match policy.apply(asked.clone()) {
+                Err(_) => prop_assert!(over_timeout || over(asked.memory_bytes, max_memory)),
+                Ok(got) => {
+                    prop_assert!(!over_timeout && !over(asked.memory_bytes, max_memory));
+                    prop_assert!(got.timeout.zip(max_timeout).is_none_or(|(t, max)| t <= max));
+                    prop_assert!(!over(got.memory_bytes, max_memory));
+                    prop_assert!(max_timeout.is_none() || got.timeout.is_some());
+                    prop_assert!(max_memory.is_none() || got.memory_bytes.is_some());
+                    prop_assert!(asked.timeout.is_none_or(|t| got.timeout == Some(t)));
+                    prop_assert!(asked.memory_bytes.is_none_or(|m| got.memory_bytes == Some(m)));
+                    prop_assert!(asked.max_tasks.is_none_or(|n| got.max_tasks == Some(n)));
+                    prop_assert_eq!(got.open_files, asked.open_files);
+                }
+            }
+        }
     }
 }
