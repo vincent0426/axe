@@ -4,6 +4,10 @@ All notable changes to AXE are recorded here. The format follows [Keep a Changel
 
 ## [Unreleased]
 
+### Fixed
+
+- Starting a program could fail with `ETXTBSY` ("text file busy") right after the program was written, when another process was being started at the same moment: the new child briefly holds a copy of the descriptor that wrote the file. The engine now retries the start for up to 127 ms while the program is open for writing.
+
 ## [0.2.0] - 2026-12-01
 
 Compatible with agent-sandbox commit [`36756fe`](https://github.com/kubernetes-sigs/agent-sandbox/commit/36756fec635f943e578436665c225c748f4de0c1) and Agent Substrate env commit [`28041b5`](https://github.com/agent-substrate/env/commit/28041b5fc1946acf6b532ab2e4030dcd0ac7f478), the versions its end-to-end suites test against.

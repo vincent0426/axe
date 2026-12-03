@@ -496,6 +496,40 @@ mod tests {
     }
 
     #[test]
+    fn a_program_another_process_has_open_for_writing_for_a_moment_still_starts() {
+        // A child another thread is starting holds copies of the parent's
+        // descriptors until it execs, including one that just wrote the
+        // program; meanwhile execve of the program says ETXTBSY.
+        let tmp = tempfile::tempdir().unwrap();
+        let prog = tmp.path().join("prog");
+        script(&prog, 0o755, "echo ran");
+        let prog_arg = prog.to_str().unwrap();
+        each_mode(|mode| {
+            let holder = command(&["sh", "-c", "exec 3>>\"$0\"; sleep 0.05", prog_arg], tmp.path());
+            let holding = std::thread::spawn(move || run(mode, &holder, None).map(|r| r.status));
+            while !open_elsewhere(&prog) {
+                std::thread::yield_now();
+            }
+            let ran = run(mode, &command(&[prog_arg], tmp.path()), None);
+            assert!(matches!(holding.join().unwrap(), Ok(ExitStatus::Exited(0))), "{mode:?}");
+            assert_eq!(ran.map(|r| r.out).ok().as_deref(), Some("ran\n"), "{mode:?}");
+        });
+    }
+
+    /// Whether some other process has `path` open.
+    fn open_elsewhere(path: &Path) -> bool {
+        let me = std::process::id().to_string();
+        let Ok(procs) = std::fs::read_dir("/proc") else { return false };
+        procs.flatten().filter(|p| p.file_name() != me.as_str()).any(|p| {
+            std::fs::read_dir(p.path().join("fd"))
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|fd| std::fs::read_link(fd.path()).is_ok_and(|target| target == path))
+        })
+    }
+
+    #[test]
     fn a_failed_start_reports_why_and_leaves_no_child() {
         let tmp = tempfile::tempdir().unwrap();
         let t = tmp.path();

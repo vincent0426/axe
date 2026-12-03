@@ -478,7 +478,18 @@ unsafe fn exec(ctx: &Ctx) -> Result<(), (Step, c_int)> {
         let (mut errno, mut denied) = (libc::ENOENT, false);
         for i in 0..ctx.n_paths {
             let path = *ctx.paths.add(i) as usize;
-            let r = sys(libc::SYS_execve, [path, ctx.argv as usize, ctx.envp as usize, 0, 0, 0]);
+            let mut r = sys(libc::SYS_execve, [path, ctx.argv as usize, ctx.envp as usize, 0, 0, 0]);
+            // ETXTBSY: something still has the program open for writing.
+            // Often that is a copy of the descriptor that wrote it, held by
+            // a child another thread is starting until that child execs, so
+            // wait for it: 1 ms doubling to 64 ms, 127 ms in all.
+            let mut wait_ms = 1;
+            while r.wrapping_neg() as c_int == libc::ETXTBSY && wait_ms <= 64 {
+                let pause = libc::timespec { tv_sec: 0, tv_nsec: wait_ms * 1_000_000 };
+                sys(libc::SYS_nanosleep, [&raw const pause as usize, 0, 0, 0, 0, 0]);
+                wait_ms *= 2;
+                r = sys(libc::SYS_execve, [path, ctx.argv as usize, ctx.envp as usize, 0, 0, 0]);
+            }
             match r.wrapping_neg() as c_int {
                 libc::EACCES => denied = true,
                 e @ (libc::ENOENT | libc::ENOTDIR) => errno = e,
