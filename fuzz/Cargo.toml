@@ -9,6 +9,7 @@ publish = false
 cargo-fuzz = true
 
 [dependencies]
+arbitrary = { version = "1", features = ["derive"] }
 axe = { path = "../crates/axe" }
 libfuzzer-sys = "0.4"
 tempfile = "3"
@@ -19,6 +20,13 @@ tempfile = "3"
 [[bin]]
 name = "extract_tar"
 path = "fuzz_targets/extract_tar.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fs_ops"
+path = "fuzz_targets/fs_ops.rs"
 test = false
 doc = false
 bench = false

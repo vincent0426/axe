@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Fuzzes the engine with cargo-fuzz, in the scripts/dev container.
+# Fuzzes AXE with cargo-fuzz, in the scripts/dev container.
 #
 #   scripts/fuzz list                    the fuzz targets
 #   scripts/fuzz run TARGET [SECONDS]    fuzz TARGET (default 60 seconds)
 #   scripts/fuzz check [TARGET...]       replay the seeds and regressions once
 #
-# A run starts from fuzz/seeds/TARGET and keeps what it learns in
-# fuzz/corpus/TARGET, which is not committed. A crash is saved under
+# A run starts from fuzz/seeds/TARGET, if there is one, and keeps what it
+# learns in fuzz/corpus/TARGET, which is not committed. A crash is saved under
 # fuzz/artifacts/TARGET; once fixed, copy it to fuzz/regressions/TARGET so
 # `check` replays it from then on.
 set -euo pipefail
@@ -32,7 +32,7 @@ case "${1:-}" in
     if [ $# -eq 0 ]; then mapfile -t all < <(targets); set -- "${all[@]}"; fi
     for target in "$@"; do
       dirs="$(inputs "$target")"
-      [ -n "$dirs" ] || { echo "$target: no seeds or regressions" >&2; exit 1; }
+      [ -n "$dirs" ] || { echo "$target: no seeds or regressions to replay" >&2; continue; }
       # shellcheck disable=SC2086 # one argument per input directory
       fuzz run --target-dir target/fuzz "$target" $dirs -- -runs=0
     done
