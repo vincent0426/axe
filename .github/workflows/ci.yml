@@ -44,6 +44,7 @@ jobs:
       # The dev container runs the suites as root, as they run inside a sandbox.
       - run: scripts/dev cargo fmt --all --check
       - run: scripts/dev cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: scripts/deny
       # Privileged with its own cgroup namespace, so the cgroup tests get a
       # delegated cgroup v2 tree and run instead of skipping.
       - run: scripts/dev cargo test --workspace --locked

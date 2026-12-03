@@ -52,6 +52,7 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 scripts/lint
+scripts/deny
 ```
 
 The workspace denies `clippy::unwrap_used`, `clippy::expect_used` and the methods listed in `clippy.toml`. A justified exception gets a scoped `#[allow(..., reason = "...")]`.
@@ -64,6 +65,7 @@ The workspace denies `clippy::unwrap_used`, `clippy::expect_used` and the method
 | Cgroup tests | `AXE_DEV_DOCKER_ARGS="--privileged --cgroupns=private" scripts/dev cargo test --workspace` | Docker that can run a privileged container. On a Linux host, a writable delegated cgroup v2 subtree works too. |
 | Fault and load scenarios | `AXE_DEV_DOCKER_ARGS="--privileged --cgroupns=private" scripts/dev cargo test -p axed --test stress --locked -- --ignored --test-threads=1` | The same as the cgroup tests. Ignored by default because they are slow. |
 | End-to-end suites | `tests/run.sh <suite>` | See below. Run `tests/run.sh` with no argument to list the suites. |
+| Dependencies | `scripts/deny` | Docker. Checks RustSec advisories, licenses and crate sources against `deny.toml`. |
 | Fuzzing | `scripts/fuzz check` replays the saved inputs; `scripts/fuzz run TARGET [SECONDS]` fuzzes one target | Docker. The first run builds a toolchain image with a pinned nightly compiler and `cargo-fuzz`. |
 | Lint | `scripts/lint` | `shellcheck`, `go`, `python3` and `npm` on the host. Checks shell scripts, the conformance suites and the toolchain pin. |
 

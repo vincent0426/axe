@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Checks the dependencies against deny.toml with cargo-deny: RustSec
+# advisories, licenses and crate sources. Runs in the scripts/dev container
+# with the cargo-deny release pinned in tests/pins.sh.
+set -euo pipefail
+shopt -s inherit_errexit
+repo="$(cd "$(dirname "$0")/.." && pwd)"
+# shellcheck source=tests/pins.sh
+. "$repo/tests/pins.sh"
+exec "$repo/scripts/dev" sh -c '
+  set -eu
+  version=$1 arch=$(uname -m)
+  case $arch in
+    x86_64) sum=$2 ;;
+    aarch64) sum=$3 ;;
+    *) echo "no cargo-deny digest for $arch in tests/pins.sh" >&2; exit 1 ;;
+  esac
+  dir=$(mktemp -d)
+  curl -fsSL -o "$dir/deny.tgz" \
+    "https://github.com/EmbarkStudios/cargo-deny/releases/download/$version/cargo-deny-$version-$arch-unknown-linux-musl.tar.gz"
+  echo "$sum  $dir/deny.tgz" | sha256sum -c --quiet
+  tar -xzf "$dir/deny.tgz" -C "$dir" --strip-components=1
+  "$dir/cargo-deny" check
+' deny "$CARGO_DENY_VERSION" "$CARGO_DENY_SHA256_x86_64" "$CARGO_DENY_SHA256_aarch64"

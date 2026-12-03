@@ -25,6 +25,7 @@ scripts/dev cargo test --workspace
 AXE_DEV_DOCKER_ARGS="--privileged --cgroupns=private" scripts/dev cargo test --workspace   # also runs the cgroup tests
 tests/run.sh go          # one end-to-end suite; run without arguments to list them
 scripts/lint             # shellcheck, the conformance suites, the toolchain pin
+scripts/deny             # RustSec advisories, licenses and sources (deny.toml)
 scripts/fuzz check       # replay the fuzz seeds and regressions; `scripts/fuzz run TARGET` fuzzes
 ```
 

@@ -1,6 +1,6 @@
 # shellcheck shell=bash
 # shellcheck disable=SC2034 # read by the scripts that source this file
-# Every upstream pin used by the end-to-end suites. Commits
+# Every upstream pin used by the end-to-end suites and scripts/deny. Commits
 # are full SHAs. Downloads are checked against the digests here before they
 # enter tests/.cache; overriding a version that has no digest here fails
 # unless AXE_ALLOW_UNPINNED=1 (see pinned_digest in tests/lib/upstream.sh).
@@ -27,3 +27,8 @@ FIRECRACKER_SHA256_aarch64=2a6130ff0338901ff9d7fbd73ce046c6b1c6123889dc84a34d678
 GUEST_KERNEL_PINNED=firecracker-ci/v1.15/ARCH/vmlinux-6.1.155
 GUEST_KERNEL_SHA256_x86_64=e20e46d0c36c55c0d1014eb20576171b3f3d922260d9f792017aeff53af3d4f2
 GUEST_KERNEL_SHA256_aarch64=e3544b10603acbf3db492cb52e000d22ba202cb4b63b9add027565683e11c591
+
+# Digests match the .sha256 files on the GitHub release.
+CARGO_DENY_VERSION=0.21.0
+CARGO_DENY_SHA256_x86_64=a2170b854ff697e79e39c4c538981c9c1bdd803addbae6719a4cb66b4585a903
+CARGO_DENY_SHA256_aarch64=47cc5d88d43cd568028080fece02d729f56f0ff8e6c168563ce6589e3c0f4738
