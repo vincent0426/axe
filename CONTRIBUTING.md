@@ -63,7 +63,7 @@ The workspace denies `clippy::unwrap_used`, `clippy::expect_used` and the method
 | --- | --- | --- |
 | Unit and integration | `cargo test --workspace` | Linux, or Docker for `scripts/dev` on macOS. The cgroup tests skip and print `skipping: no writable delegated cgroup v2`. |
 | Cgroup tests | `AXE_DEV_DOCKER_ARGS="--privileged --cgroupns=private" scripts/dev cargo test --workspace` | Docker that can run a privileged container. On a Linux host, a writable delegated cgroup v2 subtree works too. |
-| Fault and load scenarios | `AXE_DEV_DOCKER_ARGS="--privileged --cgroupns=private" scripts/dev cargo test -p axed --test stress --locked -- --ignored --test-threads=1` | The same as the cgroup tests. Ignored by default because they are slow. |
+| Fault and load scenarios | `AXE_DEV_DOCKER_ARGS="--privileged --cgroupns=private" scripts/dev cargo test -p axed --test stress --locked -- --ignored --test-threads=1` | The same as the cgroup tests. Ignored by default because they are slow. Includes a soak run of a mixed workload that fails on wrong results or growing resource use; `AXE_SOAK_SECONDS` sets its length (default 60), passed with `AXE_DEV_DOCKER_ARGS="... -e AXE_SOAK_SECONDS=3600"`. |
 | End-to-end suites | `tests/run.sh <suite>` | See below. Run `tests/run.sh` with no argument to list the suites. |
 | Dependencies | `scripts/deny` | Docker. Checks RustSec advisories, licenses and crate sources against `deny.toml`. |
 | Fuzzing | `scripts/fuzz check` replays the saved inputs; `scripts/fuzz run TARGET [SECONDS]` fuzzes one target | Docker. The first run builds a toolchain image with a pinned nightly compiler and `cargo-fuzz`. |

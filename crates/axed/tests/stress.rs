@@ -3,18 +3,26 @@
 //! --ignored --test-threads=1`.
 //!
 //! Every scenario ends by checking that the daemon returned to its resting
-//! state: no leaked descriptors, no zombie children, bounded memory.
+//! state: no leaked descriptors, no zombie children, bounded memory. The
+//! soak scenario runs for `AXE_SOAK_SECONDS` (default 60).
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::disallowed_methods, reason = "test code")]
 
+use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use axe_proto::axe::v1 as pb;
+use axe_proto::axe::v1::files_client::FilesClient;
 use axe_proto::axe::v1::processes_client::ProcessesClient;
 use futures::StreamExt;
+use serde_json::{Value, json};
 use tonic::transport::Channel;
 
 struct Daemon {
@@ -61,6 +69,11 @@ impl Daemon {
 
     fn procs(&self) -> ProcessesClient<Channel> {
         ProcessesClient::new(self.channel.clone()).max_decoding_message_size(64 << 20)
+    }
+
+    fn threads(&self) -> u64 {
+        let status = std::fs::read_to_string(format!("/proc/{}/status", self.pid())).unwrap_or_default();
+        status.lines().find_map(|l| l.strip_prefix("Threads:")).and_then(|v| v.trim().parse().ok()).unwrap_or(0)
     }
 }
 
@@ -276,4 +289,224 @@ async fn running_out_of_descriptors_fails_requests_and_the_daemon_recovers() {
     let p = d.procs().start(pb::StartRequest { spec: Some(spec("echo recovered")), ..Default::default() }).await;
     assert!(p.is_ok(), "daemon did not recover after descriptors were freed: {p:?}");
     assert_eq!(d.zombies(), 0);
+}
+
+/// One reading of the daemon's own resources.
+#[derive(Debug, Clone, Copy)]
+struct Sample {
+    secs: u64,
+    rss_kib: u64,
+    fds: usize,
+    threads: u64,
+    tracked: usize,
+    ops: u64,
+}
+
+#[tokio::test]
+#[ignore]
+async fn a_long_mixed_workload_keeps_every_result_right_and_leaks_nothing() {
+    const WORKERS: u64 = 8;
+    let secs: u64 = std::env::var("AXE_SOAK_SECONDS").ok().and_then(|s| s.parse().ok()).unwrap_or(60);
+    let sockets = tempfile::tempdir().unwrap();
+    let mcp = sockets.path().join("mcp.sock");
+    let d = Arc::new(start(&[&format!("--mcp-listen=unix://{}?auth=none", mcp.display())]).await);
+    let base_fds = d.fds();
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    let ops = Arc::new(AtomicU64::new(0));
+
+    let workers: Vec<_> = (0..WORKERS)
+        .map(|w| {
+            let (d, ops, mcp) = (Arc::clone(&d), Arc::clone(&ops), mcp.clone());
+            tokio::spawn(async move {
+                let mut i = 0u64;
+                while Instant::now() < deadline {
+                    soak_step(&d, &mcp, w, i).await;
+                    ops.fetch_add(1, Ordering::Relaxed);
+                    i += 1;
+                }
+            })
+        })
+        .collect();
+
+    let interval = Duration::from_secs((secs / 60).max(1));
+    let started = Instant::now();
+    let mut samples = Vec::new();
+    while Instant::now() < deadline && !workers.iter().any(|w| w.is_finished()) {
+        tokio::time::sleep(interval).await;
+        let tracked = d.procs().list(pb::ListRequest::default()).await.unwrap().into_inner().processes.len();
+        let s = Sample {
+            secs: started.elapsed().as_secs(),
+            rss_kib: d.rss_kib(),
+            fds: d.fds(),
+            threads: d.threads(),
+            tracked,
+            ops: ops.load(Ordering::Relaxed),
+        };
+        eprintln!(
+            "{:>5}s  rss {:>7} KiB  fds {:>4}  threads {:>3}  tracked {:>3}  ops {}",
+            s.secs, s.rss_kib, s.fds, s.threads, s.tracked, s.ops
+        );
+        samples.push(s);
+    }
+    for w in workers {
+        w.await.expect("a soak worker failed");
+    }
+
+    // Growth shows as the second half exceeding the first, past warm-up.
+    assert!(samples.len() >= 8, "too few samples: {}", samples.len());
+    let warm = &samples[samples.len() / 4..];
+    let (first, second) = warm.split_at(warm.len() / 2);
+    let max = |half: &[Sample], f: fn(&Sample) -> u64| half.iter().map(f).max().unwrap();
+    let median = |half: &[Sample], f: fn(&Sample) -> u64| {
+        let mut v: Vec<u64> = half.iter().map(f).collect();
+        v.sort_unstable();
+        v[v.len() / 2]
+    };
+    let fds = |s: &Sample| s.fds as u64;
+    let tracked = |s: &Sample| s.tracked as u64;
+    assert!(max(second, fds) <= max(first, fds) + 16, "descriptors grew: {samples:?}");
+    assert!(max(second, |s| s.threads) <= max(first, |s| s.threads) + 8, "threads grew: {samples:?}");
+    assert!(max(second, tracked) <= max(first, tracked) + 2 * WORKERS, "tracked processes grew: {samples:?}");
+    let rss = |s: &Sample| s.rss_kib;
+    assert!(median(second, rss) <= median(first, rss) * 5 / 4 + (16 << 10), "memory grew: {samples:?}");
+
+    settle("descriptors back to baseline", || d.fds() <= base_fds + 4).await;
+    assert_eq!(d.zombies(), 0);
+    let left = d.procs().list(pb::ListRequest::default()).await.unwrap().into_inner().processes;
+    assert!(left.iter().all(|p| p.state != pb::State::Running as i32), "processes left running: {left:?}");
+}
+
+/// One operation of the mix, chosen by `i`; every result is checked.
+async fn soak_step(d: &Daemon, mcp: &Path, worker: u64, i: u64) {
+    let mut procs = d.procs();
+    let mut files = FilesClient::new(d.channel.clone()).max_decoding_message_size(64 << 20);
+    let tag = format!("{worker}-{i}");
+    match i % 7 {
+        0 => {
+            let req =
+                pb::ExecRequest { spec: Some(spec(&format!("printf %s {tag}; exit {}", i % 4))), ..Default::default() };
+            let r = procs.exec(req).await.unwrap().into_inner();
+            assert_eq!((r.stdout.as_ref(), r.exit.unwrap().exit_code), (tag.as_bytes(), (i % 4) as i32));
+        }
+        1 => {
+            // A large output and a reader that leaves partway through.
+            let start = pb::StartRequest { spec: Some(spec("head -c 4000000 /dev/zero")), ..Default::default() };
+            let p = procs.start(start).await.unwrap().into_inner();
+            let attach = pb::AttachRequest { process: Some(by_id(&p.id)), lossy: true, ..Default::default() };
+            let mut stream = procs.attach(attach).await.unwrap().into_inner();
+            stream.next().await.unwrap().unwrap();
+            drop(stream);
+            let done = procs.wait(pb::WaitRequest { process: Some(by_id(&p.id)) }).await.unwrap().into_inner();
+            assert_eq!(done.exit.unwrap().exit_code, 0);
+            procs.remove(pb::RemoveRequest { process: Some(by_id(&p.id)), kill: false }).await.unwrap();
+        }
+        2 => {
+            // A tree killed while it runs.
+            let start = pb::StartRequest { spec: Some(spec("sleep 300 & sleep 300 & wait")), ..Default::default() };
+            let p = procs.start(start).await.unwrap().into_inner();
+            procs
+                .signal(pb::SignalRequest { process: Some(by_id(&p.id)), signal: 9, leader_only: false })
+                .await
+                .unwrap();
+            let done = procs.wait(pb::WaitRequest { process: Some(by_id(&p.id)) }).await.unwrap().into_inner();
+            assert_eq!(done.exit.unwrap().exit_code, 137);
+            procs.remove(pb::RemoveRequest { process: Some(by_id(&p.id)), kill: false }).await.unwrap();
+        }
+        3 => {
+            // A Run stream dropped mid-run: the owner is gone, so is the process.
+            let start = pb::StartRequest { spec: Some(spec("sleep 300")), ..Default::default() };
+            let mut s = procs.run(pb::RunRequest { start: Some(start), detach: false }).await.unwrap().into_inner();
+            let Some(pb::process_event::Event::Started(p)) = s.next().await.unwrap().unwrap().event else {
+                panic!("Run did not start with the process")
+            };
+            drop(s);
+            let done = procs.wait(pb::WaitRequest { process: Some(by_id(&p.id)) }).await.unwrap().into_inner();
+            assert_eq!(done.exit.unwrap().reason, pb::ExitReason::OwnerGone as i32);
+            let _ = procs.remove(pb::RemoveRequest { process: Some(by_id(&p.id)), kill: false }).await;
+        }
+        4 => {
+            // A file written, read back, listed and removed.
+            let path = format!("soak/{worker}/{i}");
+            let body: Vec<u8> = (0..(i % 64) * 4096 + 17).map(|n| (n * 31 + i) as u8).collect();
+            let header = pb::WriteHeader { path: path.clone(), ..Default::default() };
+            let chunks = [
+                pb::WriteChunk { chunk: Some(pb::write_chunk::Chunk::Header(header)) },
+                pb::WriteChunk { chunk: Some(pb::write_chunk::Chunk::Data(body.clone().into())) },
+                pb::WriteChunk {
+                    chunk: Some(pb::write_chunk::Chunk::Commit(pb::WriteCommit { size: Some(body.len() as u64) })),
+                },
+            ];
+            files.write(futures::stream::iter(chunks)).await.unwrap();
+            let read = pb::ReadRequest { path: path.clone(), offset: 0, length: 0 };
+            let mut stream = files.read(read).await.unwrap().into_inner();
+            let mut got = Vec::new();
+            while let Some(c) = stream.next().await {
+                if let Some(pb::file_chunk::Chunk::Data(b)) = c.unwrap().chunk {
+                    got.extend_from_slice(&b);
+                }
+            }
+            assert!(got == body, "{path} read back differently");
+            let list = pb::ListDirRequest { path: format!("soak/{worker}"), depth: 1 };
+            let names: Vec<String> =
+                files.list(list).await.unwrap().into_inner().map(|f| f.unwrap().name).collect().await;
+            assert!(names.iter().any(|n| n.ends_with(&i.to_string())), "{path} missing from its listing: {names:?}");
+            files.remove(pb::RemovePathRequest { path, recursive: false }).await.unwrap();
+        }
+        5 => {
+            // A watch that sees a change, then goes away.
+            let dir = format!("soak/watch{worker}");
+            let make = pb::MakeDirRequest { path: dir.clone(), parents: true, ..Default::default() };
+            let _ = files.make_dir(make).await;
+            let mut watch =
+                files.watch(pb::WatchRequest { path: dir.clone(), recursive: false }).await.unwrap().into_inner();
+            watch.next().await.unwrap().unwrap();
+            let req = pb::ExecRequest { spec: Some(spec(&format!("touch {dir}/{i}"))), ..Default::default() };
+            procs.exec(req).await.unwrap();
+            let change = tokio::time::timeout(Duration::from_secs(10), watch.next()).await.expect("no watch event");
+            assert!(matches!(change.unwrap().unwrap().event, Some(pb::watch_event::Event::Change(_))));
+            drop(watch);
+            files.remove(pb::RemovePathRequest { path: format!("{dir}/{i}"), recursive: false }).await.unwrap();
+        }
+        _ => {
+            // The MCP tools: a short command, then a long output read in pages.
+            let mcp = mcp.to_path_buf();
+            tokio::task::spawn_blocking(move || {
+                let r = mcp_tool(&mcp, "run", json!({ "command": format!("echo {tag}") }));
+                assert_eq!(r["structuredContent"]["output"], format!("{tag}\n"), "{r}");
+                let r = mcp_tool(&mcp, "run", json!({ "command": "seq 1 30000", "max_bytes": 16384 }));
+                let s = &r["structuredContent"];
+                let (id, mut text) = (s["id"].as_str().unwrap().to_string(), s["output"].as_str().unwrap().to_string());
+                let mut next = s["next_offset"].as_u64().unwrap();
+                while next < s["output_end"].as_u64().unwrap() {
+                    let r = mcp_tool(&mcp, "read_output", json!({ "process": id, "offset": next, "max_bytes": 16384 }));
+                    text += r["structuredContent"]["output"].as_str().unwrap();
+                    next = r["structuredContent"]["next_offset"].as_u64().unwrap();
+                }
+                let want: String = (1..=30000).map(|n| format!("{n}\n")).collect();
+                assert!(text == want, "paged MCP output differs from seq's");
+            })
+            .await
+            .unwrap();
+        }
+    }
+}
+
+/// Calls an MCP tool over the Unix socket and returns its result.
+fn mcp_tool(socket: &PathBuf, name: &str, arguments: Value) -> Value {
+    let body = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": name, "arguments": arguments } })
+        .to_string();
+    let req = format!(
+        "POST /mcp HTTP/1.1\r\nHost: axed\r\nConnection: close\r\nContent-Type: application/json\r\n\
+         Accept: application/json, text/event-stream\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let mut conn = UnixStream::connect(socket).unwrap();
+    conn.write_all(req.as_bytes()).unwrap();
+    let mut raw = String::new();
+    conn.read_to_string(&mut raw).unwrap();
+    let (_, body) = raw.split_once("\r\n\r\n").unwrap();
+    let reply: Value = serde_json::from_str(body).unwrap();
+    let result = reply["result"].clone();
+    assert_eq!(result["isError"], false, "{result}");
+    result
 }
