@@ -29,8 +29,8 @@ use axe_proto::axe::v1::files_server::FilesServer;
 use axe_proto::axe::v1::processes_server::ProcessesServer;
 use axe_proto::axe::v1::system_server::SystemServer;
 use axe_proto::process::v1::process_service_server::ProcessServiceServer;
-use axe_proto::size;
 use axe_proto::watcher::v1::file_watcher_service_server::FileWatcherServiceServer;
+use axe_proto::{duration, size};
 use clap::Parser;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -88,13 +88,13 @@ struct Args {
     grpc_port: u16,
     /// Close gRPC connections that have no call open and receive nothing
     /// but keepalive pings for this long. 0 for no limit.
-    #[arg(long, default_value = "5m", value_parser = flags::duration)]
+    #[arg(long, default_value = "5m", value_parser = duration::parse)]
     grpc_idle_timeout: Duration,
     /// Directory file operations and working directories are confined to.
     #[arg(long, default_value = "/workspace")]
     root_dir: PathBuf,
     /// Bound on graceful shutdown.
-    #[arg(long, default_value = "10s", value_parser = flags::duration)]
+    #[arg(long, default_value = "10s", value_parser = duration::parse)]
     shutdown_timeout: Duration,
     /// Hex SHA-256 of the bearer token required on every call except
     /// GET /v1/health.
@@ -134,7 +134,7 @@ struct Args {
     #[arg(long, value_name = "USER")]
     default_user: Option<String>,
     /// Timeout for a process whose request sets none. Off by default.
-    #[arg(long, value_name = "DURATION", value_parser = flags::duration)]
+    #[arg(long, value_name = "DURATION", value_parser = duration::parse)]
     default_timeout: Option<Duration>,
     /// Memory limit for a process whose request sets none. Off by default.
     #[arg(long, value_name = "SIZE", value_parser = size::parse)]
@@ -145,7 +145,7 @@ struct Args {
     /// Longest timeout a request may set; a request asking for more fails.
     /// Also the timeout of a request that sets none, without
     /// --default-timeout.
-    #[arg(long, value_name = "DURATION", value_parser = flags::duration)]
+    #[arg(long, value_name = "DURATION", value_parser = duration::parse)]
     max_timeout: Option<Duration>,
     /// Largest memory limit a request may set; a request asking for more
     /// fails. Also the limit of a request that sets none, without

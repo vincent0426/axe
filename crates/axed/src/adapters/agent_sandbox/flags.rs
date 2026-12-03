@@ -7,7 +7,7 @@ use std::net::{IpAddr, Ipv4Addr, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::Duration;
 
-use axe_proto::size;
+use axe_proto::{duration, size};
 
 use super::Settings;
 use super::process::{ExecutionPolicy, Numbers};
@@ -26,14 +26,14 @@ pub struct Args {
     metadata_env_prefix: String,
     /// Close REST connections that wait this long for a request, have
     /// writes stuck this long, or stall an upload this long.
-    #[arg(long, default_value = "60s", value_parser = duration)]
+    #[arg(long, default_value = "60s", value_parser = duration::parse)]
     http_idle_timeout: Duration,
     /// Largest stdout/stderr chunk read from a process. 0 selects 64 KiB.
     #[arg(long, value_name = "SIZE", default_value = "0", value_parser = size::parse_usize)]
     stream_chunk_size: usize,
-    #[arg(long, default_value = "0s", value_parser = duration)]
+    #[arg(long, default_value = "0s", value_parser = duration::parse)]
     execute_default_time_limit: Duration,
-    #[arg(long, default_value = "0s", value_parser = duration)]
+    #[arg(long, default_value = "0s", value_parser = duration::parse)]
     execute_max_time_limit: Duration,
     #[arg(long, value_name = "SIZE", default_value = "0", value_parser = size::parse)]
     execute_default_stdout_limit_bytes: u64,
@@ -133,51 +133,6 @@ pub fn normalize(args: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
         .collect()
 }
 
-/// A duration in Go's `time.ParseDuration` syntax: `0`, or decimal numbers
-/// each followed by `ns`, `us`, `µs`, `ms`, `s`, `m` or `h`, as in `1h30m`
-/// or `1.5s`. Negative durations are refused, since no sandboxd flag gives
-/// them a meaning.
-pub fn duration(s: &str) -> Result<Duration, String> {
-    let bad = || format!("invalid duration {s:?}");
-    let body = s.strip_prefix('+').unwrap_or(s);
-    if body.starts_with('-') {
-        return Err(format!("negative duration {s:?}"));
-    }
-    if body == "0" {
-        return Ok(Duration::ZERO);
-    }
-    if body.is_empty() {
-        return Err(bad());
-    }
-    let mut total = 0f64;
-    let mut rest = body;
-    while !rest.is_empty() {
-        let number_len = rest.find(|c: char| !(c.is_ascii_digit() || c == '.')).ok_or_else(bad)?;
-        let (number, tail) = rest.split_at(number_len);
-        if number.is_empty() || number == "." || number.matches('.').count() > 1 {
-            return Err(bad());
-        }
-        let unit_len = tail.find(|c: char| c.is_ascii_digit() || c == '.').unwrap_or(tail.len());
-        let (unit, tail) = tail.split_at(unit_len);
-        let nanos_per_unit = match unit {
-            "ns" => 1.0,
-            "us" | "µs" | "μs" => 1e3,
-            "ms" => 1e6,
-            "s" => 1e9,
-            "m" => 60e9,
-            "h" => 3600e9,
-            _ => return Err(bad()),
-        };
-        total += number.parse::<f64>().map_err(|_| bad())? * nanos_per_unit;
-        rest = tail;
-    }
-    // Go's limit: an int64 of nanoseconds, about 292 years.
-    if total > i64::MAX as f64 {
-        return Err(format!("duration {s:?} out of range"));
-    }
-    Ok(Duration::from_nanos(total as u64))
-}
-
 /// `--listen-host`: an address, a hostname such as `localhost`, or empty
 /// for every interface, which is what `net.Listen` does with each.
 pub fn listen_host(s: &str) -> Result<IpAddr, String> {
@@ -221,26 +176,6 @@ pub fn zap_level(s: &str) -> Result<tracing::Level, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn go_durations() {
-        let ok = [
-            ("0", Duration::ZERO),
-            ("10s", Duration::from_secs(10)),
-            ("1.5s", Duration::from_millis(1500)),
-            ("1h30m", Duration::from_secs(5400)),
-            ("250ms", Duration::from_millis(250)),
-            ("2us", Duration::from_micros(2)),
-            ("3µs", Duration::from_micros(3)),
-            (".5m", Duration::from_secs(30)),
-        ];
-        for (s, want) in ok {
-            assert_eq!(duration(s), Ok(want), "{s}");
-        }
-        for s in ["", "5", "1x", "-1s", "1..5s", ".s", "s", "1h3"] {
-            assert!(duration(s).is_err(), "{s} should be refused");
-        }
-    }
 
     #[test]
     fn single_dash_long_flags_become_double_dash() {

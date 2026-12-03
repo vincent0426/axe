@@ -30,6 +30,7 @@ pub mod axe {
     }
 }
 
+pub mod duration;
 pub mod size;
 
 /// Encoded `FileDescriptorSet` for gRPC server reflection.
