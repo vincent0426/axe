@@ -119,7 +119,7 @@ The protocols the adapters serve (`process.v1`, `watcher.v1`, `ateenv.v1alpha`) 
 
 ## Releases
 
-Maintainers release by setting the workspace version in `Cargo.toml`, moving the `Unreleased` entries into a section for that version, running CI on the commit, and pushing a `vX.Y.Z` tag. `.github/workflows/release.yml` refuses a tag whose commit has no successful `ci` run, then publishes the images to `ghcr.io`, the static binaries with checksums, signatures, provenance and an SBOM to a GitHub Release.
+Maintainers release by setting the workspace version in `Cargo.toml`, and the version of the `axe` and `axe-proto` dependencies there to match (`scripts/lint` checks), moving the `Unreleased` entries into a section for that version, running CI on the commit, and pushing a `vX.Y.Z` tag. `.github/workflows/release.yml` refuses a tag whose commit has no successful `ci` run, then publishes the images to `ghcr.io`, the static binaries with checksums, signatures, provenance and an SBOM to a GitHub Release.
 
 ## Code of conduct
 

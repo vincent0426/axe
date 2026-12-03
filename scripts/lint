@@ -17,6 +17,13 @@ rust="$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$repo/rust-toolchain.toml")"
 grep -q "^FROM rust:$rust-alpine AS build\$" "$repo/Dockerfile" \
   || { echo "Dockerfile's build stage does not use rust:$rust (rust-toolchain.toml)" >&2; exit 1; }
 
+step "workspace version"
+version="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' "$repo/Cargo.toml")"
+for crate in axe axe-proto; do
+  grep -q "^$crate = { path = \"crates/$crate\", version = \"$version\" }\$" "$repo/Cargo.toml" \
+    || { echo "Cargo.toml: the $crate dependency's version is not the workspace version $version" >&2; exit 1; }
+done
+
 step "shellcheck"
 scripts=()
 for f in $(git -C "$repo" ls-files --cached --others --exclude-standard scripts tests); do
