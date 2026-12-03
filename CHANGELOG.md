@@ -7,6 +7,7 @@ All notable changes to AXE are recorded here. The format follows [Keep a Changel
 ### Fixed
 
 - Starting a program could fail with `ETXTBSY` ("text file busy") right after the program was written, when another process was being started at the same moment: the new child briefly holds a copy of the descriptor that wrote the file. The engine now retries the start for up to 127 ms while the program is open for writing.
+- Duration flags such as `--default-timeout` lost up to a nanosecond on long values with a fraction, from adding in floating point. They now parse in whole nanoseconds, as Go does.
 
 ## [0.2.0] - 2026-12-01
 

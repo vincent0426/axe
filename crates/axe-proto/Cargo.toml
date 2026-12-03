@@ -17,6 +17,9 @@ prost-types.workspace = true
 tonic.workspace = true
 tonic-prost.workspace = true
 
+[dev-dependencies]
+proptest.workspace = true
+
 [build-dependencies]
 prost.workspace = true
 protox = "0.10"

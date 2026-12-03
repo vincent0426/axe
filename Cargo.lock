@@ -116,6 +116,7 @@ dependencies = [
 name = "axe-proto"
 version = "0.2.0"
 dependencies = [
+ "proptest",
  "prost",
  "prost-types",
  "protox",

@@ -20,31 +20,46 @@ pub fn parse(s: &str) -> Result<Duration, String> {
     if body.is_empty() {
         return Err(bad());
     }
-    let mut total = 0f64;
+    let out_of_range = || format!("duration {s:?} out of range");
+    // In whole nanoseconds, as Go does: floating point would lose the last
+    // digits of a long duration.
+    let mut total: u128 = 0;
     let mut rest = body;
     while !rest.is_empty() {
         let number_len = rest.find(|c: char| !(c.is_ascii_digit() || c == '.')).ok_or_else(bad)?;
         let (number, tail) = rest.split_at(number_len);
-        if number.is_empty() || number == "." || number.matches('.').count() > 1 {
+        let (whole, frac) = number.split_once('.').unwrap_or((number, ""));
+        if whole.is_empty() && frac.is_empty() || frac.contains('.') {
             return Err(bad());
         }
         let unit_len = tail.find(|c: char| c.is_ascii_digit() || c == '.').unwrap_or(tail.len());
         let (unit, tail) = tail.split_at(unit_len);
-        let nanos_per_unit = match unit {
-            "ns" => 1.0,
-            "us" | "µs" | "μs" => 1e3,
-            "ms" => 1e6,
-            "s" => 1e9,
-            "m" => 60e9,
-            "h" => 3600e9,
+        let nanos_per_unit: u128 = match unit {
+            "ns" => 1,
+            "us" | "µs" | "μs" => 1_000,
+            "ms" => 1_000_000,
+            "s" => 1_000_000_000,
+            "m" => 60_000_000_000,
+            "h" => 3_600_000_000_000,
             _ => return Err(bad()),
         };
-        total += number.parse::<f64>().map_err(|_| bad())? * nanos_per_unit;
+        let whole: u128 = if whole.is_empty() { 0 } else { whole.parse().map_err(|_| out_of_range())? };
+        // Digits past the 25th are worth far less than a nanosecond.
+        let frac = &frac[..frac.len().min(25)];
+        let frac_nanos = match frac {
+            "" => 0,
+            f => f.parse::<u128>().map_err(|_| bad())? * nanos_per_unit / 10u128.pow(f.len() as u32),
+        };
+        total = whole
+            .checked_mul(nanos_per_unit)
+            .and_then(|n| n.checked_add(frac_nanos))
+            .and_then(|n| n.checked_add(total))
+            .ok_or_else(out_of_range)?;
         rest = tail;
     }
     // Go's limit: an int64 of nanoseconds, about 292 years.
-    if total > i64::MAX as f64 {
-        return Err(format!("duration {s:?} out of range"));
+    if total > i64::MAX as u128 {
+        return Err(out_of_range());
     }
     Ok(Duration::from_nanos(total as u64))
 }
@@ -70,6 +85,17 @@ mod tests {
         }
         for s in ["", "5", "1x", "-1s", "1..5s", ".s", "s", "1h3"] {
             assert!(super::parse(s).is_err(), "{s} should be refused");
+        }
+    }
+
+    proptest::proptest! {
+        /// Seconds with all nine fractional digits, and plain nanoseconds,
+        /// parse to exactly that many nanoseconds.
+        #[test]
+        fn parses_to_the_nanosecond(secs in 0..9_223_372_035u64, nanos in 0..1_000_000_000u32) {
+            proptest::prop_assert_eq!(super::parse(&format!("{secs}.{nanos:09}s")), Ok(Duration::new(secs, nanos)));
+            let total = Duration::new(secs, nanos).as_nanos();
+            proptest::prop_assert_eq!(super::parse(&format!("{total}ns")).map(|d| d.as_nanos()), Ok(total));
         }
     }
 }
