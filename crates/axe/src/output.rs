@@ -747,3 +747,204 @@ mod tests {
         assert_eq!(second, None);
     }
 }
+
+/// The log against a model that keeps every byte ever written.
+#[cfg(test)]
+mod model {
+    use proptest::prelude::*;
+    use proptest::sample::Index;
+
+    use super::*;
+
+    #[derive(Debug, Clone)]
+    enum Op {
+        Write { stderr: bool, len: usize, extra: usize },
+        Open { lossless: bool, from: Option<Index> },
+        Read { reader: Index, items: usize },
+        Drop { reader: Index },
+    }
+
+    fn op() -> impl Strategy<Value = Op> {
+        prop_oneof![
+            4 => (any::<bool>(), prop_oneof![0..64usize, 0..6000usize], 0..2000usize)
+                .prop_map(|(stderr, len, extra)| Op::Write { stderr, len, extra }),
+            1 => (any::<bool>(), proptest::option::of(any::<Index>()))
+                .prop_map(|(lossless, from)| Op::Open { lossless, from }),
+            3 => (any::<Index>(), 1..8usize).prop_map(|(reader, items)| Op::Read { reader, items }),
+            1 => any::<Index>().prop_map(|reader| Op::Drop { reader }),
+        ]
+    }
+
+    /// The byte at an offset, varied enough that a misplaced byte shows.
+    fn byte(offset: u64) -> u8 {
+        (offset.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as u8
+    }
+
+    struct Model {
+        streams: Vec<Stream>,
+        /// For each byte, its offset within its own stream.
+        stream_offsets: Vec<u64>,
+        totals: [u64; 2],
+    }
+
+    impl Model {
+        fn write(&mut self, stream: Stream, len: usize) {
+            let total = &mut self.totals[stream as usize];
+            for _ in 0..len {
+                self.streams.push(stream);
+                self.stream_offsets.push(*total);
+                *total += 1;
+            }
+        }
+
+        /// Checks a chunk against what was written at its offset.
+        fn check(&self, c: &Chunk) -> Result<(), TestCaseError> {
+            prop_assert!(!c.data.is_empty(), "empty chunk at {}", c.offset);
+            prop_assert!(c.end() <= self.streams.len() as u64);
+            let at = c.offset as usize;
+            prop_assert_eq!(c.stream_offset, self.stream_offsets[at]);
+            for (i, &b) in c.data.iter().enumerate() {
+                prop_assert_eq!(b, byte(c.offset + i as u64), "wrong byte at {}", c.offset + i as u64);
+                prop_assert_eq!(c.stream, self.streams[at + i], "chunk at {} mixes streams", c.offset);
+            }
+            Ok(())
+        }
+    }
+
+    struct Tracked {
+        reader: Reader,
+        cursor: u64,
+        lossless: bool,
+    }
+
+    /// The log's own bookkeeping: chunks are contiguous and cover exactly
+    /// the window, the slack totals add up, and memory stays bounded.
+    fn check_state(log: &OutputLog, model: &Model) -> Result<(), TestCaseError> {
+        let s = log.lock();
+        prop_assert_eq!(s.end, model.streams.len() as u64);
+        prop_assert!(s.end - s.start <= s.capacity as u64);
+        prop_assert!(s.chunks.len() <= s.max_chunks);
+        prop_assert!(s.chunks.len() * CHUNK_OVERHEAD + s.slack <= s.max_chunks * CHUNK_OVERHEAD);
+        let mut at = s.start;
+        for c in &s.chunks {
+            prop_assert_eq!(c.offset, at);
+            prop_assert!(c.len() > 0);
+            at = c.end();
+        }
+        prop_assert_eq!(at, s.end);
+        prop_assert_eq!(s.slack, s.chunks.iter().map(|c| c.slack).sum::<usize>());
+        let with_slack: Vec<u64> = s.chunks.iter().filter(|c| c.slack > 0).map(|c| c.offset).collect();
+        prop_assert_eq!(Vec::from(s.slack_at.clone()), with_slack);
+        prop_assert_eq!(s.stdout_total, model.totals[Stream::Stdout as usize]);
+        prop_assert_eq!(s.stderr_total, model.totals[Stream::Stderr as usize]);
+        Ok(())
+    }
+
+    fn run(capacity: usize, ops: Vec<Op>) -> Result<(), TestCaseError> {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let log = OutputLog::new(capacity);
+        let capacity = capacity.max(1);
+        let mut model = Model { streams: Vec::new(), stream_offsets: Vec::new(), totals: [0, 0] };
+        let mut readers: Vec<Tracked> = Vec::new();
+        for op in ops {
+            match op {
+                Op::Write { stderr, len, extra } => {
+                    let stream = if stderr { Stream::Stderr } else { Stream::Stdout };
+                    let lossless = readers.iter().any(|r| r.lossless);
+                    // A write waits for lossless readers, and nothing here
+                    // would wake it, so only write what can be admitted.
+                    let len = if lossless { len.min(capacity) } else { len };
+                    if lossless && !log.lock().admits(stream, len) {
+                        for r in readers.iter_mut().filter(|r| r.lossless) {
+                            while let Some(item) = r.reader.try_next() {
+                                let Item::Chunk(c) = item else { return Err(TestCaseError::fail("lossless gap")) };
+                                prop_assert_eq!(c.offset, r.cursor);
+                                model.check(&c)?;
+                                r.cursor = c.end();
+                            }
+                        }
+                        prop_assert!(log.lock().admits(stream, len), "caught-up readers still hold back {len} bytes");
+                    }
+                    let end = model.streams.len() as u64;
+                    let data: Vec<u8> = (end..end + len as u64).map(byte).collect();
+                    rt.block_on(log.write_in(stream, Bytes::from(data), len + extra));
+                    model.write(stream, len);
+                }
+                Op::Open { lossless, from } => {
+                    if readers.len() >= 8 {
+                        continue;
+                    }
+                    let w = log.window();
+                    // Lossless readers start inside the window: one opened
+                    // before it gets a gap first, like a lossy one.
+                    let from = match (lossless, from) {
+                        (_, None) => None,
+                        (true, Some(i)) => Some(w.start + i.index((w.end - w.start + 1) as usize) as u64),
+                        (false, Some(i)) => Some(i.index(w.end as usize + 2) as u64),
+                    };
+                    let delivery = if lossless { Delivery::Lossless } else { Delivery::Lossy };
+                    let reader = log.reader(from, delivery).unwrap();
+                    let cursor = from.map_or(w.start, |f| f.min(w.end));
+                    readers.push(Tracked { reader, cursor, lossless });
+                }
+                Op::Read { reader, items } => {
+                    if readers.is_empty() {
+                        continue;
+                    }
+                    let i = reader.index(readers.len());
+                    for _ in 0..items {
+                        let start = log.window().start;
+                        let r = &mut readers[i];
+                        match r.reader.try_next() {
+                            None => {
+                                prop_assert_eq!(r.cursor, log.window().end, "caught up before the end");
+                                break;
+                            }
+                            Some(Item::Gap { from, to }) => {
+                                prop_assert!(!r.lossless, "a lossless reader lost bytes");
+                                prop_assert_eq!((from, to), (r.cursor, start));
+                                prop_assert!(from < to);
+                                r.cursor = to;
+                            }
+                            Some(Item::Chunk(c)) => {
+                                prop_assert_eq!(c.offset, r.cursor);
+                                model.check(&c)?;
+                                r.cursor = c.end();
+                            }
+                        }
+                    }
+                }
+                Op::Drop { reader } => {
+                    if !readers.is_empty() {
+                        readers.remove(reader.index(readers.len()));
+                    }
+                }
+            }
+            check_state(&log, &model)?;
+        }
+        // Whatever is retained replays exactly as written.
+        let w = log.window();
+        let mut fresh = log.reader(None, Delivery::Lossy).unwrap();
+        let mut at = w.start;
+        while let Some(item) = fresh.try_next() {
+            let Item::Chunk(c) = item else { return Err(TestCaseError::fail("gap inside the window")) };
+            prop_assert_eq!(c.offset, at);
+            model.check(&c)?;
+            at = c.end();
+        }
+        prop_assert_eq!(at, w.end);
+        Ok(())
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(512))]
+
+        #[test]
+        fn matches_a_log_that_keeps_everything(
+            capacity in prop_oneof![0..300usize, 300..5000usize, 5000..40_000usize],
+            ops in prop::collection::vec(op(), 1..60),
+        ) {
+            run(capacity, ops)?;
+        }
+    }
+}

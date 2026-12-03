@@ -103,6 +103,7 @@ dependencies = [
  "bytes",
  "flate2",
  "libc",
+ "proptest",
  "rustix",
  "tar",
  "tempfile",
