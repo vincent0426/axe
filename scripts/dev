@@ -5,6 +5,9 @@
 #   scripts/dev --image           build the toolchain image and print its name
 #   scripts/dev --target-volume   print what holds this checkout's target/, for `docker run -v`
 #
+# With AXE_DEV_FUZZ=1 the image also has the nightly toolchain and cargo-fuzz
+# that scripts/fuzz uses.
+#
 # The toolchain version comes from rust-toolchain.toml. Each checkout gets its
 # own target volume, so worktrees never run each other's binaries. With
 # AXE_DEV_CACHE set to a host directory, the cargo registry, git checkouts and
@@ -14,7 +17,12 @@ shopt -s inherit_errexit
 repo="$(cd "$(dirname "$0")/.." && pwd)"
 rust="$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$repo/rust-toolchain.toml")"
 [ -n "$rust" ] || { echo "no channel in rust-toolchain.toml" >&2; exit 1; }
-image="axe-dev:$rust"
+image="axe-dev:$rust" stage=dev build_args=(--build-arg RUST_VERSION="$rust")
+if [ -n "${AXE_DEV_FUZZ:-}" ]; then
+  nightly="$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$repo/fuzz/rust-toolchain.toml")"
+  [ -n "$nightly" ] || { echo "no channel in fuzz/rust-toolchain.toml" >&2; exit 1; }
+  image="axe-fuzz:$rust-$nightly" stage=fuzz build_args+=(--build-arg FUZZ_TOOLCHAIN="$nightly")
+fi
 registry=axe-cargo-registry git=axe-cargo-git
 target="axe-target-$(printf %s "$repo" | cksum | cut -d' ' -f1)"
 if [ -n "${AXE_DEV_CACHE:-}" ]; then
@@ -26,7 +34,7 @@ if [ "${1:-}" = --target-volume ]; then
   echo "$target"
   exit 0
 fi
-docker build -q -t "$image" --build-arg RUST_VERSION="$rust" -f "$repo/scripts/dev.Dockerfile" "$repo/scripts" >/dev/null
+docker build -q -t "$image" --target "$stage" "${build_args[@]}" -f "$repo/scripts/dev.Dockerfile" "$repo/scripts" >/dev/null
 if [ "${1:-}" = --image ]; then
   echo "$image"
   exit 0

@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# Fuzzes the engine with cargo-fuzz, in the scripts/dev container.
+#
+#   scripts/fuzz list                    the fuzz targets
+#   scripts/fuzz run TARGET [SECONDS]    fuzz TARGET (default 60 seconds)
+#   scripts/fuzz check [TARGET...]       replay the seeds and regressions once
+#
+# A run starts from fuzz/seeds/TARGET and keeps what it learns in
+# fuzz/corpus/TARGET, which is not committed. A crash is saved under
+# fuzz/artifacts/TARGET; once fixed, copy it to fuzz/regressions/TARGET so
+# `check` replays it from then on.
+set -euo pipefail
+shopt -s inherit_errexit
+repo="$(cd "$(dirname "$0")/.." && pwd)"
+nightly="$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$repo/fuzz/rust-toolchain.toml")"
+dev() { AXE_DEV_FUZZ=1 "$repo/scripts/dev" "$@"; }
+fuzz() { dev cargo "+$nightly" fuzz "$@"; }
+targets() { sed -n 's/^name = "\(.*\)"$/\1/p' "$repo/fuzz/Cargo.toml" | grep -vx axe-fuzz; }
+inputs() { for d in seeds regressions; do [ -d "$repo/fuzz/$d/$1" ] && echo "fuzz/$d/$1"; done; true; }
+
+case "${1:-}" in
+  list) targets ;;
+  run)
+    target="${2:?usage: scripts/fuzz run TARGET [SECONDS]}"
+    mkdir -p "$repo/fuzz/corpus/$target"
+    # shellcheck disable=SC2046 # one argument per input directory
+    fuzz run --target-dir target/fuzz "$target" "fuzz/corpus/$target" $(inputs "$target") \
+      -- -max_total_time="${3:-60}"
+    ;;
+  check)
+    shift
+    if [ $# -eq 0 ]; then mapfile -t all < <(targets); set -- "${all[@]}"; fi
+    for target in "$@"; do
+      dirs="$(inputs "$target")"
+      [ -n "$dirs" ] || { echo "$target: no seeds or regressions" >&2; exit 1; }
+      # shellcheck disable=SC2086 # one argument per input directory
+      fuzz run --target-dir target/fuzz "$target" $dirs -- -runs=0
+    done
+    ;;
+  *) sed -n '2,12s/^# \{0,1\}//p' "$0" >&2; exit 2 ;;
+esac

@@ -1,0 +1,5 @@
+# cargo-fuzz needs nightly for its sanitizer flags. scripts/fuzz reads this
+# pin; the workspace itself builds with the stable toolchain in the root.
+[toolchain]
+channel = "nightly-2026-11-15"
+profile = "minimal"

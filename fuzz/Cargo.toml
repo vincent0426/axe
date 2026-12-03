@@ -1,0 +1,24 @@
+[package]
+name = "axe-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+axe = { path = "../crates/axe" }
+libfuzzer-sys = "0.4"
+tempfile = "3"
+
+# Kept out of the main workspace: it builds only with the nightly toolchain.
+[workspace]
+
+[[bin]]
+name = "extract_tar"
+path = "fuzz_targets/extract_tar.rs"
+test = false
+doc = false
+bench = false
