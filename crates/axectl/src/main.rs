@@ -47,7 +47,7 @@ struct SpecArgs {
     #[arg(short, long, default_value = "")]
     user: String,
     /// Kill the process tree after this much running time.
-    #[arg(long, value_parser = humantime::parse_duration)]
+    #[arg(long, value_parser = axe_proto::duration::parse)]
     timeout: Option<Duration>,
     /// Memory ceiling: bytes, or a number with KiB, MiB or GiB.
     #[arg(long, value_parser = size::parse)]
@@ -482,7 +482,7 @@ fn limits(l: Option<&pb::Limits>) -> String {
     let Some(l) = l else { return "-".into() };
     let mut out = Vec::new();
     if let Some(t) = l.timeout.and_then(|d| Duration::try_from(d).ok()) {
-        out.push(format!("timeout {}", humantime::format_duration(t)));
+        out.push(format!("timeout {}", axe_proto::duration::format(t)));
     }
     if let Some(m) = l.memory_bytes {
         out.push(format!("memory {}", bytes(m)));

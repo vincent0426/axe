@@ -20,7 +20,6 @@ futures.workspace = true
 hex = "0.4"
 httpdate = "1"
 http-body = "1"
-humantime = "2"
 # Pinned to a minor version: the zero-copy downloads in
 # adapters/agent_sandbox/sendfile.rs rely on hyper handing body chunks to
 # the connection by pointer, which hyper's API does not promise. Run that

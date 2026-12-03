@@ -64,6 +64,28 @@ pub fn parse(s: &str) -> Result<Duration, String> {
     Ok(Duration::from_nanos(total as u64))
 }
 
+/// Formats a duration in the same syntax, largest units first: `1h30m`,
+/// `2.5s`, `0s`. Fractions of a second are exact and trimmed.
+pub fn format(d: Duration) -> String {
+    let secs = d.as_secs();
+    let (h, m, s, nanos) = (secs / 3600, secs / 60 % 60, secs % 60, d.subsec_nanos());
+    let mut out = String::new();
+    if h > 0 {
+        out += &format!("{h}h");
+    }
+    if m > 0 {
+        out += &format!("{m}m");
+    }
+    if s > 0 || nanos > 0 || out.is_empty() {
+        out += &s.to_string();
+        if nanos > 0 {
+            out += format!(".{nanos:09}").trim_end_matches('0');
+        }
+        out += "s";
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -96,6 +118,27 @@ mod tests {
             proptest::prop_assert_eq!(super::parse(&format!("{secs}.{nanos:09}s")), Ok(Duration::new(secs, nanos)));
             let total = Duration::new(secs, nanos).as_nanos();
             proptest::prop_assert_eq!(super::parse(&format!("{total}ns")).map(|d| d.as_nanos()), Ok(total));
+        }
+
+        /// Whatever axed prints as a duration, it reads back the same.
+        #[test]
+        fn formats_what_it_parses(nanos in 0..=i64::MAX as u64) {
+            let d = Duration::from_nanos(nanos);
+            proptest::prop_assert_eq!(super::parse(&super::format(d)), Ok(d));
+        }
+    }
+
+    #[test]
+    fn formats_largest_units_first() {
+        let cases = [
+            (Duration::ZERO, "0s"),
+            (Duration::from_millis(250), "0.25s"),
+            (Duration::from_secs(90), "1m30s"),
+            (Duration::from_secs(5400), "1h30m"),
+            (Duration::new(3601, 1), "1h1.000000001s"),
+        ];
+        for (d, want) in cases {
+            assert_eq!(super::format(d), want, "{d:?}");
         }
     }
 }

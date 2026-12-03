@@ -4,6 +4,11 @@ All notable changes to AXE are recorded here. The format follows [Keep a Changel
 
 ## [Unreleased]
 
+### Changed
+
+- `axectl run --timeout` takes Go duration syntax, the same as axed's flags: `1h30m` rather than `1h 30m`. Durations in axed's error messages and `axectl` output print the same way.
+- axed and axectl no longer depend on `humantime`, which RustSec lists as unmaintained (RUSTSEC-2026-0542).
+
 ### Fixed
 
 - Starting a program could fail with `ETXTBSY` ("text file busy") right after the program was written, when another process was being started at the same moment: the new child briefly holds a copy of the descriptor that wrote the file. The engine now retries the start for up to 127 ms while the program is open for writing.

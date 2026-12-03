@@ -61,7 +61,7 @@ impl Policy {
 }
 
 fn show(d: Duration) -> String {
-    humantime::format_duration(d).to_string()
+    axe_proto::duration::format(d)
 }
 
 #[cfg(test)]

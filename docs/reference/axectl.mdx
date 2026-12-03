@@ -79,7 +79,7 @@ A name made of 32 hex digits is always read as an id. Names are unique among run
 </ParamField>
 
 <ParamField path="--timeout" type="duration">
-  Kill the process tree after this much running time. Time the sandbox spends suspended does not count. Uses humantime syntax, for example `30s`, `5m`, `1h 30m`, `2h15m`.
+  Kill the process tree after this much running time. Time the sandbox spends suspended does not count. Uses Go duration syntax, as axed's flags do: for example `30s`, `5m`, `1h30m`, `1.5h`.
 </ParamField>
 
 <ParamField path="--memory" type="SIZE">
