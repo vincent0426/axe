@@ -1572,7 +1572,16 @@ async fn running_processes_report_live_usage() {
     let d = start(&[]).await;
     let mut procs = ProcessesClient::new(d.channel.clone());
     let p = procs.start(start_request(spec("sleep 60"))).await.unwrap().into_inner();
-    let usage = get(&mut procs, &p.id).await.usage.expect("a running process reports usage");
+    let mut usage = get(&mut procs, &p.id).await.usage.expect("a running process reports usage");
+    // The kernel's resident-memory count for a process that has only just
+    // exec'd can read 0 for a moment.
+    for _ in 0..100 {
+        if usage.memory_bytes > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        usage = get(&mut procs, &p.id).await.usage.expect("a running process reports usage");
+    }
     assert_eq!(usage.scope, pb::UsageScope::Leader as i32);
     assert!(usage.memory_bytes > 0 && usage.tasks >= 1, "{usage:?}");
     let listed = procs.list(pb::ListRequest::default()).await.unwrap().into_inner();
