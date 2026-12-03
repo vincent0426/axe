@@ -47,6 +47,7 @@ tonic-health = "0.14"
 tonic-types = "0.14"
 
 [dev-dependencies]
+proptest.workspace = true
 tempfile = "3"
 
 [lints]

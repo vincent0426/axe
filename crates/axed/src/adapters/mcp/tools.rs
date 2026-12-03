@@ -718,3 +718,22 @@ async fn list_dir(daemon: &Daemon, args: Value) -> Outcome {
     let text = if lines.is_empty() { format!("[{path} is empty]") } else { lines.join("\n") };
     reply([text], json!({ "path": path, "entries": listed }))
 }
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+    use proptest::sample::Index;
+
+    use super::incomplete_utf8_tail;
+
+    proptest! {
+        /// Text cut at any byte loses exactly the partial character at the
+        /// end, so a page never splits one.
+        #[test]
+        fn cuts_text_back_to_a_character_boundary(text in any::<String>(), at in any::<Index>()) {
+            let at = at.index(text.len() + 1);
+            let boundary = (0..=at).rev().find(|&i| text.is_char_boundary(i)).unwrap_or(0);
+            prop_assert_eq!(incomplete_utf8_tail(&text.as_bytes()[..at]), at - boundary);
+        }
+    }
+}
