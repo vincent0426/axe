@@ -119,7 +119,7 @@ pub fn list() -> Value {
         {
             "name": "list_processes",
             "title": "List processes",
-            "description": "Lists the processes the sandbox tracks, running and recently exited.",
+            "description": "Lists the processes the sandbox tracks, running and recently exited. Shows the first 200 bytes of each command argument.",
             "inputSchema": { "type": "object", "additionalProperties": false },
             "annotations": read_only,
         },
@@ -568,7 +568,8 @@ fn list_processes(daemon: &Daemon, args: Value) -> Outcome {
             Status::Running => ("running", None),
             Status::Exited(e) => ("exited", Some(e.status.code())),
         };
-        let command = p.command().argv.join(" ");
+        let argv: Vec<&str> = p.command().argv.iter().map(|a| listed_arg(a)).collect();
+        let command = argv.join(" ");
         let name = p.name().unwrap_or_default();
         let code = exit_code.map(|c| format!(" (code {c})")).unwrap_or_default();
         lines.push(format!("{}\t{state}{code}\t{name}\t{command}", p.id()));
@@ -577,12 +578,25 @@ fn list_processes(daemon: &Daemon, args: Value) -> Outcome {
             "name": name,
             "state": state,
             "exit_code": exit_code,
-            "command": p.command().argv,
+            "command": argv,
             "output_end": p.output().window().end,
         }));
     }
     let text = if lines.is_empty() { "[no processes]".to_string() } else { lines.join("\n") };
     reply([text], json!({ "processes": processes }))
+}
+
+/// Bytes of each argument `list_processes` shows, since an agent's command
+/// can be a whole script.
+const LISTED_ARG: usize = 200;
+
+/// `arg`, cut at a character boundary to at most [`LISTED_ARG`] bytes.
+fn listed_arg(arg: &str) -> &str {
+    let mut end = arg.len().min(LISTED_ARG);
+    while !arg.is_char_boundary(end) {
+        end -= 1;
+    }
+    &arg[..end]
 }
 
 #[derive(Deserialize, Default, Clone, Copy, PartialEq, Eq)]

@@ -315,6 +315,17 @@ fn a_command_still_running_is_followed_from_its_next_offset() {
 }
 
 #[test]
+fn processes_are_listed_with_long_commands_cut_short() {
+    let d = start(false, &[]);
+    let script = format!(": {}", "é".repeat(50_000));
+    d.ok("run", json!({ "command": script }));
+    let (listed, text) = d.ok("list_processes", json!({}));
+    assert!(text.len() < 1000, "{} bytes", text.len());
+    let shown = listed["processes"][0]["command"][2].as_str().unwrap();
+    assert!(script.starts_with(shown) && (199..=200).contains(&shown.len()), "{shown}");
+}
+
+#[test]
 fn output_larger_than_max_bytes_is_read_in_pieces_without_splitting_characters() {
     let d = start(false, &[]);
     let (s, first) = d.data("run", json!({ "command": "printf 'aé%.0s' $(seq 100)", "max_bytes": 100 }));
