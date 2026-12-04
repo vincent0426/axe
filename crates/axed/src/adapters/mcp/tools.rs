@@ -67,14 +67,15 @@ pub fn list() -> Value {
         {
             "name": "read_output",
             "title": "Read process output",
-            "description": "Returns a process's combined stdout and stderr from offset, and its state. With \
-                wait_seconds, waits up to that long for the process to exit first. Output is retained up to a \
-                limit; older output is discarded and reported as dropped.",
+            "description": "Returns a process's combined stdout and stderr from offset, or its last tail bytes, \
+                and its state. With wait_seconds, waits up to that long for the process to exit first. Output is \
+                retained up to a limit; older output is discarded and reported as dropped.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "process": process,
                     "offset": { "type": "integer", "minimum": 0, "description": "Byte offset to read from, usually the next_offset of the last call (default the oldest retained byte)." },
+                    "tail": { "type": "integer", "minimum": 0, "description": "Return the last this many bytes of output instead, at most max_bytes, as of when the call returns. Not with offset." },
                     "wait_seconds": { "type": "number", "minimum": 0, "maximum": MAX_WAIT, "description": "How long to wait for the process to exit before returning (default 0)." },
                     "max_bytes": max_bytes,
                 },
@@ -322,6 +323,7 @@ async fn run(daemon: &Daemon, args: Value) -> Outcome {
 struct ReadOutputArgs {
     process: String,
     offset: Option<u64>,
+    tail: Option<u64>,
     wait_seconds: Option<f64>,
     max_bytes: Option<usize>,
 }
@@ -329,7 +331,21 @@ struct ReadOutputArgs {
 async fn read_output(daemon: &Daemon, args: Value) -> Outcome {
     let a: ReadOutputArgs = parse(args)?;
     let process = lookup(daemon, &a.process)?;
-    let read = collect(&process, a.offset, wait_for(a.wait_seconds, 0.0)?, max_bytes(a.max_bytes)?).await?;
+    let (wait, max) = (wait_for(a.wait_seconds, 0.0)?, max_bytes(a.max_bytes)?);
+    let read = match (a.offset, a.tail) {
+        (Some(_), Some(_)) => return Err(Failure("pass offset or tail, not both".into())),
+        (_, Some(tail)) => {
+            let _ = tokio::time::timeout(wait, process.wait()).await;
+            let window = process.output().window();
+            let from = window.end.saturating_sub(tail.min(max as u64)).max(window.start);
+            let mut read = collect(&process, Some(from), Duration::ZERO, max).await?;
+            // Start at a character boundary, not in the middle of one.
+            let partial = read.data.iter().take(3).take_while(|b| *b & 0xC0 == 0x80).count();
+            read.data.drain(..partial);
+            read
+        }
+        (offset, None) => collect(&process, offset, wait, max).await?,
+    };
     describe(&process, read)
 }
 

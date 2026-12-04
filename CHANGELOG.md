@@ -4,6 +4,10 @@ All notable changes to AXE are recorded here. The format follows [Keep a Changel
 
 ## [Unreleased]
 
+### Added
+
+- MCP `read_output` takes `tail`, to return the last bytes of a process's output in one call instead of paging from the start.
+
 ### Changed
 
 - `axectl run --timeout` takes Go duration syntax, the same as axed's flags: `1h30m` rather than `1h 30m`. Durations in axed's error messages and `axectl` output print the same way.

@@ -338,6 +338,32 @@ fn output_larger_than_max_bytes_is_read_in_pieces_without_splitting_characters()
 }
 
 #[test]
+fn the_end_of_the_output_is_read_with_tail() {
+    let d = start(false, &[]);
+    let (s, _) = d.ok("run", json!({ "command": "seq 1 20000", "max_bytes": 10 }));
+    let id = s["id"].clone();
+    let (s, out) = d.data("read_output", json!({ "process": id, "tail": 12 }));
+    assert_eq!((out.as_str(), s["next_offset"].as_u64()), ("19999\n20000\n", s["output_end"].as_u64()));
+    let (_, out) = d.data("read_output", json!({ "process": id, "tail": 5000, "max_bytes": 6 }));
+    assert_eq!(out, "20000\n", "tail is at most max_bytes");
+
+    let (s, _) = d.ok("run", json!({ "command": "printf 'aé%.0s' $(seq 100)" }));
+    let id = s["id"].clone();
+    let tails: Vec<String> = [1, 2, 4, 1000]
+        .iter()
+        .map(|t| d.data("read_output", json!({ "process": id, "tail": t })).0["output"].as_str().unwrap().into())
+        .collect();
+    assert_eq!(tails, ["", "é", "aé", &"aé".repeat(100)], "a tail starts at a character boundary");
+
+    let (s, _) = d.ok("run", json!({ "command": "echo start; sleep 0.3; echo done", "wait_seconds": 0 }));
+    let (s, out) = d.data("read_output", json!({ "process": s["id"], "tail": 5, "wait_seconds": 10 }));
+    assert_eq!((s["state"].as_str(), out.as_str()), (Some("exited"), "done\n"), "a tail waits for the exit first");
+
+    let both = d.error("read_output", json!({ "process": id, "tail": 1, "offset": 0 }));
+    assert!(both.contains("not both"), "{both}");
+}
+
+#[test]
 fn files_are_written_atomically_read_back_and_listed_inside_the_root() {
     let d = start(false, &[]);
     d.ok("write_file", json!({ "path": "deep/new/notes.txt", "content": "line one\n" }));

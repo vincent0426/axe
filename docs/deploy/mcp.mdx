@@ -71,7 +71,7 @@ The end-to-end suite (`tests/run.sh mcp`) runs the TypeScript SDK v1, the TypeSc
 | Tool | Arguments | What it does |
 | --- | --- | --- |
 | `run` | `command`; optional `cwd`, `env`, `input`, `keep_input_open`, `timeout_seconds`, `wait_seconds`, `name`, `max_bytes` | Runs a shell command (`/bin/sh -c`) and waits up to `wait_seconds` (default 30) for it to exit. Returns the exit status and the combined stdout and stderr. A command still running then keeps running in the background. |
-| `read_output` | `process`; optional `offset`, `wait_seconds`, `max_bytes` | Returns a process's output from `offset`, usually the `next_offset` of the last call, and its state. With `wait_seconds`, waits up to that long for the process to exit first. |
+| `read_output` | `process`; optional `offset`, `tail`, `wait_seconds`, `max_bytes` | Returns a process's output from `offset`, usually the `next_offset` of the last call, or its last `tail` bytes, and its state. With `wait_seconds`, waits up to that long for the process to exit first. |
 | `send_input` | `process`; optional `input`, `close` | Writes to the stdin of a process started with `keep_input_open`, and closes it with `close`. |
 | `kill` | `process`; optional `signal`, `wait_seconds` | Sends a signal (default `TERM`) to a process and its process group, then waits up to `wait_seconds` (default 5) for it to exit. |
 | `list_processes` | none | Lists the processes axed tracks, running and recently exited. |
@@ -85,7 +85,7 @@ Each tool's input schema in `tools/list` describes every argument. Each result h
 
 ### Long-running commands
 
-`run` returns after `wait_seconds` even if the command is still running, so a build or a dev server never blocks the agent or hits the client's request timeout. The process keeps running whether or not the client stays connected. Continue with `read_output` from the returned `next_offset`: each call returns only what is new, and a character is never split between calls.
+`run` returns after `wait_seconds` even if the command is still running, so a build or a dev server never blocks the agent or hits the client's request timeout. The process keeps running whether or not the client stays connected. Continue with `read_output` from the returned `next_offset`: each call returns only what is new, and a character is never split between calls. To check on a process without reading everything it printed, such as a dev server started earlier, pass `tail` for its last bytes instead, for example `{"process": "dev", "tail": 4000}`. With `wait_seconds` too, `tail` waits for the exit first, so it returns the end of a build's output once the build finishes.
 
 A background job the command starts, such as `npm run dev &`, keeps running after the command exits. While it holds the command's output open, axed waits up to 5 seconds for more output before reporting the exit. Redirect the job's output, as in `npm run dev > dev.log 2>&1 &`, and the exit is reported at once.
 
