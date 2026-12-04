@@ -6,7 +6,7 @@ mode: "wide"
 
 ## One log per process
 
-Each process has one output log that holds stdout and stderr interleaved in the order the process wrote them. Every byte has an absolute offset, starting at 0. Each output event carries its `offset`, its `stream` (stdout or stderr) and its `data`. A process on a terminal reports everything as stdout.
+Each process has one output log that holds stdout and stderr interleaved in the order axed read them. Each stream keeps the order the process wrote it, but stdout and stderr are separate pipes, so output written to both in quick succession can arrive with the streams swapped. Run on a terminal when the exact interleaving matters. Every byte has an absolute offset, starting at 0. Each output event carries its `offset`, its `stream` (stdout or stderr) and its `data`. A process on a terminal reports everything as stdout.
 
 `Process` describes the log with two fields:
 

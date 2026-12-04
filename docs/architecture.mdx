@@ -42,7 +42,7 @@ An adapter maps wire formats and error codes. Behavior lives in the engine, so e
 | Part | What it does |
 | --- | --- |
 | Supervisor | Spawns processes with argv, environment, working directory, user, an optional PTY and limits. Ids are 128 random bits and never reused. |
-| Output log | One log per process holding stdout and stderr in write order. Every byte has an absolute offset, so a client can resume from any point while the bytes are retained. |
+| Output log | One log per process holding stdout and stderr, each stream in write order. Every byte has an absolute offset, so a client can resume from any point while the bytes are retained. |
 | Reaper | One dedicated thread collects every child with `wait4`. As PID 1 it reaps orphans; otherwise it registers as a child subreaper. |
 | Lifecycle | Samples three clocks every second to detect suspend and restore where the clocks show the gap, records restores the platform reports, counts resumes as a `generation`, and makes timeouts count running time only. |
 | Confined filesystem | Resolves each path one component at a time against held directory descriptors, so a symlink swap cannot escape the root. A new or replaced file stays invisible until its upload commits. |
