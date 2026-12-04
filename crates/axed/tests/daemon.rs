@@ -1625,6 +1625,32 @@ async fn axed_reserves_memory_in_its_own_cgroup() {
 }
 
 #[tokio::test]
+async fn a_tree_over_its_memory_limit_is_reported_oom_killed_with_its_output() {
+    let Some(cg) = TestCgroup::new() else { return };
+    let d = start_in(Some(&cg), &[]).await;
+    if !cg.0.join("axed/memory.min").exists() {
+        eprintln!("skipping: no memory controller");
+        return;
+    }
+    // tail buffers a line until it ends, and this one never does.
+    let mut hog = spec("echo before; head -c 1G /dev/zero | tail -n 1; echo after");
+    hog.limits = Some(pb::Limits { memory_bytes: Some(32 << 20), ..Default::default() });
+    let r = ProcessesClient::new(d.channel.clone())
+        .exec(pb::ExecRequest { spec: Some(hog), ..Default::default() })
+        .await
+        .unwrap()
+        .into_inner();
+    let exit = r.exit.unwrap();
+    assert_eq!(
+        (pb::ExitReason::try_from(exit.reason).unwrap(), exit.signal),
+        (pb::ExitReason::OomKilled, Some(libc::SIGKILL)),
+        "the whole tree is killed"
+    );
+    assert_eq!(r.stdout, &b"before\n"[..], "output up to the kill is kept");
+    settle("the killed tree left its cgroup behind", || cg.process_cgroups().is_empty()).await;
+}
+
+#[tokio::test]
 async fn children_get_a_raised_oom_score() {
     let exec = || pb::ExecRequest { spec: Some(spec("cat /proc/self/oom_score_adj")), ..Default::default() };
     let d = start(&[]).await;
