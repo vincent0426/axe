@@ -78,6 +78,11 @@ impl Daemon {
 }
 
 async fn start(extra: &[&str]) -> Daemon {
+    start_as(None, extra).await
+}
+
+/// Starts axed, as user and group `id` if given.
+async fn start_as(id: Option<u32>, extra: &[&str]) -> Daemon {
     let root = tempfile::tempdir().unwrap();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
@@ -90,6 +95,10 @@ async fn start(extra: &[&str]) -> Daemon {
             let ok = if fd == 3 { libc::fcntl(3, libc::F_SETFD, 0) == 0 } else { libc::dup2(fd, 3) == 3 };
             if ok { Ok(()) } else { Err(std::io::Error::last_os_error()) }
         });
+    }
+    if let Some(id) = id {
+        std::fs::set_permissions(root.path(), std::os::unix::fs::PermissionsExt::from_mode(0o777)).unwrap();
+        cmd.uid(id).gid(id);
     }
     #[allow(clippy::zombie_processes, reason = "Daemon::drop waits")]
     let child = cmd
@@ -288,6 +297,39 @@ async fn running_out_of_descriptors_fails_requests_and_the_daemon_recovers() {
     }
     let p = d.procs().start(pb::StartRequest { spec: Some(spec("echo recovered")), ..Default::default() }).await;
     assert!(p.is_ok(), "daemon did not recover after descriptors were freed: {p:?}");
+    assert_eq!(d.zombies(), 0);
+}
+
+#[tokio::test]
+#[ignore]
+async fn at_the_process_limit_requests_fail_or_queue_and_the_daemon_survives() {
+    if !rustix::process::getuid().is_root() {
+        eprintln!("skipping: needs root to run axed as another user");
+        return;
+    }
+    // The limit binds users other than root. Below what the user already
+    // runs, it refuses every new process and thread.
+    let d = start_as(Some(47_011), &[]).await;
+    let nproc = |n: u64| {
+        let limit = libc::rlimit { rlim_cur: n, rlim_max: libc::RLIM_INFINITY };
+        // SAFETY: sets axed's process limit, as an operator's ulimit would.
+        let rc = unsafe { libc::prlimit(d.pid() as i32, libc::RLIMIT_NPROC, &limit, std::ptr::null_mut()) };
+        assert_eq!(rc, 0, "prlimit: {}", std::io::Error::last_os_error());
+    };
+    nproc(1);
+    // Idle blocking threads exit after 10 seconds; once none is left, the
+    // next filesystem request needs a new thread the system refuses.
+    tokio::time::sleep(Duration::from_secs(12)).await;
+
+    let mut files = FilesClient::new(d.channel.clone());
+    let stat = files.stat(pb::StatRequest { path: ".".into() }).await;
+    assert!(stat.is_ok(), "a filesystem request at the limit: {stat:?}");
+    let run = d.procs().exec(pb::ExecRequest { spec: Some(spec("true")), ..Default::default() }).await;
+    assert!(run.is_err_and(|e| e.message().contains("Resource temporarily unavailable")), "a new process at the limit");
+
+    nproc(libc::RLIM_INFINITY);
+    let r = d.procs().exec(pb::ExecRequest { spec: Some(spec("echo recovered")), ..Default::default() }).await;
+    assert_eq!(r.unwrap().into_inner().stdout, &b"recovered\n"[..]);
     assert_eq!(d.zombies(), 0);
 }
 

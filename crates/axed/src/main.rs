@@ -211,6 +211,9 @@ const OWN_OOM_SCORE_ADJ: i32 = -900;
 /// Memory set aside for axed with `memory.min` on its own cgroup leaf.
 const MEMORY_RESERVE: u64 = 16 << 20;
 
+/// How long an idle thread of tokio's blocking pool lives.
+const BLOCKING_KEEP_ALIVE: Duration = Duration::from_secs(10);
+
 #[allow(clippy::expect_used, reason = "building the runtime fails only if the system cannot start threads")]
 fn main() {
     let args = Args::parse_from(agent_sandbox::flags::normalize(std::env::args_os()));
@@ -222,8 +225,10 @@ fn main() {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_name("axed")
+        .thread_keep_alive(BLOCKING_KEEP_ALIVE)
         .build()
         .expect("build tokio runtime");
+    runtime.spawn(keep_a_blocking_thread());
     let result = runtime.block_on(run(args, original_open_files));
     // Dropping the runtime would wait for every blocking task, such as a
     // copy of a huge tree, however long that takes.
@@ -234,6 +239,18 @@ fn main() {
             tracing::error!(error = %e, "axed exited with error");
             std::process::exit(1);
         }
+    }
+}
+
+/// Keeps a thread in tokio's blocking pool. When the system refuses a new
+/// thread, as when the sandbox reaches its process limit, tokio queues a
+/// blocking task if the pool has a thread and panics if it has none, which
+/// aborts axed. Idle threads exit after `BLOCKING_KEEP_ALIVE`, so one gets
+/// work more often than that.
+async fn keep_a_blocking_thread() {
+    loop {
+        let _ = tokio::task::spawn_blocking(|| ()).await;
+        tokio::time::sleep(BLOCKING_KEEP_ALIVE / 4).await;
     }
 }
 
