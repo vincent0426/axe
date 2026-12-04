@@ -87,7 +87,7 @@ Each tool's input schema in `tools/list` describes every argument. Each result h
 
 `run` returns after `wait_seconds` even if the command is still running, so a build or a dev server never blocks the agent or hits the client's request timeout. The process keeps running whether or not the client stays connected. Continue with `read_output` from the returned `next_offset`: each call returns only what is new, and a character is never split between calls. To check on a process without reading everything it printed, such as a dev server started earlier, pass `tail` for its last bytes instead, for example `{"process": "dev", "tail": 4000}`. With `wait_seconds` too, `tail` waits for the exit first, so it returns the end of a build's output once the build finishes.
 
-A background job the command starts, such as `npm run dev &`, keeps running after the command exits. While it holds the command's output open, axed waits up to 5 seconds for more output before reporting the exit. Redirect the job's output, as in `npm run dev > dev.log 2>&1 &`, and the exit is reported at once.
+A background job the command starts, such as `npm run dev &`, keeps running after the command exits. While it holds the command's output open, axed waits up to 5 seconds for more output before reporting the exit, and drops what the job prints after that. Redirect the job's output, as in `npm run dev > dev.log 2>&1 &`, to keep it and have the exit reported at once.
 
 `wait_seconds` is at most 300. Keep it below your client's request timeout, which is 60 seconds in the TypeScript SDK by default.
 

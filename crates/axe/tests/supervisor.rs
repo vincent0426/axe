@@ -794,6 +794,22 @@ async fn drain_grace_bounds_the_wait_for_descendants_holding_output() {
 }
 
 #[tokio::test]
+async fn a_background_job_that_writes_after_the_drain_grace_keeps_running() {
+    let sup = supervisor();
+    let dir = tempfile::tempdir().unwrap();
+    let done = dir.path().join("done");
+    let script = format!("(sleep 1; echo late; touch '{}') &", done.display());
+    let (p, reader) = sup.spawn(sh(&script), attached()).unwrap();
+    collect(reader.unwrap()).await;
+    assert_eq!(p.wait().await.status, ExitStatus::Exited(0));
+    let started = Instant::now();
+    while !done.exists() && started.elapsed() < Duration::from_secs(10) {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(done.exists(), "the job was killed when it wrote to its output");
+}
+
+#[tokio::test]
 async fn an_unkept_process_group_dies_as_soon_as_the_leader_is_reaped() {
     let sup = Supervisor::new(Config { drain_grace: Duration::from_secs(60), ..Config::default() }, None).unwrap();
     let opts = SpawnOptions { attach: Some(Delivery::Lossless), ..Default::default() };

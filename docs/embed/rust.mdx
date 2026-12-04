@@ -87,7 +87,7 @@ The engine reaps every child of your program from one thread with `wait4(-1)`. I
 | `output_budget_bytes` | 256 MiB | Ceiling on retention reserved by all tracked processes. A spawn evicts the oldest finished records to fit, and fails with `Error::BudgetExhausted` when running processes fill it. |
 | `max_processes` | 1024 | Most processes tracked at once, running or finished. A spawn evicts finished records to make room, and fails with `Error::BudgetExhausted` when running processes fill every slot. |
 | `chunk_size` | 64 KiB | Largest single read from a process's output. |
-| `drain_grace` | 5 s | How long to wait for output pipes that descendants keep open after the leader exits. Only time spent waiting for output counts: while a lossless reader holds the output back, the exit waits for it instead of dropping output. |
+| `drain_grace` | 5 s | How long to wait for output pipes that descendants keep open after the leader exits. Only time spent waiting for output counts: while a lossless reader holds the output back, the exit waits for it instead of dropping output. After it, what the descendants write is read and dropped, so they keep running. |
 | `capture_budget_bytes` | 256 MiB | Ceiling on output all concurrent `capture` calls keep at once. Separate from `output_budget_bytes`. |
 | `child_oom_score_adj` | `None` | `oom_score_adj` each child sets for itself before it execs, from -1000 to 1000, so the kernel's OOM killer picks children before your program. Raising it needs no privilege. `None` leaves children with your program's value. axed sets 500. |
 

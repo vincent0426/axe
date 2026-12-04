@@ -36,7 +36,11 @@ pub(super) async fn monitor(
             pumps.spawn(pump_pipe(stderr, Stream::Stderr, Arc::clone(log), config.chunk_size, drain()));
         }
         AsyncIo::Pty(master) => {
-            pumps.spawn(pump_pty(master, Arc::clone(log), config.chunk_size, drain()));
+            let pump = pump_pty(master, Arc::clone(log), config.chunk_size, drain());
+            pumps.spawn(async move {
+                pump.await;
+                None
+            });
         }
     }
 
@@ -71,7 +75,11 @@ pub(super) async fn monitor(
     }
 
     leader_gone.send_replace(true);
-    while pumps.join_next().await.is_some() {}
+    while let Some(held) = pumps.join_next().await {
+        if let Ok(Some(rx)) = held {
+            tokio::spawn(discard(rx));
+        }
+    }
 
     let mut usage = reaped.usage;
     let mut oom_killed = false;
@@ -127,14 +135,41 @@ impl Drain {
     }
 }
 
-async fn pump_pipe(rx: pipe::Receiver, stream: Stream, log: Arc<OutputLog>, chunk: usize, mut drain: Drain) {
+/// Returns the pipe if descendants still hold it open once the drain grace
+/// is over.
+async fn pump_pipe(
+    rx: pipe::Receiver,
+    stream: Stream,
+    log: Arc<OutputLog>,
+    chunk: usize,
+    mut drain: Drain,
+) -> Option<pipe::Receiver> {
     loop {
-        let Some(Ok(())) = drain.wait(rx.readable()).await else { return };
+        match drain.wait(rx.readable()).await {
+            None => return Some(rx),
+            Some(Err(_)) => return None,
+            Some(Ok(())) => {}
+        }
         match pool::read(chunk, |buf| rx.try_read(buf)) {
-            None => return,
+            None => return None,
             Some(Ok(r)) => log.write_in(stream, r.data, r.alloc).await,
             Some(Err(e)) if e.kind() == io::ErrorKind::WouldBlock => continue,
-            Some(Err(_)) => return,
+            Some(Err(_)) => return None,
+        }
+    }
+}
+
+/// Reads and drops what descendants write after the drain grace, until
+/// they close the pipe. Closing it instead would kill them with SIGPIPE on
+/// their next write.
+async fn discard(rx: pipe::Receiver) {
+    let mut buf = [0u8; 4096];
+    while rx.readable().await.is_ok() {
+        match rx.try_read(&mut buf) {
+            Ok(0) => return,
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            Err(_) => return,
         }
     }
 }
