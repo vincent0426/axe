@@ -504,29 +504,19 @@ mod tests {
         let prog = tmp.path().join("prog");
         script(&prog, 0o755, "echo ran");
         let prog_arg = prog.to_str().unwrap();
+        let held = tmp.path().join("held");
         each_mode(|mode| {
-            let holder = command(&["sh", "-c", "exec 3>>\"$0\"; sleep 0.05", prog_arg], tmp.path());
+            let _ = std::fs::remove_file(&held);
+            let holder =
+                command(&["sh", "-c", "exec 3>>\"$0\"; : >\"${0%/*}/held\"; sleep 0.05", prog_arg], tmp.path());
             let holding = std::thread::spawn(move || run(mode, &holder, None).map(|r| r.status));
-            while !open_elsewhere(&prog) {
+            while !held.exists() && !holding.is_finished() {
                 std::thread::yield_now();
             }
             let ran = run(mode, &command(&[prog_arg], tmp.path()), None);
             assert!(matches!(holding.join().unwrap(), Ok(ExitStatus::Exited(0))), "{mode:?}");
             assert_eq!(ran.map(|r| r.out).ok().as_deref(), Some("ran\n"), "{mode:?}");
         });
-    }
-
-    /// Whether some other process has `path` open.
-    fn open_elsewhere(path: &Path) -> bool {
-        let me = std::process::id().to_string();
-        let Ok(procs) = std::fs::read_dir("/proc") else { return false };
-        procs.flatten().filter(|p| p.file_name() != me.as_str()).any(|p| {
-            std::fs::read_dir(p.path().join("fd"))
-                .into_iter()
-                .flatten()
-                .flatten()
-                .any(|fd| std::fs::read_link(fd.path()).is_ok_and(|target| target == path))
-        })
     }
 
     #[test]
