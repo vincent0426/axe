@@ -2,6 +2,8 @@
 ARG RUST_VERSION
 FROM rust:${RUST_VERSION}-bookworm AS dev
 RUN rustup component add clippy rustfmt
+COPY dev-init /usr/local/bin/dev-init
+ENTRYPOINT ["dev-init"]
 
 # scripts/fuzz: cargo-fuzz needs a nightly compiler for its sanitizers.
 # FUZZ_TOOLCHAIN comes from fuzz/rust-toolchain.toml.

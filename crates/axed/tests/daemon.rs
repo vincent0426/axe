@@ -45,17 +45,21 @@ async fn start(extra: &[&str]) -> Daemon {
 struct TestCgroup(PathBuf);
 
 impl TestCgroup {
+    /// Beside this process's cgroup if its parent is writable, else under
+    /// it. Only the former can get domain controllers such as memory: a
+    /// cgroup with processes, like this one, cannot pass them to children.
     fn new() -> Option<Self> {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let own = std::fs::read_to_string("/proc/self/cgroup").ok()?;
-        let rel = own.lines().find_map(|l| l.strip_prefix("0::"))?;
-        let dir = Path::new("/sys/fs/cgroup").join(rel.trim_start_matches('/')).join(format!(
-            "axetest-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        match std::fs::create_dir(&dir) {
-            Ok(()) => Some(TestCgroup(dir)),
+        let own =
+            Path::new("/sys/fs/cgroup").join(own.lines().find_map(|l| l.strip_prefix("0::"))?.trim_start_matches('/'));
+        let name = format!("axetest-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+        let beside = own.parent().filter(|_| own != Path::new("/sys/fs/cgroup")).map(|p| p.join(&name));
+        if let Some(dir) = beside.filter(|d| std::fs::create_dir(d).is_ok()) {
+            return Some(TestCgroup(dir));
+        }
+        match std::fs::create_dir(own.join(&name)) {
+            Ok(()) => Some(TestCgroup(own.join(name))),
             Err(e) => {
                 eprintln!("skipping: no writable delegated cgroup v2 ({e})");
                 None

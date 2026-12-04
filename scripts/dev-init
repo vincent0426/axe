@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Entry point of the scripts/dev container. In a privileged container with
+# its own cgroup namespace, the namespace root holds every process, so no
+# cgroup below it can get the memory or other domain controllers. Move the
+# processes into a child and enable the controllers at the root, so test
+# cgroups created beside it get them.
+set -euo pipefail
+cg=/sys/fs/cgroup
+if [ "$(cat /proc/self/cgroup)" = "0::/" ] && [ -w "$cg/cgroup.subtree_control" ]; then
+  mkdir -p "$cg/init"
+  xargs -rn1 <"$cg/cgroup.procs" >"$cg/init/cgroup.procs" 2>/dev/null || true
+  sed 's/[^ ][^ ]*/+&/g' "$cg/cgroup.controllers" >"$cg/cgroup.subtree_control"
+fi
+exec "$@"
