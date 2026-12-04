@@ -175,6 +175,14 @@ fn spawn_error(program: &str, cwd: &WorkDir, failed: clone::Failed) -> Error {
         step if e.kind() == io::ErrorKind::PermissionDenied => {
             Error::PermissionDenied(format!("{program}: {}: {e}", step.name()))
         }
+        Step::Exec if e.raw_os_error() == Some(libc::E2BIG) => {
+            Error::InvalidArgument(format!("{program}: arguments and environment are too long: {e}"))
+        }
+        // The sandbox is out of processes, memory or descriptors, which
+        // frees up once processes exit.
+        step if matches!(e.raw_os_error(), Some(libc::EAGAIN | libc::ENOMEM | libc::EMFILE | libc::ENFILE)) => {
+            Error::ResourceExhausted(format!("failed to start {program}: {}: {e}", step.name()))
+        }
         step => Error::io(format!("failed to start {program}: {}", step.name()), e),
     }
 }
@@ -369,7 +377,11 @@ fn opened_once(cell: &OnceLock<OwnedFd>, open: impl FnOnce() -> Result<OwnedFd>)
 
 fn open_pty(size: Option<WinSize>) -> Result<(OwnedFd, OwnedFd)> {
     use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
-    let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC).context(|| "openpt".into())?;
+    let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC).map_err(|e| match e {
+        // The kernel's pseudo-terminal limit, not a full disk.
+        rustix::io::Errno::NOSPC => Error::ResourceExhausted(format!("no pseudo-terminal left: {e}")),
+        e => Error::io("openpt", e.into()),
+    })?;
     grantpt(&master).context(|| "grantpt".into())?;
     unlockpt(&master).context(|| "unlockpt".into())?;
     let name = ptsname(&master, Vec::new()).context(|| "ptsname".into())?;

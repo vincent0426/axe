@@ -13,12 +13,12 @@ Every fallible engine call returns `axe::Result<T>`, whose error is `axe::Error`
 
 | Variant | Meaning | Examples |
 | --- | --- | --- |
-| `InvalidArgument(String)` | The request is malformed or names the wrong kind of thing. | Empty command; invalid signal number; not a directory; FIFO, socket or device; path nested more than 256 levels; more than 40 symlinks; listing past its entry limit; move into itself; stdin offset plus write length overflows. |
+| `InvalidArgument(String)` | The request is malformed or names the wrong kind of thing. | Empty command; arguments and environment over the kernel's limit; invalid signal number; not a directory; FIFO, socket or device; path nested more than 256 levels; more than 40 symlinks; listing past its entry limit; move into itself; stdin offset plus write length overflows. |
 | `NotFound(String)` | The process, path or program does not exist. | Unknown process; missing path or parent; command not found. |
 | `PermissionDenied(String)` | Confinement or the kernel refused. | Path leaves the root; archive entry escapes; the kernel refused a signal; program not executable. |
 | `FailedPrecondition(String)` | The request is valid but the state does not allow it. | CPU limit or freeze without cgroups; supervisor shutting down; process still running; no stdin; PTY has no EOF to close; resize without a PTY; create-only path exists; stdin offset past what was accepted. |
 | `Conflict(String)` | Something already exists or is in the way. | Destination exists; directory not empty; path exists and is not a directory. |
-| `ResourceExhausted(String)` | A bound was reached. | Archive past its limits; a 65th lossless reader of one process's output; a directory of more than 1,048,576 entries to copy. |
+| `ResourceExhausted(String)` | A bound was reached. | Starting a process when the sandbox is out of processes, memory, descriptors or pseudo-terminals; archive past its limits; a 65th lossless reader of one process's output; a directory of more than 1,048,576 entries to copy. |
 | `NameInUse(String)` | A kind of conflict: the name belongs to a running process. | Spawning with a name in use. |
 | `RequestIdConflict(String)` | A kind of conflict: the request id was used for a spawn with a different command or options. | Repeating a `request_id` with another command. |
 | `RequestExpired(String)` | A kind of failed precondition: the process a request id started was evicted, so its outcome is gone. | Repeating a `request_id` after eviction; repeating a keyed capture whose output was evicted. |
@@ -52,6 +52,7 @@ Every gRPC API (`axe.v1`, `process.v1`, `watcher.v1`, `ateenv.v1alpha`) maps eng
 | `ENOENT`, `ENOTDIR` | `NOT_FOUND` |
 | `EACCES`, `EPERM`, `EROFS` | `PERMISSION_DENIED` |
 | `ENOSPC`, `EDQUOT` | `RESOURCE_EXHAUSTED` |
+| `EMFILE`, `ENFILE`, `ENOMEM` | `RESOURCE_EXHAUSTED` |
 | `ENAMETOOLONG`, `ELOOP` | `INVALID_ARGUMENT` |
 | `EEXIST` | `ALREADY_EXISTS` |
 | `ENOTEMPTY`, `EISDIR` | `FAILED_PRECONDITION` |
@@ -104,6 +105,7 @@ The finer variants take their category's row: `NameInUse` and `RequestIdConflict
 | `ENOENT`, `ENOTDIR` | 404 | `NOT_FOUND` | `path does not exist within the sandbox` |
 | `EACCES`, `EPERM`, `EROFS` | 403 | `PERMISSION_DENIED` | `permission denied` |
 | `ENOSPC`, `EDQUOT` | 507 | `RESOURCE_EXHAUSTED` | `no space left in the sandbox filesystem` |
+| `EMFILE`, `ENFILE`, `ENOMEM` | 503 | `RESOURCE_EXHAUSTED` | The error's text |
 | `ENAMETOOLONG` | 400 | `INVALID_ARGUMENT` | `path or path component is too long for the sandbox filesystem` |
 | `ELOOP` | 400 | `INVALID_ARGUMENT` | `too many levels of symbolic links` |
 | `EEXIST`, `ENOTEMPTY` | 409 | `CONFLICT` | The error's text |

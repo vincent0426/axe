@@ -821,6 +821,13 @@ async fn an_unkept_process_group_dies_as_soon_as_the_leader_is_reaped() {
     assert_eq!(p.wait().await.status, ExitStatus::Exited(0));
 }
 
+#[tokio::test]
+async fn an_argument_over_the_kernels_limit_is_an_invalid_argument() {
+    let long = "x".repeat(200 << 10);
+    let err = supervisor().spawn(Command::new(["echo", long.as_str()], slash()), attached()).err();
+    assert!(matches!(err, Some(Error::InvalidArgument(ref m)) if m.contains("too long")), "{err:?}");
+}
+
 #[test]
 fn nonsense_configs_are_refused() {
     let refused = |config: Config| matches!(Supervisor::new(config, None), Err(Error::InvalidArgument(_)));

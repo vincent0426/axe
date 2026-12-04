@@ -56,6 +56,9 @@ fn classify(e: &Error) -> Class {
             Some(libc::ELOOP) => {
                 class(Code::InvalidArgument, 400, "INVALID_ARGUMENT", Some("too many levels of symbolic links"))
             }
+            Some(libc::EMFILE | libc::ENFILE | libc::ENOMEM) => {
+                class(Code::ResourceExhausted, 503, "RESOURCE_EXHAUSTED", None)
+            }
             Some(libc::EEXIST) => class(Code::AlreadyExists, 409, "CONFLICT", None),
             Some(libc::ENOTEMPTY) => class(Code::FailedPrecondition, 409, "CONFLICT", None),
             Some(libc::EISDIR) => {
@@ -142,6 +145,9 @@ mod tests {
             (io(libc::EDQUOT), Code::ResourceExhausted, 507),
             (io(libc::ENAMETOOLONG), Code::InvalidArgument, 400),
             (io(libc::ELOOP), Code::InvalidArgument, 400),
+            (io(libc::EMFILE), Code::ResourceExhausted, 503),
+            (io(libc::ENFILE), Code::ResourceExhausted, 503),
+            (io(libc::ENOMEM), Code::ResourceExhausted, 503),
             (io(libc::EEXIST), Code::AlreadyExists, 409),
             (io(libc::ENOTEMPTY), Code::FailedPrecondition, 409),
             (io(libc::EISDIR), Code::FailedPrecondition, 409),

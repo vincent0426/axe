@@ -334,7 +334,9 @@ async fn at_the_process_limit_requests_fail_or_queue_and_the_daemon_survives() {
     let stat = files.stat(pb::StatRequest { path: ".".into() }).await;
     assert!(stat.is_ok(), "a filesystem request at the limit: {stat:?}");
     let run = d.procs().exec(pb::ExecRequest { spec: Some(spec("true")), ..Default::default() }).await;
-    assert!(run.is_err_and(|e| e.message().contains("Resource temporarily unavailable")), "a new process at the limit");
+    let refused = run.unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::ResourceExhausted, "a new process at the limit: {refused:?}");
+    assert!(refused.message().contains("Resource temporarily unavailable"), "{refused:?}");
 
     nproc(libc::RLIM_INFINITY);
     let r = d.procs().exec(pb::ExecRequest { spec: Some(spec("echo recovered")), ..Default::default() }).await;
