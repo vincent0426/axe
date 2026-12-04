@@ -87,7 +87,7 @@ pub fn list() -> Value {
         {
             "name": "send_input",
             "title": "Send input to a process",
-            "description": "Writes text to the stdin of a process started with keep_input_open, and closes stdin if close is set.",
+            "description": "Writes text to the stdin of a process started with keep_input_open, and closes stdin if close is set. Fails while the process has not read the input sent earlier.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -496,6 +496,11 @@ async fn send_input(daemon: &Daemon, args: Value) -> Outcome {
     let a: SendInputArgs = parse(args)?;
     let process = lookup(daemon, &a.process)?;
     let id = process.id().to_string();
+    // One write in the background at most, so a process that never reads
+    // cannot collect them.
+    if process.writing_stdin() {
+        return Err(Failure(format!("process {id} has not read the input sent earlier yet; try again once it has")));
+    }
     // A process that is not reading must not hold up the reply; the write
     // carries on in the background.
     let write = tokio::spawn(async move {

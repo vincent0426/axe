@@ -87,6 +87,12 @@ impl Process {
         &self.labels
     }
 
+    /// Whether a write to stdin is under way, such as one waiting for the
+    /// process to read.
+    pub fn writing_stdin(&self) -> bool {
+        self.stdin.try_lock().is_err()
+    }
+
     /// Bytes of stdin accepted so far.
     pub fn stdin_offset(&self) -> u64 {
         self.stdin_offset.load(Ordering::Acquire)

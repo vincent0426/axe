@@ -11,6 +11,7 @@ All notable changes to AXE are recorded here. The format follows [Keep a Changel
 ### Changed
 
 - MCP `list_processes` shows the first 200 bytes of each command argument, so commands that carried whole scripts no longer fill the agent's context.
+- MCP `send_input` fails while the process has not read the input an earlier call left writing in the background, instead of queuing another write, so a process that never reads cannot make axed hold any amount of input.
 - `axectl run --timeout` takes Go duration syntax, the same as axed's flags: `1h30m` rather than `1h 30m`. Durations in axed's error messages and `axectl` output print the same way.
 - axed and axectl no longer depend on `humantime`, which RustSec lists as unmaintained (RUSTSEC-2026-0542).
 

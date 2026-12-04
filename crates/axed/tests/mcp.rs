@@ -315,6 +315,18 @@ fn a_command_still_running_is_followed_from_its_next_offset() {
 }
 
 #[test]
+fn input_to_a_process_that_is_not_reading_is_not_queued_twice() {
+    let d = start(false, &[]);
+    let (s, _) = d.ok("run", json!({ "command": "sleep 60", "keep_input_open": true, "wait_seconds": 0 }));
+    let big = "x".repeat(1 << 20);
+    let (_, text) = d.ok("send_input", json!({ "process": s["id"], "input": big }));
+    assert!(text.contains("not reading"), "{text}");
+    let refused = d.error("send_input", json!({ "process": s["id"], "input": "more" }));
+    assert!(refused.contains("has not read the input sent earlier"), "{refused}");
+    d.ok("kill", json!({ "process": s["id"], "signal": "KILL" }));
+}
+
+#[test]
 fn processes_are_listed_with_long_commands_cut_short() {
     let d = start(false, &[]);
     let script = format!(": {}", "é".repeat(50_000));
