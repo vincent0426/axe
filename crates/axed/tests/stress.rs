@@ -317,9 +317,18 @@ async fn at_the_process_limit_requests_fail_or_queue_and_the_daemon_survives() {
         assert_eq!(rc, 0, "prlimit: {}", std::io::Error::last_os_error());
     };
     nproc(1);
-    // Idle blocking threads exit after 10 seconds; once none is left, the
-    // next filesystem request needs a new thread the system refuses.
+    // tokio's idle blocking threads exit after 10 seconds by default,
+    // counted in the time the daemon runs or is stopped, as when its
+    // sandbox is frozen. With none left, the next filesystem request needs a
+    // new thread the system refuses.
     tokio::time::sleep(Duration::from_secs(12)).await;
+    let signal = |sig| {
+        // SAFETY: signals the daemon this test started.
+        assert_eq!(unsafe { libc::kill(d.pid() as i32, sig) }, 0);
+    };
+    signal(libc::SIGSTOP);
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    signal(libc::SIGCONT);
 
     let mut files = FilesClient::new(d.channel.clone());
     let stat = files.stat(pb::StatRequest { path: ".".into() }).await;
