@@ -16,6 +16,8 @@ All notable changes to AXE are recorded here. The format follows [Keep a Changel
 ### Fixed
 
 - A background job that kept a process's output open, such as `npm run dev &` in MCP `run`, was killed by `SIGPIPE` the next time it printed after the drain grace (5 seconds) ended, because axed closed the pipe. axed now keeps reading the pipe and drops what the job prints.
+- A process that read from `/dev/tty` hung, stopped by `SIGTTIN`, when axed had a controlling terminal, as under `docker run -t`. Processes without a terminal now get a session of their own, so opening `/dev/tty` fails instead.
+- Processes inherited the signals axed ignored, such as `SIGQUIT` when axed was started in the background by a shell, so sending them did nothing. Every signal now starts at its default.
 - axed aborted when a filesystem request came while the sandbox was at its process limit, for example during a fork bomb, with no thread left in its blocking pool: the async runtime panics when the system refuses the thread it needs. axed now starts the pool with a thread and keeps every thread it starts, at most 64, even across a pause of the sandbox, so the request runs on one instead, and starting a process fails with `Resource temporarily unavailable` until processes exit.
 - Starting a program could fail with `ETXTBSY` ("text file busy") right after the program was written, when another process was being started at the same moment: the new child briefly holds a copy of the descriptor that wrote the file. The engine now retries the start for up to 127 ms while the program is open for writing.
 - Duration flags such as `--default-timeout` lost up to a nanosecond on long values with a fraction, from adding in floating point. They now parse in whole nanoseconds, as Go does.

@@ -604,6 +604,28 @@ mod tests {
         });
     }
 
+    /// Without a session of its own, a child shares axed's controlling
+    /// terminal, if axed has one, and stops on reading from it.
+    #[test]
+    fn the_child_leads_its_own_session() {
+        each_mode(|mode| {
+            let ran = run(mode, &command(&["sh", "-c", "echo $$; cut -d' ' -f6 /proc/$$/stat"], Path::new("/")), None);
+            let out = ran.unwrap().out;
+            let mut ids = out.lines();
+            assert_eq!(ids.next(), ids.next(), "{mode:?}: pid, then session");
+        });
+    }
+
+    #[test]
+    fn the_child_starts_with_no_signal_ignored() {
+        // SAFETY: nothing in this test process handles SIGQUIT.
+        unsafe { libc::signal(libc::SIGQUIT, libc::SIG_IGN) };
+        each_mode(|mode| {
+            let ran = run(mode, &command(&["grep", "SigIgn", "/proc/self/status"], Path::new("/")), None).unwrap();
+            assert_eq!(ran.out.trim(), "SigIgn:\t0000000000000000", "{mode:?}");
+        });
+    }
+
     #[test]
     fn the_child_starts_in_its_cgroup() {
         let Some(base) = test_cgroup() else { return };

@@ -12,7 +12,8 @@
 //! handled signals (`CLONE_CLEAR_SIGHAND`). Where only `CLONE_INTO_CGROUP`
 //! is refused, the child writes itself into `cgroup.procs`. Where `clone3`
 //! is refused (older kernels, seccomp profiles that block it, gVisor),
-//! plain `clone` does the same, also resetting signal handlers one by one.
+//! plain `clone` does the same. Either way the child then puts every signal
+//! back to its default and starts a session of its own.
 //! Where `clone` hands back no pidfd either, or `waitid` cannot wait on one
 //! (before Linux 5.4), the reaper's lock is held across the spawn instead.
 
@@ -242,7 +243,6 @@ pub(super) fn spawn_as(
         cwd: child.cwd.as_ptr(),
         stdio: child.stdio,
         procs: procs.as_ref().map_or(-1, AsRawFd::as_raw_fd),
-        reset_handlers: !clone3,
         pty: child.pty,
         user: child.user.map(|u| (u.uid, u.gid)),
         drop_groups: child.drop_groups,
@@ -354,7 +354,6 @@ struct Ctx {
     stdio: [RawFd; 3],
     /// `cgroup.procs` to write the child into, or -1.
     procs: RawFd,
-    reset_handlers: bool,
     pty: bool,
     user: Option<(u32, u32)>,
     drop_groups: bool,
@@ -411,22 +410,15 @@ unsafe fn exec(ctx: &Ctx) -> Result<(), (Step, c_int)> {
     let dfl = &raw const default as usize;
     // SAFETY (whole function): raw system calls on prepared values.
     unsafe {
-        if ctx.reset_handlers {
-            // Handlers are code in the parent's memory; a signal arriving
-            // before execve must not run one here.
-            for sig in 1..=64 {
-                if sig == libc::SIGKILL as usize || sig == libc::SIGSTOP as usize {
-                    continue;
-                }
-                let mut old = KernelSigaction::default();
-                let r = sys(libc::SYS_rt_sigaction, [sig, 0, &raw mut old as usize, 8, 0, 0]);
-                if r == 0 && old.handler > libc::SIG_IGN {
-                    sys(libc::SYS_rt_sigaction, [sig, dfl, 0, 8, 0, 0]);
-                }
+        // Every signal to its default, as systemd gives its services: a
+        // handler is code in the parent's memory that must not run here
+        // before execve, and ignored signals, such as SIGPIPE, which Rust
+        // ignores, or ones axed inherited ignored, would stay ignored.
+        for sig in 1..=64 {
+            if sig != libc::SIGKILL as usize && sig != libc::SIGSTOP as usize {
+                sys(libc::SYS_rt_sigaction, [sig, dfl, 0, 8, 0, 0]);
             }
         }
-        // Rust ignores SIGPIPE; std gives children the default back.
-        sys(libc::SYS_rt_sigaction, [libc::SIGPIPE as usize, dfl, 0, 8, 0, 0]);
         for (target, &fd) in ctx.stdio.iter().enumerate() {
             check(sys(libc::SYS_dup3, [fd as usize, target, 0, 0, 0, 0]), Step::Stdio)?;
         }
@@ -464,11 +456,11 @@ unsafe fn exec(ctx: &Ctx) -> Result<(), (Step, c_int)> {
             check(sys(libc::SYS_setuid, [uid as usize, 0, 0, 0, 0, 0]), Step::User)?;
         }
         check(sys(libc::SYS_chdir, [ctx.cwd as usize, 0, 0, 0, 0, 0]), Step::Cwd)?;
+        // A session of its own, so the child never shares axed's
+        // controlling terminal and stops reading from it.
+        check(sys(libc::SYS_setsid, [0; 6]), Step::Session)?;
         if ctx.pty {
-            check(sys(libc::SYS_setsid, [0; 6]), Step::Session)?;
             check(sys(libc::SYS_ioctl, [0, libc::TIOCSCTTY as usize, 0, 0, 0, 0]), Step::Session)?;
-        } else {
-            check(sys(libc::SYS_setpgid, [0; 6]), Step::Session)?;
         }
         let empty: u64 = 0;
         let r = sys(libc::SYS_rt_sigprocmask, [libc::SIG_SETMASK as usize, &raw const empty as usize, 0, 8, 0, 0]);
