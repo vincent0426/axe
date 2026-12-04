@@ -615,3 +615,62 @@ fn paths_with_a_nul_byte_are_invalid_arguments() {
     invalid(sb.root.mkdir("a\0b", 0o755, true));
     invalid(sb.root.transfer("missing", "a\0b", Transfer::Copy, false));
 }
+
+#[test]
+fn a_full_filesystem_fails_writes_cleanly_and_keeps_what_was_there() {
+    let tmp = tempfile::tempdir().unwrap();
+    let at = CString::new(tmp.path().as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: every argument is a NUL-terminated string that outlives the call.
+    let mounted =
+        unsafe { libc::mount(c"tmpfs".as_ptr(), at.as_ptr(), c"tmpfs".as_ptr(), 0, c"size=256k".as_ptr().cast()) };
+    if mounted != 0 {
+        eprintln!("skipping: mounting a tmpfs needs CAP_SYS_ADMIN ({})", std::io::Error::last_os_error());
+        return;
+    }
+    struct Unmount(CString);
+    impl Drop for Unmount {
+        fn drop(&mut self) {
+            // SAFETY: the path is a NUL-terminated string.
+            unsafe { libc::umount2(self.0.as_ptr(), libc::MNT_DETACH) };
+        }
+    }
+    let _unmount = Unmount(at);
+    let root = Root::new(tmp.path().join("root")).unwrap();
+    let put = |rel: &str, data: &[u8]| {
+        let mut w = root.create(rel, 0o644, WriteMode::Replace)?;
+        w.file().write_all(data).map_err(|e| Error::io("write", e))?;
+        w.commit()
+    };
+    let full = |r: Result<(), Error>| match r {
+        Err(Error::Io { source, .. }) => assert_eq!(source.raw_os_error(), Some(libc::ENOSPC), "{source}"),
+        r => panic!("expected no space left, got {r:?}"),
+    };
+    put("keep", b"original").unwrap();
+    put("src/data", &[7; 64 << 10]).unwrap();
+    let mut fill = root.append("fill", 0o644).unwrap();
+    while fill.write_all(&[0; 4096]).is_ok() {}
+    drop(fill);
+
+    full(put("keep", &[1; 64 << 10]));
+    full(put("new/file", &[1; 64 << 10]));
+    full(root.transfer("src", "copy", Transfer::Copy, false).map(drop));
+    let archive = tar_with(|b| {
+        b.append(&file_header("big", 64 << 10), &[1u8; 64 << 10][..]).unwrap();
+    });
+    full(root.extract_tar("out", 0o755, &archive[..], LIMITS));
+
+    let read = |rel: &str| std::fs::read(root.path().join(rel)).unwrap();
+    assert_eq!(read("keep"), b"original", "a failed replace keeps the file");
+    let mut left = Vec::new();
+    for dir in ["", "new", "out"] {
+        for e in std::fs::read_dir(root.path().join(dir)).unwrap() {
+            left.push(Path::new(dir).join(e.unwrap().file_name()).display().to_string());
+        }
+    }
+    left.sort();
+    assert_eq!(left, ["fill", "keep", "new", "out", "src"], "failed writes leave no partial or temporary files");
+
+    std::fs::remove_file(root.path().join("fill")).unwrap();
+    put("keep", b"after").unwrap();
+    assert_eq!(read("keep"), b"after", "writes work again once there is space");
+}
