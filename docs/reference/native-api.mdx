@@ -69,7 +69,7 @@ What to run.
 | `terminal` | Terminal | Run on a pseudo-terminal of `cols` by `rows` instead of pipes. A zero `cols` or `rows` keeps the kernel's default size. axed reports output as stdout and sets `TERM` to `xterm-256color` unless `env` or the daemon's environment sets it. |
 | `stdin` | bool | Keep stdin open for `WriteInput`. Without it stdin is `/dev/null`. Terminals always have input. |
 | `limits` | Limits | Resource limits. |
-| `user` | string | A name from `/etc/passwd`, a uid, or `uid:gid`. A uid not in `/etc/passwd` runs with gid equal to the uid. An unknown name fails with `NOT_FOUND`. A `uid:gid` form that is not two numbers, such as `a:b`, fails with `INVALID_ARGUMENT`. Empty runs as `--default-user`, or as the daemon's user without it. |
+| `user` | string | A name from `/etc/passwd`, a uid, or `uid:gid`. A user found in `/etc/passwd` gets its entry's home directory as `HOME` and its name as `USER` and `LOGNAME`, unless `env` sets them. A uid not in `/etc/passwd` runs with gid equal to the uid. An unknown name fails with `NOT_FOUND`. A `uid:gid` form that is not two numbers, such as `a:b`, fails with `INVALID_ARGUMENT`. Empty runs as `--default-user`, or as the daemon's user without it. |
 
 A program that does not exist fails with `NOT_FOUND`; one that cannot be executed fails with `PERMISSION_DENIED`.
 

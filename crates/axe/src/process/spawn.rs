@@ -17,7 +17,7 @@ use tokio::sync::{Mutex as AsyncMutex, watch};
 use super::clone::{self, Child, Step};
 use super::handle::{Process, Stdin, StdinState, kill_group, kill_process};
 use super::monitor::monitor;
-use super::{Command, Limits, ProcessId, Status, Stdio, WinSize, WorkDir};
+use super::{Account, Command, Limits, ProcessId, Status, Stdio, WinSize, WorkDir};
 use crate::error::{Error, IoContext, Result};
 use crate::output::{OutputLog, Reader};
 use crate::reaper::Reaper;
@@ -90,7 +90,7 @@ pub(crate) fn launch(
         cwd: &exec.cwd,
         stdio,
         pty: matches!(command.stdio, Stdio::Pty(_)),
-        user: command.user,
+        user: command.user.as_ref(),
         drop_groups: rustix::process::getuid().is_root(),
         rlimits: &rlimits,
         oom_score_adj: config.oom_score_adj.as_deref().map(str::as_bytes),
@@ -228,8 +228,10 @@ impl Exec {
         argv.push(std::ptr::null());
 
         let pty = matches!(command.stdio, Stdio::Pty(_));
+        let own_uid = rustix::process::getuid().as_raw();
+        let account = command.user.as_ref().filter(|u| u.uid != own_uid).and_then(|u| u.account.as_deref());
         let mut envp = Vec::new();
-        for entry in environment(&command.env, pty) {
+        for entry in environment(&command.env, account, pty) {
             let entry = cstring(entry)?;
             envp.push(entry.as_ptr());
             strings.push(entry);
@@ -252,14 +254,19 @@ fn cstring(bytes: impl Into<Vec<u8>>) -> Result<CString> {
     CString::new(bytes).map_err(|_| Error::InvalidArgument("the command contains a NUL byte".into()))
 }
 
-/// The embedding process's environment with `env` applied on top, later
-/// entries winning, and a `TERM` for a terminal that would have none.
-fn environment(env: &[(String, String)], pty: bool) -> Vec<Vec<u8>> {
+/// The embedding process's environment, then the `HOME`, `USER` and
+/// `LOGNAME` a login as `account` sets, then `env`, later entries winning,
+/// and a `TERM` for a terminal that would have none.
+fn environment(env: &[(String, String)], account: Option<&Account>, pty: bool) -> Vec<Vec<u8>> {
     let inherited = std::env::vars_os().map(|(k, v)| (k.into_vec(), v.into_vec()));
+    let login = account.into_iter().flat_map(|a| {
+        [("HOME", &a.home), ("USER", &a.name), ("LOGNAME", &a.name)]
+            .map(|(k, v)| (k.as_bytes().to_vec(), v.as_bytes().to_vec()))
+    });
     let given = env.iter().map(|(k, v)| (k.as_bytes().to_vec(), v.as_bytes().to_vec()));
     let mut out: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
     let mut at: HashMap<Vec<u8>, usize> = HashMap::new();
-    for (k, v) in inherited.chain(given) {
+    for (k, v) in inherited.chain(login).chain(given) {
         match at.get(&k) {
             Some(&i) => out[i].1 = v,
             None => {
@@ -405,7 +412,7 @@ mod tests {
     use super::clone::Mode;
     use super::*;
     use crate::cgroup::tests::test_cgroup;
-    use crate::process::{User, WorkDir};
+    use crate::process::{Account, User, WorkDir};
     use crate::reaper::ExitStatus;
 
     const MODES: [Mode; 4] = [Mode::Clone3, Mode::Clone3Procs, Mode::Clone, Mode::CloneNoPidfd];
@@ -437,7 +444,7 @@ mod tests {
             cwd: &exec.cwd,
             stdio: [dev_null().unwrap(), w.as_raw_fd(), w.as_raw_fd()],
             pty: false,
-            user: command.user,
+            user: command.user.as_ref(),
             drop_groups: rustix::process::getuid().is_root(),
             rlimits: &rlimits,
             oom_score_adj: None,
@@ -610,10 +617,35 @@ mod tests {
         }
         each_mode(|mode| {
             let mut c = command(&["sh", "-c", "id -u; id -G"], Path::new("/"));
-            c.user = Some(User { uid: 65534, gid: 65533 });
+            c.user = Some(User::ids(65534, 65533));
             let ran = run(mode, &c, None).unwrap();
             assert_eq!(ran.out, "65534\n65533\n", "{mode:?}");
         });
+    }
+
+    #[test]
+    fn a_user_with_an_account_gets_its_login_environment() {
+        let print = "echo ${HOME-unset} ${USER-unset} ${LOGNAME-unset}";
+        let var = |k| std::env::var(k).unwrap_or_else(|_| "unset".into());
+        let inherited = format!("{} {} {}\n", var("HOME"), var("USER"), var("LOGNAME"));
+        let account = Some(Arc::new(Account { name: "sandbox".into(), home: "/home/sandbox".into() }));
+        let run_as = |user: User, env: &[(&str, &str)]| {
+            let mut c = command(&["sh", "-c", print], Path::new("/"));
+            c.user = Some(user);
+            c.env = env.iter().map(|&(k, v)| (k.into(), v.into())).collect();
+            run(Mode::CloneNoPidfd, &c, None).unwrap().out
+        };
+        let (uid, gid) = (rustix::process::getuid().as_raw(), rustix::process::getgid().as_raw());
+        let own = User { uid, gid, account: account.clone() };
+        assert_eq!(run_as(own, &[]), inherited, "running as axed's own user changes nothing");
+        if !rustix::process::getuid().is_root() {
+            eprintln!("skipping the rest: needs root");
+            return;
+        }
+        let other = User { uid: 65534, gid: 65534, account };
+        assert_eq!(run_as(other.clone(), &[]), "/home/sandbox sandbox sandbox\n");
+        assert_eq!(run_as(other, &[("HOME", "/work")]), "/work sandbox sandbox\n", "the request's own wins");
+        assert_eq!(run_as(User::ids(65534, 65534), &[]), inherited, "no account, nothing to set");
     }
 
     /// Without a session of its own, a child shares axed's controlling
@@ -696,7 +728,7 @@ mod tests {
         setrlimit(Resource::Nofile, lowered).unwrap();
         let ran = each_mode_collect(|mode| {
             let mut c = command(&["sh", "-c", "ulimit -Hn"], Path::new("/"));
-            c.user = Some(User { uid: 65534, gid: 65534 });
+            c.user = Some(User::ids(65534, 65534));
             c.limits.open_files = Some(hard);
             run(mode, &c, None).map(|r| r.out)
         });
@@ -710,7 +742,7 @@ mod tests {
     fn a_large_environment_is_built_in_linear_time() {
         let env: Vec<_> = (0..100_000).map(|i| (format!("AXE_VAR_{i}"), "x".to_string())).collect();
         let started = std::time::Instant::now();
-        let built = environment(&env, false);
+        let built = environment(&env, None, false);
         assert!(started.elapsed() < Duration::from_secs(2), "took {:?}", started.elapsed());
         assert!(built.len() >= env.len());
     }

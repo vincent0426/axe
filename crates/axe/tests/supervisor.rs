@@ -401,7 +401,7 @@ async fn children_raise_their_own_oom_score() {
     assert_ne!(own.trim(), "500", "the embedding process keeps its own score");
     if rustix::process::getuid().is_root() {
         let mut cmd = sh("cat /proc/self/oom_score_adj");
-        cmd.user = Some(axe::User { uid: 65534, gid: 65534 });
+        cmd.user = Some(axe::User::ids(65534, 65534));
         let r = sup.capture(cmd, CaptureLimits::default()).await.unwrap();
         assert_eq!(&r.stdout.data[..], b"500\n", "set before the user changes");
     }

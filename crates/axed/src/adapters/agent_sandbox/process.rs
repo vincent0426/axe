@@ -177,7 +177,7 @@ fn command(daemon: &Daemon, config: Option<&pb::ProcessConfig>, timeout: Option<
     let mut cmd = Command::new(config.command.iter().cloned(), cwd);
     cmd.env = config.env_vars.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
     cmd.limits = daemon.child_limits(Limits { timeout, ..Limits::default() }).map_err(status)?;
-    cmd.user = daemon.default_user;
+    cmd.user = daemon.default_user.clone();
     // sandboxd leaves background jobs running once the command exits.
     cmd.leftovers = Leftovers::Leave;
     Ok(cmd)

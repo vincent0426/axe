@@ -156,7 +156,7 @@ As PID 1, axed must outlive the processes it supervises. These settings make mem
 </ParamField>
 
 <ParamField path="--default-user" type="name, uid or uid:gid">
-  User to run a process as when its request names none, on every protocol. `axed` resolves it at startup and refuses to start if it cannot. For deployments where axed runs as root, such as a microVM's PID 1, so commands run unprivileged unless a request asks otherwise.
+  User to run a process as when its request names none, on every protocol. `axed` resolves it at startup and refuses to start if it cannot. For deployments where axed runs as root, such as a microVM's PID 1, so commands run unprivileged unless a request asks otherwise. A user with an `/etc/passwd` entry also gets its `HOME`, `USER` and `LOGNAME`. See [Run processes as another user](/deploy/security#run-processes-as-another-user).
 </ParamField>
 
 Two more need no flag. When `axed` has `CAP_SYS_RESOURCE`, it lowers its own `oom_score_adj` to `-900`, unless something already set it lower. With cgroups and the memory controller, it sets `memory.min` to 16 MiB on its own leaf (`axed`), so reclaim takes the supervised trees' memory first; the kernel honors that only as far as the cgroups above protect memory too.

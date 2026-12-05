@@ -202,7 +202,7 @@ impl Daemon {
     /// request names none.
     pub async fn user(&self, spec: String) -> Result<Option<User>, tonic::Status> {
         if spec.is_empty() {
-            return Ok(self.default_user);
+            return Ok(self.default_user.clone());
         }
         exec::user(spec).await.map(Some)
     }

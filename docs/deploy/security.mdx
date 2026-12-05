@@ -82,6 +82,8 @@ axed --listen 'vsock://any:1024?auth=none' --default-user 1000:1000
 
 axed resolves the user at startup, against `/etc/passwd` for a name, and refuses to start if it cannot. It applies on every protocol, including the Agent Sandbox and Agent Substrate APIs, which have no user field. A request that names a user still gets that user: the default narrows what clients get by accident, not what they may ask for. Anyone who can reach the API can still ask for root.
 
+A user with an `/etc/passwd` entry starts as a login as that user would: `HOME` is the entry's home directory, and `USER` and `LOGNAME` are its name, unless the request's environment sets them. A `uid:gid`, like the one above, or a uid with no entry, has none of this, so give the name of a user the image defines to get it.
+
 ## Memory pressure
 
 As PID 1, axed's exit ends the sandbox, so it should be the last process the kernel's OOM killer picks. axed arranges that three ways:

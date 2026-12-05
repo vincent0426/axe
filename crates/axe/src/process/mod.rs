@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use crate::error::Error;
@@ -141,10 +142,28 @@ pub enum Leftovers {
     Leave,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// Who a process runs as, from [`User::resolve`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct User {
     pub uid: u32,
     pub gid: u32,
+    /// The `/etc/passwd` entry the user was resolved from: none for a uid
+    /// without one, or for `uid:gid`.
+    pub account: Option<Arc<Account>>,
+}
+
+impl User {
+    /// A bare uid and gid, with no account.
+    pub fn ids(uid: u32, gid: u32) -> Self {
+        User { uid, gid, account: None }
+    }
+}
+
+/// What a login as the user sets up besides its ids.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub struct Account {
+    pub name: String,
+    pub home: String,
 }
 
 impl Command {

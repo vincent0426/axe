@@ -44,7 +44,7 @@ pub(super) struct Child<'a> {
     /// Start a session with stdin as its controlling terminal, instead of
     /// a process group.
     pub pty: bool,
-    pub user: Option<super::User>,
+    pub user: Option<&'a super::User>,
     /// Drop supplementary groups along with the user, as std does as root.
     pub drop_groups: bool,
     /// `RLIMIT_*`, the soft limit and the hard limit.

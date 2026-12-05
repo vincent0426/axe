@@ -79,7 +79,7 @@ impl pb::process_service_server::ProcessService for ProcessService {
         cmd.stdio = Stdio::Pipes { stdin: req.stdin };
         let timeout = req.timeout.map(|d| exec::duration(d, "timeout")).transpose()?.filter(|d| !d.is_zero());
         cmd.limits = self.daemon.child_limits(Limits { timeout, ..Limits::default() }).map_err(status)?;
-        cmd.user = self.daemon.default_user;
+        cmd.user = self.daemon.default_user.clone();
         let (process, _) = self
             .daemon
             .supervisor

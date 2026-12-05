@@ -2,20 +2,22 @@
 
 use std::io::Read;
 use std::path::Path;
+use std::sync::Arc;
 
 use rustix::fs::{FileType, Mode, OFlags};
 use rustix::io::Errno;
 
 use crate::error::{Error, Result};
-use crate::process::User;
+use crate::process::{Account, User};
 
 /// Sandboxed code can rewrite `/etc/passwd`; a real one is far smaller.
-const MAX_PASSWD_BYTES: u64 = 1 << 20;
+const MAX_FILE_BYTES: u64 = 1 << 20;
 
 impl User {
     /// Resolves a name, a uid, or `uid:gid`. A name or uid is looked up in
-    /// `/etc/passwd`; a uid with no entry there gets a gid equal to the uid.
-    /// An unknown name fails with `NotFound`.
+    /// `/etc/passwd`, and an entry found there becomes the user's
+    /// [`Account`]; a uid with no entry gets a gid equal to the uid. An
+    /// unknown name fails with `NotFound`.
     ///
     /// This reads a file sandboxed code may control, refusing anything but
     /// a regular file of at most 1 MiB. It blocks, so async callers should
@@ -29,7 +31,7 @@ fn resolve_in(passwd: &Path, spec: &str) -> Result<User> {
     let numeric = |s: &str| s.parse::<u32>().ok();
     if let Some((u, g)) = spec.split_once(':') {
         return match (numeric(u), numeric(g)) {
-            (Some(uid), Some(gid)) => Ok(User { uid, gid }),
+            (Some(uid), Some(gid)) => Ok(User::ids(uid, gid)),
             _ => Err(Error::InvalidArgument(format!("user {spec:?} must be a name, uid, or uid:gid"))),
         };
     }
@@ -37,23 +39,28 @@ fn resolve_in(passwd: &Path, spec: &str) -> Result<User> {
         return Err(Error::InvalidArgument("user must be a name, uid, or uid:gid".into()));
     }
     let uid = numeric(spec);
-    let text = read_passwd(passwd)?;
+    let text = read_account_file(passwd)?;
     let entry = text
         .lines()
         .map(|l| l.split(':').collect::<Vec<_>>())
         .find(|f| f.len() >= 4 && (f[0] == spec || uid.is_some_and(|uid| numeric(f[2]) == Some(uid))));
     match (entry, uid) {
         (Some(f), _) => match (numeric(f[2]), numeric(f[3])) {
-            (Some(uid), Some(gid)) => Ok(User { uid, gid }),
+            (Some(uid), Some(gid)) => {
+                // As login does for an entry without a home directory.
+                let home = f.get(5).copied().filter(|h| !h.is_empty()).unwrap_or("/");
+                let account = Account { name: f[0].to_string(), home: home.to_string() };
+                Ok(User { uid, gid, account: Some(Arc::new(account)) })
+            }
             _ => Err(Error::FailedPrecondition(format!("malformed {} entry for {spec:?}", passwd.display()))),
         },
-        (None, Some(uid)) => Ok(User { uid, gid: uid }),
+        (None, Some(uid)) => Ok(User::ids(uid, uid)),
         (None, None) => Err(Error::NotFound(format!("no such user {spec:?}"))),
     }
 }
 
-/// The password file's contents; empty if there is none.
-fn read_passwd(path: &Path) -> Result<String> {
+/// An account database's contents; empty if there is none.
+fn read_account_file(path: &Path) -> Result<String> {
     let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let fd = match rustix::fs::open(path, flags, Mode::empty()) {
         Ok(fd) => fd,
@@ -66,11 +73,11 @@ fn read_passwd(path: &Path) -> Result<String> {
     }
     let mut bytes = Vec::new();
     std::fs::File::from(fd)
-        .take(MAX_PASSWD_BYTES + 1)
+        .take(MAX_FILE_BYTES + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| Error::io(format!("read {}", path.display()), e))?;
-    if bytes.len() as u64 > MAX_PASSWD_BYTES {
-        return Err(Error::FailedPrecondition(format!("{} is larger than {MAX_PASSWD_BYTES} bytes", path.display())));
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return Err(Error::FailedPrecondition(format!("{} is larger than {MAX_FILE_BYTES} bytes", path.display())));
     }
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
@@ -82,8 +89,8 @@ mod tests {
 
     use super::*;
 
-    const PASSWD: &str =
-        "root:x:0:0:root:/root:/bin/sh\nalice:x:1000:1001::/home/alice:/bin/sh\nbad:x:7:oops::/:/bin/sh\n";
+    const PASSWD: &str = "root:x:0:0:root:/root:/bin/sh\nalice:x:1000:1001::/home/alice:/bin/sh\nbad:x:7:oops::/:/bin/sh\n\
+                          nohome:x:1002:1002:::/bin/sh\n";
 
     fn passwd(content: &str) -> (tempfile::TempDir, std::path::PathBuf) {
         let tmp = tempfile::tempdir().unwrap();
@@ -92,18 +99,24 @@ mod tests {
         (tmp, path)
     }
 
+    fn account(name: &str, home: &str) -> Option<Arc<Account>> {
+        Some(Arc::new(Account { name: name.into(), home: home.into() }))
+    }
+
     #[test]
     fn resolves_names_uids_and_pairs() {
         let (_tmp, path) = passwd(PASSWD);
-        assert_eq!(resolve_in(&path, "alice").unwrap(), User { uid: 1000, gid: 1001 });
-        assert_eq!(resolve_in(&path, "1000").unwrap(), User { uid: 1000, gid: 1001 });
-        assert_eq!(resolve_in(&path, "4242").unwrap(), User { uid: 4242, gid: 4242 });
-        assert_eq!(resolve_in(&path, "5:6").unwrap(), User { uid: 5, gid: 6 });
+        let alice = User { uid: 1000, gid: 1001, account: account("alice", "/home/alice") };
+        assert_eq!(resolve_in(&path, "alice").unwrap(), alice);
+        assert_eq!(resolve_in(&path, "1000").unwrap(), alice);
+        assert_eq!(resolve_in(&path, "nohome").unwrap().account, account("nohome", "/"));
+        assert_eq!(resolve_in(&path, "4242").unwrap(), User::ids(4242, 4242));
+        assert_eq!(resolve_in(&path, "1000:1001").unwrap(), User::ids(1000, 1001));
         assert!(matches!(resolve_in(&path, "nobody-here"), Err(Error::NotFound(_))));
         assert!(matches!(resolve_in(&path, "a:b"), Err(Error::InvalidArgument(_))));
         assert!(matches!(resolve_in(&path, "bad"), Err(Error::FailedPrecondition(_))));
         let missing = path.with_file_name("missing");
-        assert_eq!(resolve_in(&missing, "7").unwrap(), User { uid: 7, gid: 7 });
+        assert_eq!(resolve_in(&missing, "7").unwrap(), User::ids(7, 7));
     }
 
     #[test]
@@ -124,7 +137,7 @@ mod tests {
         assert!(resolve_in(&link, "alice").is_err());
 
         let big = tmp.path().join("big");
-        std::fs::write(&big, vec![b'#'; MAX_PASSWD_BYTES as usize + 1]).unwrap();
+        std::fs::write(&big, vec![b'#'; MAX_FILE_BYTES as usize + 1]).unwrap();
         assert!(matches!(resolve_in(&big, "alice"), Err(Error::FailedPrecondition(_))));
     }
 }
