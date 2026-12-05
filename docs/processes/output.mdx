@@ -54,6 +54,8 @@ axectl attach build        # the same, but exits with the process's exit code
 
 `axectl logs` always exits 0 once it has printed the output, like `docker logs`. `axectl attach` exits with the process's exit code.
 
+A proxy between you and axed may cut a stream that stays quiet for about a minute, such as one following a long silent build. Set `heartbeat_interval` on `AttachRequest` or `RunRequest`, for example `"heartbeat_interval": "15s"`, and axed sends an empty `heartbeat` event whenever the stream has been quiet that long. Heartbeats carry no offset, so skip them when tracking where to resume. See [Heartbeats](/reference/native-api#heartbeats).
+
 ## Lossless and lossy readers
 
 Every reader is one of two kinds. You choose with `lossy` on `AttachRequest`.

@@ -148,6 +148,15 @@ A streamed event. Exactly one of:
 | `output` | Output | `offset`, `stream` (`OUTPUT_STREAM_STDOUT` or `OUTPUT_STREAM_STDERR`) and `data`. Chunks are at most `--stream-chunk-size` bytes. Do not depend on chunk boundaries. |
 | `gap` | Gap | Bytes in `[from_offset, to_offset)` were evicted before this reader saw them. |
 | `exited` | Process | The process after it exited, with `exit` and `usage`. The last event when present. |
+| `heartbeat` | Heartbeat | Empty. Sent only to a stream that set `heartbeat_interval`. See [Heartbeats](#heartbeats). |
+
+#### Heartbeats
+
+Proxies that terminate HTTP/2, such as Envoy and cloud load balancers, often cut a stream that carries no messages for about a minute. HTTP/2 PING frames do not help, because each hop answers them itself. A quiet process followed with `Run` or `Attach`, or a quiet `Watch`, is cut.
+
+Set `heartbeat_interval` on `RunRequest`, `AttachRequest` or `WatchRequest` to have axed send an empty `heartbeat` event whenever the stream has sent nothing else for that long. Every event sent restarts the interval. Unset or zero sends none. An interval under 1 second is raised to 1 second, and a negative one fails with `INVALID_ARGUMENT`. Pick one well under the proxy's idle timeout, such as 15 seconds.
+
+A heartbeat has no offset and is not part of the output log, so it never affects resuming from an offset. axed makes one only when the transport is ready for the next message, so a client that stops reading does not build up a queue of them.
 
 ### Start
 
@@ -179,6 +188,7 @@ Starts a process and streams its events in one call: `started`, then `output`, t
 | --- | --- | --- |
 | `start` | StartRequest | As for `Start`. |
 | `detach` | bool | Keep the process running if the stream ends before it exits. Without it, axed kills the process tree when the client cancels or disconnects. |
+| `heartbeat_interval` | Duration | Send a `heartbeat` after this long without another event. See [Heartbeats](#heartbeats). |
 
 axed keeps the process after exit like one from `Start`. A slow client holds the process back once retention is full.
 
@@ -225,6 +235,7 @@ Replays retained output from an offset and then follows the process. The first e
 | `from_offset` | optional uint64 | Replay from this offset. Unset replays everything retained. An offset past the end starts at the end. An offset before `output_start` produces a `gap` first. |
 | `lossy` | bool | Never slow the process; get `gap` events instead. By default a slow reader backpressures the process once retention is full. |
 | `no_follow` | bool | Stop after replaying what is retained. If the process has already exited, `exited` is still sent; if it is running, the stream ends without it. |
+| `heartbeat_interval` | Duration | Send a `heartbeat` after this long without another event. See [Heartbeats](#heartbeats). |
 
 A process allows at most 64 lossless readers at once, counting `Run` streams and lossless `Attach` streams. A lossless `Attach` beyond that fails with `RESOURCE_EXHAUSTED`; lossy readers are not limited.
 
@@ -478,6 +489,7 @@ Streams changes under a directory.
 | --- | --- | --- |
 | `path` | string | The directory. A missing path fails with `NOT_FOUND`, a non-directory with `INVALID_ARGUMENT`. |
 | `recursive` | bool | Include subdirectories. axed adds new subdirectories as they appear. |
+| `heartbeat_interval` | Duration | Send a `heartbeat` event after this long without another event. See [Heartbeats](#heartbeats). |
 
 `WatchEvent` is one of:
 
@@ -486,6 +498,7 @@ Streams changes under a directory.
 | `started` | | The first event, sent once the watch is armed. axed reports changes made after it. |
 | `change` | `kind`, `path` | `CHANGE_KIND_CREATE`, `WRITE`, `REMOVE`, `RENAME` or `CHMOD`. `path` is relative to the root. `RENAME` is reported on the old path; the new path arrives as `CREATE` when it lands inside the watched tree. |
 | `error` | `message`, `terminal` | A terminal error, such as the watched directory being removed, is the last event. Others, such as a kernel queue overflow after which you should rescan, leave the watch running. |
+| `heartbeat` | | Sent only when `heartbeat_interval` is set and the watch has been quiet that long. |
 
 axed gathers events in 50 ms batches and delivers them in order. It does not report temporary files from in-progress uploads, and a committed upload shows up as a `CREATE` of its path. The stream ends when the client cancels or the daemon shuts down.
 

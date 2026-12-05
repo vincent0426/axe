@@ -92,6 +92,8 @@ An error event's `terminal` field says whether it ends the watch:
 
 A watch also ends when the client disconnects or axed shuts down. If reading kernel events fails, the stream ends with an `INTERNAL` status.
 
+A proxy between you and axed may cut a watch that sees no changes for about a minute. Set `heartbeat_interval` on `WatchRequest`, for example `"heartbeat_interval": "15s"`, to get an empty `heartbeat` event whenever the watch has been quiet that long. See [Heartbeats](/reference/native-api#heartbeats).
+
 ## The shared watch limit
 
 axed allows at most 64 concurrent watches, shared by the native API and the Agent Sandbox API. A watch past the limit fails with `RESOURCE_EXHAUSTED`:

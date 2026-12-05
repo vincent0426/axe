@@ -38,7 +38,7 @@ A process either outlives the call that started it or dies with it. Pick the RPC
       localhost:9090 axe.v1.Processes/Exec
     ```
 
-    `Start` returns a `Process` once the process is running. `Run` streams `ProcessEvent`s: `started`, then `output` and `gap` events, then `exited`. Set `"detach": true` on `RunRequest` to keep the process running if the stream breaks. `Exec` returns `exit`, `stdout`, `stderr`, `*_truncated` and `elapsed`; `stdout_limit_bytes` and `stderr_limit_bytes` cap what it keeps of each stream, and 0 means the daemon limit of 256 MiB.
+    `Start` returns a `Process` once the process is running. `Run` streams `ProcessEvent`s: `started`, then `output` and `gap` events, then `exited`. Set `"detach": true` on `RunRequest` to keep the process running if the stream breaks, and `heartbeat_interval` to keep a quiet stream alive behind a proxy (see [Heartbeats](/reference/native-api#heartbeats)). `Exec` returns `exit`, `stdout`, `stderr`, `*_truncated` and `elapsed`; `stdout_limit_bytes` and `stderr_limit_bytes` cap what it keeps of each stream, and 0 means the daemon limit of 256 MiB.
   </Tab>
 </Tabs>
 
