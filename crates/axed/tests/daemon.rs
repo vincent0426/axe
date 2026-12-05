@@ -725,6 +725,78 @@ async fn streamed_writes_without_a_valid_commit_fail_and_only_appends_keep_bytes
 }
 
 #[tokio::test]
+async fn directory_archives_stream_whole_or_end_in_an_error() {
+    let d = start(&[]).await;
+    let files = FilesClient::new(d.channel.clone());
+    let ws = d.root.path().join("ws");
+    let big: Vec<u8> = (0..600_000u32).map(|i| i as u8).collect();
+    std::fs::create_dir_all(ws.join("tree/sub")).unwrap();
+    std::fs::write(ws.join("tree/sub/big"), &big).unwrap();
+    let download = || {
+        let mut files = files.clone();
+        async move {
+            let mut stream =
+                files.read_archive(pb::ReadArchiveRequest { path: "tree".into() }).await.unwrap().into_inner();
+            let mut bytes = Vec::new();
+            loop {
+                match stream.next().await {
+                    Some(Ok(c)) => bytes.extend_from_slice(&c.data),
+                    Some(Err(e)) => return (bytes, Err(e)),
+                    None => return (bytes, Ok(())),
+                }
+            }
+        }
+    };
+
+    let (archive, end) = download().await;
+    end.unwrap();
+    let mut entries = Vec::new();
+    for e in tar::Archive::new(&archive[..]).entries().unwrap() {
+        let mut e = e.unwrap();
+        let mut data = Vec::new();
+        std::io::Read::read_to_end(&mut e, &mut data).unwrap();
+        entries.push((e.path().unwrap().to_string_lossy().into_owned(), data));
+    }
+    assert_eq!(entries, [("sub".to_string(), Vec::new()), ("sub/big".to_string(), big)]);
+
+    let deep = format!("tree/{}", vec!["z".repeat(250); 17].join("/"));
+    files.clone().make_dir(pb::MakeDirRequest { path: deep, mode: 0, parents: true }).await.unwrap();
+    let (partial, end) = download().await;
+    assert!(!partial.is_empty(), "entries before the failure were sent");
+    let err = end.unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument, "{err:?}");
+}
+
+/// More stalled downloads than axed has blocking threads must not hold up
+/// other file operations.
+#[tokio::test]
+async fn stalled_archive_downloads_hold_no_threads() {
+    let d = start(&[]).await;
+    let ws = d.root.path().join("ws");
+    std::fs::create_dir_all(ws.join("tree")).unwrap();
+    std::fs::write(ws.join("tree/big"), vec![7u8; 8 << 20]).unwrap();
+    // A connection of its own for each call: unread data on a shared one
+    // would use up its flow-control window and stall every call on it.
+    let connect =
+        || async { Endpoint::from_shared(format!("http://{}", d.grpc_addr)).unwrap().connect().await.unwrap() };
+    let stalled = async {
+        let mut streams = Vec::new();
+        for _ in 0..80 {
+            let mut files = FilesClient::new(connect().await);
+            let mut s = files.read_archive(pb::ReadArchiveRequest { path: "tree".into() }).await.unwrap().into_inner();
+            s.next().await.unwrap().unwrap();
+            streams.push(s);
+        }
+        let info = FilesClient::new(connect().await).stat(pb::StatRequest { path: "tree/big".into() }).await;
+        (streams, info.unwrap().into_inner())
+    };
+    let (_streams, info) = tokio::time::timeout(Duration::from_secs(20), stalled)
+        .await
+        .expect("stalled downloads held up file operations");
+    assert_eq!(info.size, 8 << 20);
+}
+
+#[tokio::test]
 async fn each_listener_applies_its_own_auth() {
     let token = tempfile::NamedTempFile::new().unwrap();
     std::fs::write(token.path(), "s3cret").unwrap();

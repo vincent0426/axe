@@ -101,6 +101,40 @@ pub fn read_at(file: Arc<File>, start: u64, len: u64, chunk: usize) -> impl Stre
     })
 }
 
+/// The bytes of `reader` in chunks of `chunk` bytes, the last one shorter.
+/// Each chunk is read on the blocking pool once the transport has taken the
+/// one before, so a client that stops reading holds no thread. An error
+/// ends the stream, keeping the category of an [`axe::Error`] the reader
+/// carries as its inner error.
+pub fn read_chunks<R: io::Read + Send + 'static>(
+    reader: R,
+    chunk: usize,
+) -> impl Stream<Item = axe::Result<Bytes>> + Send {
+    futures::stream::try_unfold(Some(reader), move |reader| async move {
+        let Some(mut reader) = reader else { return Ok(None) };
+        let (reader, buf) = off_runtime("read", move || {
+            let mut buf = BytesMut::zeroed(chunk);
+            let mut n = 0;
+            while n < chunk {
+                match reader.read(&mut buf[n..]) {
+                    Ok(0) => break,
+                    Ok(got) => n += got,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(e) => return Err(e.downcast::<axe::Error>().unwrap_or_else(|e| axe::Error::io("read", e))),
+                }
+            }
+            buf.truncate(n);
+            Ok((reader, buf))
+        })
+        .await?;
+        if buf.is_empty() {
+            return Ok(None);
+        }
+        let more = (buf.len() == chunk).then_some(reader);
+        Ok(Some((buf.freeze(), more)))
+    })
+}
+
 /// The most a streamed write gathers into one write.
 const GATHER: usize = 1 << 20;
 

@@ -395,6 +395,12 @@ service Files {
   // writes in place: bytes appended before the stream ended stay in the file.
   rpc Write(stream WriteChunk) returns (FileInfo);
 
+  // ReadArchive streams the contents of a directory as a tar archive. The
+  // archive is complete only if the stream ends with OK: a failure after
+  // bytes were sent ends the stream with an error status, and the bytes
+  // received are not a complete archive.
+  rpc ReadArchive(ReadArchiveRequest) returns (stream ArchiveChunk);
+
   // Watch streams changes under a directory. The first event is Started,
   // sent once the watch is armed.
   rpc Watch(WatchRequest) returns (stream WatchEvent);
@@ -492,6 +498,15 @@ message WriteChunk {
     bytes data = 2;
     WriteCommit commit = 3;
   }
+}
+
+message ReadArchiveRequest {
+  // A directory; the archive holds its contents, with paths relative to it.
+  string path = 1;
+}
+
+message ArchiveChunk {
+  bytes data = 1;
 }
 
 message WatchRequest {

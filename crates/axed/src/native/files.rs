@@ -87,6 +87,7 @@ fn until_commit(chunks: Streaming<pb::WriteChunk>, in_place: bool) -> impl Strea
 impl pb::files_server::Files for Files {
     type ListStream = EventStream<pb::FileInfo>;
     type ReadStream = EventStream<pb::FileChunk>;
+    type ReadArchiveStream = EventStream<pb::ArchiveChunk>;
     type WatchStream = EventStream<pb::WatchEvent>;
 
     async fn stat(&self, req: Request<pb::StatRequest>) -> Result<Response<pb::FileInfo>, Status> {
@@ -187,6 +188,16 @@ impl pb::files_server::Files for Files {
         sink.finish().await.map_err(status)?;
         let path = header.path;
         Ok(Response::new(info(blocking(&self.daemon.root, move |r| r.stat(&path)).await.map_err(status)?)))
+    }
+
+    async fn read_archive(
+        &self,
+        req: Request<pb::ReadArchiveRequest>,
+    ) -> Result<Response<Self::ReadArchiveStream>, Status> {
+        let path = req.into_inner().path;
+        let archive = blocking(&self.daemon.root, move |r| r.archive_tar(&path)).await.map_err(status)?;
+        let chunks = fileio::read_chunks(archive, CHUNK);
+        Ok(Response::new(Box::pin(chunks.map(|r| r.map(|data| pb::ArchiveChunk { data }).map_err(status)))))
     }
 
     async fn watch(&self, req: Request<pb::WatchRequest>) -> Result<Response<Self::WatchStream>, Status> {
