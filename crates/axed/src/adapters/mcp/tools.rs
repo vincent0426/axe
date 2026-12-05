@@ -43,7 +43,7 @@ pub fn list() -> Value {
         {
             "name": "run",
             "title": "Run a command",
-            "description": "Runs a shell command (/bin/sh -c) in the sandbox and waits up to wait_seconds for it to \
+            "description": "Runs a shell command (bash -c, or /bin/sh -c without bash) in the sandbox and waits up to wait_seconds for it to \
                 exit, returning its exit status and combined stdout and stderr. A command still running then keeps \
                 running in the background: continue with read_output from next_offset, send it input with \
                 send_input if keep_input_open was set, or stop it with kill.",
@@ -289,7 +289,7 @@ async fn run(daemon: &Daemon, args: Value) -> Outcome {
                 .ok_or_else(|| Failure("timeout_seconds must be a positive number".into()))?,
         ),
     };
-    let mut cmd = Command::new(vec!["/bin/sh".into(), "-c".into(), a.command], exec::cwd(&daemon.root, &a.cwd)?);
+    let mut cmd = Command::new(vec![shell().into(), "-c".into(), a.command], exec::cwd(&daemon.root, &a.cwd)?);
     cmd.env = a.env.into_iter().collect();
     cmd.limits = daemon.child_limits(Limits { timeout, ..Limits::default() })?;
     cmd.user = daemon.user(String::new()).await?;
@@ -316,6 +316,15 @@ async fn run(daemon: &Daemon, args: Value) -> Outcome {
     }
     let read = collect(&process, Some(0), wait, max).await?;
     describe(&process, read)
+}
+
+/// bash where the image has it, since models write bash; checked on each
+/// call because a command can install it.
+fn shell() -> &'static str {
+    match rustix::fs::access("/bin/bash", rustix::fs::Access::EXEC_OK) {
+        Ok(()) => "/bin/bash",
+        Err(_) => "/bin/sh",
+    }
 }
 
 #[derive(Deserialize)]

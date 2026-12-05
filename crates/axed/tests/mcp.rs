@@ -279,6 +279,9 @@ fn run_returns_the_exit_and_output_of_a_command_that_finishes() {
         "structured content carries the output"
     );
 
+    let (_, text) = d.ok("run", json!({ "command": "[[ -n $BASH_VERSION ]] && echo bash" }));
+    assert!(text.starts_with("bash\n"), "commands run in bash: {text}");
+
     let (s, _) = d.ok("run", json!({ "command": "cat", "input": "fed in" }));
     assert_eq!(d.data("read_output", json!({ "process": s["id"] })).1, "fed in");
 
