@@ -298,7 +298,11 @@ async fn run(args: Args, original_open_files: Option<u64>) -> Result<Instant, Bo
         .transpose()?;
     protect_self();
 
-    let root = Arc::new(Root::new(&args.root_dir).map_err(|e| format!("root dir {}: {e}", args.root_dir.display()))?);
+    let root = Root::new(&args.root_dir).map_err(|e| format!("root dir {}: {e}", args.root_dir.display()))?;
+    let root = Arc::new(match &default_user {
+        Some(user) => root.owned_by(user),
+        None => root,
+    });
     let lenient_root = Arc::new(root.lenient().map_err(|e| format!("root dir {}: {e}", args.root_dir.display()))?);
     let agent_sandbox_settings = args.sandboxd.settings(lenient_root)?;
     let cgroups = match args.cgroups {

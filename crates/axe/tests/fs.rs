@@ -674,3 +674,102 @@ fn a_full_filesystem_fails_writes_cleanly_and_keeps_what_was_there() {
     put("keep", b"after").unwrap();
     assert_eq!(read("keep"), b"after", "writes work again once there is space");
 }
+
+fn owner(path: &Path) -> (u32, u32) {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::symlink_metadata(path).unwrap();
+    (m.uid(), m.gid())
+}
+
+#[test]
+fn an_owned_root_gives_what_it_creates_to_its_owner() {
+    if !rustix::process::geteuid().is_root() {
+        eprintln!("skipping: needs root");
+        return;
+    }
+    let sb = Sandbox::new();
+    let root = Root::new(sb.root.path()).unwrap().owned_by(&axe::User::ids(65534, 65533));
+    std::fs::write(sb.host("kept"), "x").unwrap();
+    std::fs::write(sb.host("replaced"), "x").unwrap();
+    std::fs::create_dir(sb.host("existing")).unwrap();
+    for path in ["a/b/new", "replaced"] {
+        let mut w = root.create(path, 0o644, WriteMode::Replace).unwrap();
+        w.file().write_all(b"x").unwrap();
+        w.commit().unwrap();
+    }
+    symlink("new", sb.host("a/b/link")).unwrap();
+    root.append("appended", 0o644).unwrap();
+    root.open_write("kept", 0o644).unwrap();
+    root.mkdir("existing", 0o755, false).unwrap();
+    root.mkdir("made/deep", 0o755, true).unwrap();
+    root.transfer("a", "copy", Transfer::Copy, false).unwrap();
+    root.lenient().unwrap().create("/lenient", 0o644, WriteMode::CreateOnly).unwrap().commit().unwrap();
+    let archive = tar_with(|b| {
+        let mut h = tar::Header::new_gnu();
+        h.set_entry_type(tar::EntryType::Directory);
+        h.set_mode(0o755);
+        h.set_size(0);
+        b.append_data(&mut h, "d", &[][..]).unwrap();
+        b.append(&file_header("d/f", 1), &b"x"[..]).unwrap();
+        b.append(&file_header("implied/f", 1), &b"x"[..]).unwrap();
+        let mut h = tar::Header::new_gnu();
+        h.set_entry_type(tar::EntryType::Symlink);
+        h.set_mode(0o777);
+        h.set_size(0);
+        b.append_link(&mut h, "d/l", "f").unwrap();
+    });
+    root.extract_tar("tar", 0o755, &archive[..], LIMITS).unwrap();
+
+    let created = [
+        "a",
+        "a/b",
+        "a/b/new",
+        "replaced",
+        "appended",
+        "made",
+        "made/deep",
+        "copy",
+        "copy/b",
+        "copy/b/new",
+        "copy/b/link",
+        "lenient",
+        "tar",
+        "tar/d",
+        "tar/d/f",
+        "tar/d/l",
+        "tar/implied",
+        "tar/implied/f",
+    ];
+    for path in created {
+        assert_eq!(owner(&sb.host(path)), (65534, 65533), "{path}");
+    }
+    for path in ["kept", "existing", "a/b/link"] {
+        assert_eq!(owner(&sb.host(path)), (0, 0), "{path} was not created by the root");
+    }
+}
+
+#[test]
+fn an_owned_root_still_writes_without_cap_chown() {
+    if !rustix::process::geteuid().is_root() {
+        eprintln!("skipping: needs root");
+        return;
+    }
+    let sb = Sandbox::new();
+    let root = Root::new(sb.root.path()).unwrap().owned_by(&axe::User::ids(65534, 65533));
+    // Capabilities belong to a thread, so only this one loses CAP_CHOWN.
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            use rustix::thread::{CapabilitySet, capabilities, set_capabilities};
+            let mut caps = capabilities(None).unwrap();
+            caps.effective.remove(CapabilitySet::CHOWN);
+            set_capabilities(None, caps).unwrap();
+            let mut w = root.create("f", 0o644, WriteMode::Replace).unwrap();
+            w.file().write_all(b"data").unwrap();
+            w.commit().unwrap();
+            root.mkdir("d", 0o755, false).unwrap();
+        });
+    });
+    assert_eq!(sb.read("f"), b"data");
+    assert_eq!(owner(&sb.host("f")), (0, 0));
+    assert_eq!(owner(&sb.host("d")), (0, 0));
+}

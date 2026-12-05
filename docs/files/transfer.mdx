@@ -54,6 +54,10 @@ The mode is applied exactly, ignoring the umask, except that setuid and setgid a
 | Field | `WriteHeader.mode`, permission bits as a number (420 is 0644) | `?mode=0644`, exactly four octal digits starting with 0 |
 | Default | 0644 | 0644 (0755 for directories and extraction) |
 
+### Ownership
+
+What axed creates through the file APIs belongs to axed's user: uploads, appends that create a file, new directories and missing parents, copies, and extracted archives. With `--default-user`, it belongs to that user instead, so the processes axed starts can change it. A replaced file is a new file, so it gets the default user too, as it gets the mode the request passes. Appending to an existing file, writing into it at an offset, naming a directory that exists, and moving an entry within one filesystem keep the owner it has. Giving files away takes `CAP_CHOWN`; without it, they stay axed's and the write still succeeds.
+
 ### Write modes
 
 | Mode | Native `write_mode` | REST | Behavior |

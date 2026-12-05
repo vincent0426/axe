@@ -1768,6 +1768,24 @@ async fn a_default_user_runs_requests_that_name_none() {
     assert_eq!(procs.exec(exec("0")).await.unwrap().into_inner().stdout, &b"0\n"[..], "a request's own user wins");
 }
 
+#[tokio::test]
+async fn the_default_user_can_change_files_written_through_the_api() {
+    if !rustix::process::getuid().is_root() {
+        eprintln!("skipping: needs root");
+        return;
+    }
+    let d = start(&["--default-user", "65534:65534"]).await;
+    let commit = pb::WriteChunk { chunk: Some(pb::write_chunk::Chunk::Commit(pb::WriteCommit { size: None })) };
+    let chunks = vec![header("shared/f"), data(b"from the api\n"), commit];
+    FilesClient::new(d.channel.clone()).write(futures::stream::iter(chunks)).await.unwrap();
+    let exec = pb::ExecRequest {
+        spec: Some(spec("echo more >> shared/f && touch shared/new && cat shared/f")),
+        ..Default::default()
+    };
+    let r = ProcessesClient::new(d.channel.clone()).exec(exec).await.unwrap().into_inner();
+    assert_eq!(r.stdout, &b"from the api\nmore\n"[..], "{}", String::from_utf8_lossy(&r.stderr));
+}
+
 #[test]
 fn an_unknown_default_user_fails_startup() {
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_axed"))

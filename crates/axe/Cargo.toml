@@ -23,6 +23,7 @@ tracing.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
+rustix = { workspace = true, features = ["thread"] }
 tempfile = "3"
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 

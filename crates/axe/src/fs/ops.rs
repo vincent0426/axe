@@ -11,8 +11,8 @@ use rustix::fs::{AtFlags, FileType, Mode, OFlags, RenameFlags};
 use rustix::io::Errno;
 
 use super::{
-    Entry, Final, Kind, MAX_DIR_ENTRIES, Opened, Root, TEMP_PREFIX, Walk, WriteMode, chmod_path_fd, display_name,
-    entry, errno, not_found, open_dir, open_subdir, read_dir_names_upto, safe_mode, stat_located,
+    Entry, Final, Kind, MAX_DIR_ENTRIES, Opened, Owner, Root, TEMP_PREFIX, Walk, WriteMode, chmod_path_fd,
+    display_name, entry, errno, not_found, open_dir, open_subdir, read_dir_names_upto, safe_mode, stat_located,
 };
 use crate::error::{Error, Result};
 use crate::process::WorkDir;
@@ -97,7 +97,7 @@ impl Root {
             }
             Err(e) => return Err(errno("create file", e)),
         };
-        PendingWrite { dir, name, temp: Some(file), write_mode }.chmod(mode)
+        PendingWrite { dir, name, temp: Some(file), write_mode }.prepare(mode, self.owner)
     }
 
     /// Opens a regular file for appending, creating it with `mode` if absent.
@@ -116,6 +116,7 @@ impl Root {
         let flags = OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK | extra;
         let fd = match rustix::fs::openat(&dir, &name, flags | OFlags::CREATE | OFlags::EXCL, safe_mode(mode)) {
             Ok(fd) => {
+                self.owner.apply(&fd)?;
                 rustix::fs::fchmod(&fd, safe_mode(mode)).map_err(|e| errno("chmod", e))?;
                 fd
             }
@@ -171,6 +172,7 @@ impl Root {
                     Mode::empty(),
                 )
                 .map_err(|e| errno("open directory", e))?;
+                self.owner.apply(&fd)?;
                 chmod_path_fd(&fd, mode)
             }
             Err(Errno::EXIST) => match rustix::fs::statat(&loc.dir, &name, AtFlags::empty()) {
@@ -238,14 +240,15 @@ pub struct PendingWrite {
 }
 
 impl PendingWrite {
-    pub(super) fn start(dir: OwnedFd, name: OsString, mode: u32, write_mode: WriteMode) -> Result<Self> {
+    pub(super) fn start(dir: OwnedFd, name: OsString, mode: u32, write_mode: WriteMode, owner: Owner) -> Result<Self> {
         let (temp_name, fd) = create_named_temp(&dir)?;
         let temp = Temp::Named(File::from(fd), temp_name);
-        PendingWrite { dir, name, temp: Some(temp), write_mode }.chmod(mode)
+        PendingWrite { dir, name, temp: Some(temp), write_mode }.prepare(mode, owner)
     }
 
     /// Consumes `self` on failure so that `Drop` removes a named temp.
-    fn chmod(mut self, mode: u32) -> Result<Self> {
+    fn prepare(mut self, mode: u32, owner: Owner) -> Result<Self> {
+        owner.apply(self.file())?;
         rustix::fs::fchmod(self.file(), safe_mode(mode)).map_err(|e| errno("chmod", e))?;
         Ok(self)
     }

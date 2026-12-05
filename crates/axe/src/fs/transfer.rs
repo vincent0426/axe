@@ -10,7 +10,7 @@ use rustix::fs::{AtFlags, FileType, Mode, OFlags};
 use rustix::io::Errno;
 
 use super::{
-    Final, PendingWrite, Root, Transfer, Walk, WriteMode, ancestry, dir_identity, errno, not_found, open_dir,
+    Final, Owner, PendingWrite, Root, Transfer, Walk, WriteMode, ancestry, dir_identity, errno, not_found, open_dir,
     open_subdir, read_dir_names, remove_tree, rename_into_place, reopen_parent, safe_mode, stat_located, temp_name,
 };
 use crate::error::{Error, Result};
@@ -71,7 +71,7 @@ impl Root {
             Transfer::Move => match rustix::fs::renameat(&from.dir, from_name, &to.dir, to_name) {
                 Ok(()) => Ok(()),
                 Err(Errno::XDEV) => {
-                    copy_entry(&from.dir, from_name, &to.dir, to_name)?;
+                    copy_entry(&from.dir, from_name, &to.dir, to_name, self.owner)?;
                     match FileType::from_raw_mode(src_st.st_mode) {
                         FileType::Directory => remove_tree(&from.dir, from_name),
                         _ => rustix::fs::unlinkat(&from.dir, from_name, AtFlags::empty())
@@ -80,7 +80,7 @@ impl Root {
                 }
                 Err(e) => Err(errno("rename", e)),
             },
-            Transfer::Copy => copy_entry(&from.dir, from_name, &to.dir, to_name),
+            Transfer::Copy => copy_entry(&from.dir, from_name, &to.dir, to_name, self.owner),
         }
     }
 
@@ -112,14 +112,16 @@ impl Root {
     }
 }
 
-fn copy_entry(from: &OwnedFd, from_name: &OsStr, to: &OwnedFd, to_name: &OsStr) -> Result<()> {
+fn copy_entry(from: &OwnedFd, from_name: &OsStr, to: &OwnedFd, to_name: &OsStr, owner: Owner) -> Result<()> {
     let st = rustix::fs::statat(from, from_name, AtFlags::SYMLINK_NOFOLLOW).map_err(|e| errno("stat", e))?;
     if FileType::from_raw_mode(st.st_mode) != FileType::Directory {
-        return copy_leaf(from, from_name, &st, to, to_name);
+        return copy_leaf(from, from_name, &st, to, to_name, owner);
     }
     let temp = temp_name();
     rustix::fs::mkdirat(to, &temp, Mode::from_raw_mode(0o700)).map_err(|e| errno("mkdir", e))?;
-    let result = copy_tree(from, from_name, to, &temp, st.st_mode)
+    let result = owner
+        .apply_at(to, &temp, FileType::Directory)
+        .and_then(|()| copy_tree(from, from_name, to, &temp, st.st_mode, owner))
         .and_then(|()| rustix::fs::renameat(to, &temp, to, to_name).map_err(|e| errno("rename", e)));
     if result.is_err() {
         let _ = remove_tree(to, &temp);
@@ -129,7 +131,7 @@ fn copy_entry(from: &OwnedFd, from_name: &OsStr, to: &OwnedFd, to_name: &OsStr) 
 
 /// Copies directory `from/from_name` into the empty directory
 /// `to/to_name`, then gives that `perm`.
-fn copy_tree(from: &OwnedFd, from_name: &OsStr, to: &OwnedFd, to_name: &OsStr, perm: u32) -> Result<()> {
+fn copy_tree(from: &OwnedFd, from_name: &OsStr, to: &OwnedFd, to_name: &OsStr, perm: u32, owner: Owner) -> Result<()> {
     /// The destination directory mirroring a source level, and the
     /// permissions it gets once filled.
     struct Mirror {
@@ -155,12 +157,13 @@ fn copy_tree(from: &OwnedFd, from_name: &OsStr, to: &OwnedFd, to_name: &OsStr, p
         let src = walk.dir();
         let st = rustix::fs::statat(src, &name, AtFlags::SYMLINK_NOFOLLOW).map_err(|e| errno("stat", e))?;
         if FileType::from_raw_mode(st.st_mode) != FileType::Directory {
-            copy_leaf(src, &name, &st, &dst, &name)?;
+            copy_leaf(src, &name, &st, &dst, &name, owner)?;
             continue;
         }
         rustix::fs::mkdirat(&dst, &name, Mode::from_raw_mode(0o700)).map_err(|e| errno("mkdir", e))?;
         let child_src = open_subdir(src, &name).map_err(|e| errno("open source", e))?;
         let child_dst = open_subdir(&dst, &name).map_err(|e| errno("open destination", e))?;
+        owner.apply(&child_dst)?;
         let names = read_dir_names(&child_src)?;
         walk.descend(child_src, names, Mirror { dst: dir_identity(&child_dst)?, perm: st.st_mode })?;
         dst = child_dst;
@@ -168,7 +171,14 @@ fn copy_tree(from: &OwnedFd, from_name: &OsStr, to: &OwnedFd, to_name: &OsStr, p
 }
 
 /// Copies a non-directory whose `lstat` is `st`.
-fn copy_leaf(from: &OwnedFd, from_name: &OsStr, st: &rustix::fs::Stat, to: &OwnedFd, to_name: &OsStr) -> Result<()> {
+fn copy_leaf(
+    from: &OwnedFd,
+    from_name: &OsStr,
+    st: &rustix::fs::Stat,
+    to: &OwnedFd,
+    to_name: &OsStr,
+    owner: Owner,
+) -> Result<()> {
     match FileType::from_raw_mode(st.st_mode) {
         FileType::RegularFile => {
             // Non-blocking and rechecked: the entry may have been swapped for a FIFO since the stat.
@@ -184,7 +194,7 @@ fn copy_leaf(from: &OwnedFd, from_name: &OsStr, st: &rustix::fs::Stat, to: &Owne
                 return Err(Error::InvalidArgument("unsupported file type".into()));
             }
             let to_dup = to.try_clone().map_err(|e| Error::io("dup", e))?;
-            let mut w = PendingWrite::start(to_dup, to_name.to_os_string(), st.st_mode, WriteMode::Replace)?;
+            let mut w = PendingWrite::start(to_dup, to_name.to_os_string(), st.st_mode, WriteMode::Replace, owner)?;
             io::copy(&mut File::from(src), w.file()).map_err(|e| Error::io("copy", e))?;
             w.commit()
         }
@@ -192,6 +202,10 @@ fn copy_leaf(from: &OwnedFd, from_name: &OsStr, st: &rustix::fs::Stat, to: &Owne
             let target = rustix::fs::readlinkat(from, from_name, Vec::new()).map_err(|e| errno("readlink", e))?;
             let temp = temp_name();
             rustix::fs::symlinkat(target.as_c_str(), to, &temp).map_err(|e| errno("symlink", e))?;
+            if let Err(e) = owner.apply_at(to, &temp, FileType::Symlink) {
+                let _ = rustix::fs::unlinkat(to, &temp, AtFlags::empty());
+                return Err(e);
+            }
             rename_into_place(to, &temp, to_name)
         }
         _ => Err(Error::InvalidArgument("unsupported file type".into())),

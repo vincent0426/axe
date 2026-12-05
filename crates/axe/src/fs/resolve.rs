@@ -9,8 +9,11 @@ use std::path::{Component, Path, PathBuf};
 use rustix::fs::{AtFlags, FileType, Mode, OFlags};
 use rustix::io::Errno;
 
-use super::{MAX_PATH_DEPTH, MAX_SYMLINKS, Root, dir_identity, errno, escape, not_found, reopen_parent, too_deep};
+use super::{
+    MAX_PATH_DEPTH, MAX_SYMLINKS, Owner, Root, dir_identity, errno, escape, not_found, reopen_parent, too_deep,
+};
 use crate::error::{Error, Result};
+use crate::process::User;
 
 /// A resolved location: `name` inside `dir`, or `dir` itself.
 #[derive(Debug)]
@@ -38,7 +41,21 @@ impl Root {
         let fd = rustix::fs::open(&path, OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())
             .map_err(|e| errno("open root", e))?;
         let id = dir_identity(&fd)?;
-        Ok(Root { fd, id, path, lexical: clean(&lexical), lenient: false })
+        Ok(Root { fd, id, path, lexical: clean(&lexical), lenient: false, owner: Owner::default() })
+    }
+
+    /// The same root, giving every file, directory and symlink it creates
+    /// to `user`, so processes running as that user can change them.
+    ///
+    /// A replaced file is a new file: it gets this owner, as it gets the
+    /// mode its writer passes. A file written in place, a directory that
+    /// already exists, and an entry moved within one filesystem keep the
+    /// owner they have. Without `CAP_CHOWN`, what the root creates stays
+    /// this process's, and the write still succeeds.
+    pub fn owned_by(self, user: &User) -> Root {
+        let own = (rustix::process::geteuid().as_raw(), rustix::process::getegid().as_raw());
+        let owner = Some((user.uid, user.gid)).filter(|&ids| ids != own);
+        Root { owner: Owner(owner), ..self }
     }
 
     /// The same directory, taking an absolute path outside the root as
@@ -51,6 +68,7 @@ impl Root {
             path: self.path.clone(),
             lexical: self.lexical.clone(),
             lenient: true,
+            owner: self.owner,
         })
     }
 
@@ -155,7 +173,8 @@ impl Root {
                         return Err(too_deep());
                     }
                     match rustix::fs::mkdirat(top, &name, Mode::from_raw_mode(0o755)) {
-                        Ok(()) | Err(Errno::EXIST) => {}
+                        Ok(()) => self.owner.apply_at(top, &name, FileType::Directory)?,
+                        Err(Errno::EXIST) => {}
                         Err(e) => return Err(errno("create parent directory", e)),
                     }
                     queue.push_front(name);

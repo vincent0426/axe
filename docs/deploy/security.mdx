@@ -84,6 +84,8 @@ axed resolves the user at startup, against `/etc/passwd` for a name, and refuses
 
 A user with an `/etc/passwd` entry starts as a login as that user would: `HOME` is the entry's home directory, and `USER` and `LOGNAME` are its name, unless the request's environment sets them. Its supplementary groups are the ones `/etc/group` lists it in, as `initgroups` finds them. A `uid:gid`, like the one above, or a uid with no entry, has none of this and gets no supplementary groups, so give the name of a user the image defines to get it.
 
+Files and directories created through the file APIs, on every protocol, belong to the default user too, so its processes can change what clients upload. See [Ownership](/files/transfer#ownership). axed never changes the owner of what already exists, the root directory included, so give the workspace to the user in the image, as the default image does with `chown 1000:1000 /workspace`.
+
 ## Memory pressure
 
 As PID 1, axed's exit ends the sandbox, so it should be the last process the kernel's OOM killer picks. axed arranges that three ways:

@@ -16,12 +16,13 @@
 
 #![allow(clippy::disallowed_methods, reason = "axe::fs is where confined path access is implemented (AGENTS.md)")]
 
+use std::ffi::OsStr;
 use std::fs::File;
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rustix::fs::{FileType, Mode};
+use rustix::fs::{AtFlags, FileType, Gid, Mode, OFlags, Uid};
 use rustix::io::Errno;
 
 use crate::error::{Error, Result};
@@ -102,6 +103,50 @@ pub struct Root {
     lexical: PathBuf,
     /// Absolute paths outside the root are taken relative to it.
     lenient: bool,
+    owner: Owner,
+}
+
+/// Who owns what a root creates: `None` leaves it to the kernel, which
+/// gives it this process's ids.
+#[derive(Debug, Clone, Copy, Default)]
+struct Owner(Option<(u32, u32)>);
+
+impl Owner {
+    /// Gives what `fd` refers to, a symlink included, to the owner. Without
+    /// `CAP_CHOWN` that fails with `EPERM`, and it stays this process's.
+    fn apply(self, fd: &impl AsFd) -> Result<()> {
+        let Some((uid, gid)) = self.0 else { return Ok(()) };
+        // Unchecked: -1, which no account has, leaves the id unchanged.
+        let (uid, gid) = (Uid::from_raw_unchecked(uid), Gid::from_raw_unchecked(gid));
+        match rustix::fs::chownat(fd, "", Some(uid), Some(gid), AtFlags::EMPTY_PATH | AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(()) => Ok(()),
+            Err(Errno::PERM) => {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| tracing::warn!("cannot give created files to their owner without CAP_CHOWN"));
+                Ok(())
+            }
+            Err(e) => Err(errno("chown", e)),
+        }
+    }
+
+    /// [`apply`](Self::apply) to the `kind` just created as `name` in
+    /// `dir`, never what it links to. Sandboxed code may have swapped the
+    /// name for a hard link to a file it must not get, which the kind
+    /// check refuses: directories cannot be hard linked, and under
+    /// `fs.protected_hardlinks`, the usual setting, nor can a symlink its
+    /// linker does not own.
+    fn apply_at(self, dir: &OwnedFd, name: &OsStr, kind: FileType) -> Result<()> {
+        if self.0.is_none() {
+            return Ok(());
+        }
+        let fd = rustix::fs::openat(dir, name, OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())
+            .map_err(|e| errno("open", e))?;
+        let st = rustix::fs::fstat(&fd).map_err(|e| errno("stat", e))?;
+        if FileType::from_raw_mode(st.st_mode) != kind {
+            return Err(Error::Conflict("path changed while it was being created".into()));
+        }
+        self.apply(&fd)
+    }
 }
 
 fn escape() -> Error {
