@@ -25,6 +25,8 @@ const RUN_WAIT: f64 = 30.0;
 const KILL_WAIT: f64 = 5.0;
 const MAX_WAIT: f64 = 300.0;
 const INPUT_WAIT: Duration = Duration::from_secs(10);
+/// Columns and rows of the terminal `run` gives a command.
+const TERMINAL: (u32, u32) = (120, 40);
 const MAX_DEPTH: usize = 10;
 const LIST_LIMITS: ListLimits = ListLimits { max_entries: 2_000, max_name_bytes: 1 << 20 };
 
@@ -55,6 +57,7 @@ pub fn list() -> Value {
                     "env": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Environment variables to set." },
                     "input": { "type": "string", "description": "Text written to the command's stdin." },
                     "keep_input_open": { "type": "boolean", "description": "Keep stdin open for send_input instead of closing it after input." },
+                    "terminal": { "type": "boolean", "description": "Run on a 120x40 terminal instead of pipes, for programs that need one. Output is one stream with input echoed, and send_input of \"\\u0003\" (Ctrl-C) interrupts the foreground job." },
                     "timeout_seconds": { "type": "number", "exclusiveMinimum": 0, "description": "Kill the command after this long. The sandbox may set a default and a maximum." },
                     "wait_seconds": { "type": "number", "minimum": 0, "maximum": MAX_WAIT, "description": format!("How long to wait for the command to exit before returning (default {RUN_WAIT}).") },
                     "name": { "type": "string", "description": "Name to find the process by later; unique among running processes." },
@@ -87,7 +90,7 @@ pub fn list() -> Value {
         {
             "name": "send_input",
             "title": "Send input to a process",
-            "description": "Writes text to the stdin of a process started with keep_input_open, and closes stdin if close is set. Fails while the process has not read the input sent earlier.",
+            "description": "Writes text to the stdin of a process started with keep_input_open or terminal, and closes stdin if close is set. Fails while the process has not read the input sent earlier.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -267,6 +270,8 @@ struct RunArgs {
     input: Option<String>,
     #[serde(default)]
     keep_input_open: bool,
+    #[serde(default)]
+    terminal: bool,
     timeout_seconds: Option<f64>,
     wait_seconds: Option<f64>,
     name: Option<String>,
@@ -293,7 +298,7 @@ async fn run(daemon: &Daemon, args: Value) -> Outcome {
     cmd.env = a.env.into_iter().collect();
     cmd.limits = daemon.child_limits(Limits { timeout, ..Limits::default() })?;
     cmd.user = daemon.user(String::new()).await?;
-    cmd.stdio = exec::stdio(None, a.input.is_some() || a.keep_input_open);
+    cmd.stdio = exec::stdio(a.terminal.then_some(TERMINAL), a.input.is_some() || a.keep_input_open);
     let opts = SpawnOptions { keep: true, name: a.name.filter(|n| !n.is_empty()), ..SpawnOptions::default() };
     let (process, _) = daemon.supervisor.spawn(cmd, opts)?;
     if let Some(input) = a.input {

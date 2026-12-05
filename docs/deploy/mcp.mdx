@@ -70,9 +70,9 @@ The end-to-end suite (`tests/run.sh mcp`) runs the TypeScript SDK v1, the TypeSc
 
 | Tool | Arguments | What it does |
 | --- | --- | --- |
-| `run` | `command`; optional `cwd`, `env`, `input`, `keep_input_open`, `timeout_seconds`, `wait_seconds`, `name`, `max_bytes` | Runs a shell command with `bash -c`, or `/bin/sh -c` where the sandbox has no `/bin/bash`, and waits up to `wait_seconds` (default 30) for it to exit. Returns the exit status and the combined stdout and stderr. A command still running then keeps running in the background. |
+| `run` | `command`; optional `cwd`, `env`, `input`, `keep_input_open`, `terminal`, `timeout_seconds`, `wait_seconds`, `name`, `max_bytes` | Runs a shell command with `bash -c`, or `/bin/sh -c` where the sandbox has no `/bin/bash`, and waits up to `wait_seconds` (default 30) for it to exit. Returns the exit status and the combined stdout and stderr. A command still running then keeps running in the background. With `terminal`, the command runs on a 120x40 [terminal](#terminals) instead of pipes. |
 | `read_output` | `process`; optional `offset`, `tail`, `wait_seconds`, `max_bytes` | Returns a process's output from `offset`, usually the `next_offset` of the last call, or its last `tail` bytes, and its state. With `wait_seconds`, waits up to that long for the process to exit first. |
-| `send_input` | `process`; optional `input`, `close` | Writes to the stdin of a process started with `keep_input_open`, and closes it with `close`. If the process is not reading, the call returns after 10 seconds and the write carries on in the background; another `send_input` to the process fails until it has read that input. |
+| `send_input` | `process`; optional `input`, `close` | Writes to the stdin of a process started with `keep_input_open` or `terminal`, and closes it with `close`. If the process is not reading, the call returns after 10 seconds and the write carries on in the background; another `send_input` to the process fails until it has read that input. |
 | `kill` | `process`; optional `signal`, `wait_seconds` | Sends a signal (default `TERM`) to a process and its process group, then waits up to `wait_seconds` (default 5) for it to exit. |
 | `list_processes` | none | Lists the processes axed tracks, running and recently exited, with the first 200 bytes of each command argument. |
 | `read_file` | `path`; optional `offset`, `max_bytes`, `encoding` | Reads a file from `offset`, up to `max_bytes`. UTF-8 text comes back as is and anything else base64-encoded; `encoding: base64` forces base64. |
@@ -90,6 +90,16 @@ Each tool's input schema in `tools/list` describes every argument. Each result h
 A background job the command starts, such as `npm run dev &`, keeps running after the command exits. While it holds the command's output open, axed waits up to 5 seconds for more output before reporting the exit, and drops what the job prints after that. Redirect the job's output, as in `npm run dev > dev.log 2>&1 &`, to keep it and have the exit reported at once.
 
 `wait_seconds` is at most 300. Keep it below your client's request timeout, which is 60 seconds in the TypeScript SDK by default.
+
+### Terminals
+
+Commands run on pipes by default, so stdout and stderr arrive as written, with nothing added. Pass `terminal: true` for a program that behaves differently without a terminal, such as one that refuses to prompt, buffers its output, or needs to be interrupted. The command then runs on a 120x40 terminal:
+
+- Its output is a single stream, stdout and stderr merged, with lines ending in `\r\n` and any input echoed back.
+- `send_input` writes to the terminal without `keep_input_open`. Ending input, with `close` or by passing `input` without `keep_input_open`, sends the end-of-file character (Ctrl-D) instead of closing a pipe.
+- `send_input` with `"\u0003"` (Ctrl-C) sends `SIGINT` to the foreground job, the way a key press would. A shell that traps or ignores it keeps running.
+
+See [Terminals](/processes/terminals) for how axed runs processes on a terminal.
 
 ### Limits
 

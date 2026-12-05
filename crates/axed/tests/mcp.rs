@@ -318,6 +318,29 @@ fn a_command_still_running_is_followed_from_its_next_offset() {
 }
 
 #[test]
+fn a_command_on_a_terminal_is_interrupted_by_ctrl_c() {
+    let d = start(false, &[]);
+    let (_, text) = d.ok("run", json!({ "command": "test -t 0 && test -t 1 && echo tty", "terminal": true }));
+    assert!(text.starts_with("tty\r\n"), "{text}");
+
+    let script = "trap 'echo interrupted' INT; echo ready; sleep 30; echo survived";
+    let (s, mut out) = d.data("run", json!({ "command": script, "terminal": true, "wait_seconds": 0.5 }));
+    let id = s["id"].clone();
+    let mut offset = s["next_offset"].clone();
+    for _ in 0..100 {
+        if out.contains("ready") {
+            break;
+        }
+        let (s, more) = d.data("read_output", json!({ "process": id, "offset": offset, "wait_seconds": 0.1 }));
+        (out, offset) = (out + &more, s["next_offset"].clone());
+    }
+    d.ok("send_input", json!({ "process": id, "input": "\u{3}" }));
+    let (s, out) = d.data("read_output", json!({ "process": id, "offset": offset, "wait_seconds": 10 }));
+    assert_eq!(s["exit_code"], 0, "{out}");
+    assert!(out.contains("interrupted") && out.contains("survived"), "{out}");
+}
+
+#[test]
 fn input_to_a_process_that_is_not_reading_is_not_queued_twice() {
     let d = start(false, &[]);
     let (s, _) = d.ok("run", json!({ "command": "sleep 60", "keep_input_open": true, "wait_seconds": 0 }));
