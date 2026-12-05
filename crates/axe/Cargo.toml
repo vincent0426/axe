@@ -15,6 +15,7 @@ categories = ["os::linux-apis", "filesystem", "asynchronous"]
 bytes.workspace = true
 flate2 = "1"
 libc.workspace = true
+memchr = "2"
 rustix = { workspace = true, features = ["rand", "time"] }
 tar = { version = "0.4", default-features = false }
 thiserror.workspace = true

@@ -63,7 +63,7 @@ The engine reaps every child of your program from one thread with `wait4(-1)`. I
 2. Create one `Supervisor`, with or without `Cgroups`.
 3. Build a `Command` and call `supervisor.spawn(command, options)`. It returns `(Arc<Process>, Option<Reader>)` once the process is running. Or call `supervisor.capture(command, limits).await` to run it to completion and keep its output.
 4. Read output through a `Reader`, from the spawn or later from `process.reader(from, delivery)?`, or through `process.events(reader, replay)` to get the exit at the end.
-5. Call `process.wait().await` for the `Exit`.
+5. Call `process.wait().await` for the `Exit`. For a server, `process.wait_ready(&ready, timeout).await?` returns as soon as it is ready instead: when something listens on a port (`Ready::Port`) or its output contains some text (`Ready::Output`). It reports `Waited::Ready`, `Waited::Exited(exit)` or `Waited::TimedOut`.
 6. Call `supervisor.shutdown(grace).await` before your program exits.
 
 ### `SpawnOptions`

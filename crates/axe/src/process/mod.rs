@@ -13,10 +13,12 @@ mod events;
 mod handle;
 mod monitor;
 mod pool;
+mod ready;
 mod spawn;
 
 pub use events::{Event, Events, Replay};
 pub use handle::{Owned, Process, SignalTarget};
+pub use ready::{MAX_READY_OUTPUT, Ready, ReadyOutput, Waited};
 pub(crate) use spawn::{LaunchConfig, launch};
 
 /// A process's identity: 128 random bits, never reused, independent of the

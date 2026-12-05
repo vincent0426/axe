@@ -90,8 +90,8 @@ pub mod watch;
 pub use capture::{Capture, CaptureLimits, Captured, MAX_CAPTURE_BYTES};
 pub use error::{Error, Result};
 pub use process::{
-    Account, Command, Event, Events, Exit, ExitReason, Leftovers, Limits, LiveUsage, Owned, Process, ProcessId, Replay,
-    SignalTarget, Status, Stdio, UsageScope, User, WinSize, WorkDir,
+    Account, Command, Event, Events, Exit, ExitReason, Leftovers, Limits, LiveUsage, MAX_READY_OUTPUT, Owned, Process,
+    ProcessId, Ready, ReadyOutput, Replay, SignalTarget, Status, Stdio, UsageScope, User, Waited, WinSize, WorkDir,
 };
 pub use reaper::{ExitStatus, Usage};
 pub use supervisor::{Config, IfRunning, SpawnOptions, Supervisor};
