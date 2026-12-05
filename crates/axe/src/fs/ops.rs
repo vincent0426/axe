@@ -265,6 +265,9 @@ impl PendingWrite {
     pub fn commit(mut self) -> Result<()> {
         // Sync before taking the temp, so `Drop` still removes it if this fails.
         self.file().sync_all().map_err(|e| Error::io("sync", e))?;
+        if self.write_mode == WriteMode::Replace {
+            self.keep_owner()?;
+        }
         #[allow(clippy::expect_used, reason = "commit consumes self, so the temp file is present")]
         let temp = self.temp.take().expect("commit once");
         let exists = || Error::FailedPrecondition("path already exists".into());
@@ -293,6 +296,18 @@ impl PendingWrite {
                 })
             }
             (Temp::Named(_, temp_name), WriteMode::Replace) => rename_into_place(&self.dir, &temp_name, &self.name),
+        }
+    }
+
+    /// Gives the file the owner of the regular file it replaces, as
+    /// writing into that file in place would keep it.
+    fn keep_owner(&mut self) -> Result<()> {
+        match rustix::fs::statat(&self.dir, &self.name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) if FileType::from_raw_mode(st.st_mode) == FileType::RegularFile => {
+                Owner(Some((st.st_uid, st.st_gid))).apply(self.file())
+            }
+            Ok(_) | Err(Errno::NOENT) => Ok(()),
+            Err(e) => Err(errno("stat", e)),
         }
     }
 }

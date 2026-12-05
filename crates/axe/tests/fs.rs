@@ -754,6 +754,10 @@ fn an_owned_root_gives_what_it_creates_to_its_owner() {
     let root = Root::new(sb.root.path()).unwrap().owned_by(&axe::User::ids(65534, 65533));
     std::fs::write(sb.host("kept"), "x").unwrap();
     std::fs::write(sb.host("replaced"), "x").unwrap();
+    std::fs::write(sb.host("replaced_by_copy"), "x").unwrap();
+    for path in ["replaced", "replaced_by_copy"] {
+        std::os::unix::fs::lchown(sb.host(path), Some(1234), Some(1235)).unwrap();
+    }
     std::fs::create_dir(sb.host("existing")).unwrap();
     for path in ["a/b/new", "replaced"] {
         let mut w = root.create(path, 0o644, WriteMode::Replace).unwrap();
@@ -766,6 +770,7 @@ fn an_owned_root_gives_what_it_creates_to_its_owner() {
     root.mkdir("existing", 0o755, false).unwrap();
     root.mkdir("made/deep", 0o755, true).unwrap();
     root.transfer("a", "copy", Transfer::Copy, false).unwrap();
+    root.transfer("a/b/new", "replaced_by_copy", Transfer::Copy, true).unwrap();
     root.lenient().unwrap().create("/lenient", 0o644, WriteMode::CreateOnly).unwrap().commit().unwrap();
     let archive = tar_with(|b| {
         let mut h = tar::Header::new_gnu();
@@ -787,7 +792,6 @@ fn an_owned_root_gives_what_it_creates_to_its_owner() {
         "a",
         "a/b",
         "a/b/new",
-        "replaced",
         "appended",
         "made",
         "made/deep",
@@ -808,6 +812,9 @@ fn an_owned_root_gives_what_it_creates_to_its_owner() {
     }
     for path in ["kept", "existing", "a/b/link"] {
         assert_eq!(owner(&sb.host(path)), (0, 0), "{path} was not created by the root");
+    }
+    for path in ["replaced", "replaced_by_copy"] {
+        assert_eq!(owner(&sb.host(path)), (1234, 1235), "{path} keeps the owner of the file it replaced");
     }
 }
 
