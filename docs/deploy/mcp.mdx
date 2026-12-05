@@ -100,6 +100,20 @@ A background job the command starts, such as `npm run dev &`, keeps running afte
 - [Default policies](/reference/axed#default-policies) and `--default-user` apply as on every other API. A `timeout_seconds` above `--max-timeout` fails.
 - `run` needs `/bin/bash` or `/bin/sh` in the sandbox. It uses bash when `/bin/bash` exists, because agents write bash syntax such as `[[ ]]` and `{1..3}` that `sh` rejects on images where it is dash.
 
+### Environment for agents
+
+Commands inherit axed's environment, with a call's `env` on top. Some tools behave as if a person were reading: they page output, color it, or fail on text outside ASCII. Set these where axed starts, such as in the image or the pod spec:
+
+```dockerfile
+ENV PAGER=cat GIT_PAGER=cat NO_COLOR=1 LANG=C.UTF-8
+```
+
+- `PAGER=cat` and `GIT_PAGER=cat` stop `git log`, `man` and similar commands from waiting in a pager for a keypress that never comes.
+- `NO_COLOR=1` asks tools that honor it to leave escape codes out of the output the agent reads.
+- `LANG=C.UTF-8` gives images that set no locale UTF-8 text handling, so tools such as Python can print non-ASCII names.
+
+A call that sets one of these in `env` overrides it.
+
 ## Protocol
 
 axed serves MCP's Streamable HTTP transport without sessions. Every request is a single JSON-RPC message sent with `POST /mcp`, and gets one `application/json` response. `GET` and `DELETE` get `405`, and batches are refused.
