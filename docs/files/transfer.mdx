@@ -1,7 +1,7 @@
 ---
 title: "Read and write files"
 sidebarTitle: "Read and write"
-description: "Upload files atomically, append, create only if absent, set modes, make directories, move, copy and remove, and extract tar archives."
+description: "Upload files atomically, append, create only if absent, set modes, make directories, move, copy and remove, download directories as tar archives, and extract tar archives."
 mode: "wide"
 ---
 
@@ -101,6 +101,42 @@ curl -X PUT --data-binary 'more' 'localhost:8080/v1/files/notes/log.txt?append=t
   </Tab>
 </Tabs>
 
+## Download a directory
+
+`Files.ReadArchive` streams the contents of a directory as an uncompressed tar archive in `data` chunks, so a whole tree comes down in one call. The REST API has no equivalent, because the Agent Sandbox protocol has none; fetch files one by one there, or run `tar` as a process.
+
+```sh
+grpcurl -plaintext -d '{"path": "project"}' localhost:9090 axe.v1.Files/ReadArchive
+```
+
+grpcurl prints each chunk's bytes as base64; a client concatenates the `data` of every chunk to get the archive.
+
+Paths in the archive are relative to the directory, in lexical order with each directory before its contents. axed stores:
+
+| On disk | In the archive |
+| --- | --- |
+| Directories, empty ones included | Directory entries |
+| Regular files | File entries with their bytes |
+| Symlinks | Symlink entries with the target as written. axed never follows a link, so a link that points outside the root is stored as a link, not as what it points to. |
+| Hard links | A separate file entry for each name |
+| FIFOs, sockets and devices | Left out |
+
+Each entry keeps its permission bits, owner and group IDs, and modification time. Names longer than 100 bytes use GNU long-name records.
+
+<Warning>
+  The archive is complete only when the stream ends with `OK`. A failure partway through ends the stream with an error status after the bytes already sent, and those bytes never end with the end-of-archive marker. Check the status before trusting what you received.
+</Warning>
+
+The archive is not a snapshot. axed reads the tree as it streams, so a file created or removed meanwhile may or may not appear. A file is stored with the size it had when axed opened it: bytes appended later are left out, and a file that shrinks before axed has read it fails the archive with `ALREADY_EXISTS`.
+
+| Condition | Code |
+| --- | --- |
+| The path does not exist | `NOT_FOUND` |
+| The path is a file | `ALREADY_EXISTS` |
+| A path inside the archive is longer than 4,096 bytes | `INVALID_ARGUMENT` |
+| A directory holds more than 1,048,576 entries | `RESOURCE_EXHAUSTED` |
+| A file shrank while it was read | `ALREADY_EXISTS` |
+
 ## Inspect and list
 
 | Task | Native | REST |
@@ -155,7 +191,7 @@ Rules for remove:
 
 ## Extract a tar archive
 
-The REST API can unpack a tar or gzipped tar into a directory. The native API has no equivalent; upload the archive and run `tar` as a process instead.
+The REST API can unpack a tar or gzipped tar into a directory. The native API has no equivalent; upload the archive and run `tar` as a process instead. To go the other way, see [Download a directory](#download-a-directory).
 
 ```sh
 curl -X PUT --data-binary @src.tar.gz 'localhost:8080/v1/files/project?extract=tar'

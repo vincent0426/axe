@@ -47,9 +47,10 @@ An absolute link target must start with the root's real path, after resolving an
 
 Operations treat the last component differently:
 
-- **Stat, read, list, write and watch** follow a final symlink. A write through a dangling link that stays inside the root creates its target.
+- **Stat, read, list, write, watch and archive download** follow a final symlink. A write through a dangling link that stays inside the root creates its target.
 - **Remove, move and copy** act on the link itself, never its target.
 - **List** reports a symlink with its target's metadata, never descends into it, and leaves out broken and escaping links.
+- **Archive download** stores each symlink inside the directory as a link, escaping ones included, and never follows it.
 
 [Tar extraction](/files/transfer#extract-a-tar-archive) is stricter: no entry may pass through any symlink, including one the archive created.
 

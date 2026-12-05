@@ -477,6 +477,32 @@ Errors:
 | The path is a directory, in `REPLACE` or `APPEND` mode | `INVALID_ARGUMENT` |
 | The path is a directory, in `CREATE_ONLY` mode | `FAILED_PRECONDITION` |
 
+### ReadArchive
+
+```proto
+rpc ReadArchive(ReadArchiveRequest) returns (stream ArchiveChunk);
+```
+
+Streams the contents of a directory as an uncompressed tar archive, in `data` chunks of up to 256 KiB. axed reads the tree as the client takes the bytes, so memory stays bounded whatever the tree's size, and a slow client slows the walk.
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `path` | string | The directory. Paths in the archive are relative to it. |
+
+Entries come in lexical order, each directory before its contents. Directories, regular files and symlinks are stored with their permission bits, owner and group IDs, and modification time. A symlink is stored as a link to its target as written and is never followed, so a link that points outside the root does not carry what it points to. Hard links are stored as separate files. FIFOs, sockets and devices are left out. Names longer than 100 bytes use GNU long-name records.
+
+The archive is complete only when the stream ends with `OK`. A failure after bytes were sent ends the stream with an error status, and the bytes received never end with the end-of-archive marker. The archive is not a snapshot: entries created or removed during the walk may or may not appear. A file is stored with the size it had when axed opened it; bytes appended later are left out.
+
+Errors:
+
+| Condition | Code |
+| --- | --- |
+| The path does not exist | `NOT_FOUND` |
+| The path is a file | `ALREADY_EXISTS` |
+| A path inside the archive is longer than 4,096 bytes | `INVALID_ARGUMENT` |
+| A directory holds more than 1,048,576 entries | `RESOURCE_EXHAUSTED` |
+| A file shrank between being opened and being read | `ALREADY_EXISTS` |
+
 ### Watch
 
 ```proto

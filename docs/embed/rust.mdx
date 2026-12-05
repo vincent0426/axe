@@ -446,7 +446,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-`Root` methods are blocking. In an async program, call them from `tokio::task::spawn_blocking` when they may take a while (large listings, copies, archive extraction).
+`Root` methods are blocking. In an async program, call them from `tokio::task::spawn_blocking` when they may take a while (large listings, copies, archives).
 
 | Method | Does |
 | --- | --- |
@@ -463,6 +463,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `remove(path, recursive)` | Removes a file, symlink (never its target) or directory. Removing the root with `recursive` empties it. |
 | `transfer(src, dst, Transfer::Move \| Transfer::Copy, overwrite)` | Moves or copies. `overwrite` replaces a file with a file, never a directory. Copies drop setuid and setgid bits. |
 | `extract_tar(path, mode, reader, ExtractLimits)` | Unpacks a tar or gzipped tar into a directory, refusing entries that escape it. Setuid and setgid bits are dropped. Past `max_entries` entries, `max_bytes` of entry data, or 32 KiB of header and long-name, long-link or PAX records for one entry, it fails with `Error::ResourceExhausted`. |
+| `archive_tar(path)` | A `TarArchive`, an `io::Read` that yields a tar of the directory's contents, built entry by entry as it is read, so the archive is never held in memory. Symlinks are stored as links and never followed; FIFOs, sockets and devices are left out. A read fails, with an `axe::Error` as the `io::Error`'s inner error, on a path longer than 4,096 bytes (`Error::InvalidArgument`) or a file that shrinks while it is read (`Error::Conflict`). After a failure every read fails, so the bytes read never end with the end-of-archive marker. |
 
 `Watcher::new(&root, path, recursive)` arms an inotify watch on a directory. `next_batch(window).await` waits for at least one event, keeps collecting for `window`, and returns the events in order. A batch stops early at about 4,096 events; the rest wait in the kernel's queue, which reports an overflow if it fills. An empty batch means the watch ended. Paths in events are relative to the root. A rename is reported on the old path, and the new path arrives as a `Create` when it lands inside the watched tree. Uploads in progress through `create` are not reported until they commit.
 

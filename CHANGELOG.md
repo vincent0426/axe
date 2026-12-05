@@ -9,6 +9,7 @@ All notable changes to AXE are recorded here. The format follows [Keep a Changel
 - `--shutdown-grace` sets how long processes get to exit after `SIGTERM` when axed shuts down, which was fixed at 2 seconds. Processes that need longer to stop cleanly, such as a database flushing to disk, no longer get killed partway through.
 - MCP `read_output` takes `tail`, to return the last bytes of a process's output in one call instead of paging from the start.
 - Native `Run`, `Attach` and `Watch` take `heartbeat_interval`, to receive an empty `heartbeat` event whenever the stream has been quiet that long, so proxies that cut idle streams after about a minute keep a silent build or a quiet watch open. Unset sends none; the shortest interval is 1 second.
+- `Files.ReadArchive` streams a directory as a tar archive, so a client can download a whole tree in one call instead of file by file. Symlinks are stored as links and never followed, and a failure partway ends the stream with an error status rather than a short archive that looks complete. The engine exposes the same as `Root::archive_tar`. See [Download a directory](https://axe-engine.mintlify.site/files/transfer#download-a-directory).
 
 ### Changed
 
