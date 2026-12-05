@@ -251,6 +251,15 @@ rpc Wait(WaitRequest) returns (Process);
 
 Returns the process (`WaitRequest.process`, a `ProcessRef`) once it has exited and its output is complete. Returns immediately for a finished process.
 
+With one of these readiness conditions, `Wait` returns as soon as the condition holds or the process exits, whichever comes first:
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `ready_port` | uint32 | Something listens on this TCP port, 1 to 65535, in axed's network namespace, which its processes share. axed checks the kernel's socket tables every 200 milliseconds and never connects. A listener started by any process counts. |
+| `ready_output` | string | The output contains this text, at most 1024 bytes, anywhere from the oldest retained byte on. Empty text fails with `INVALID_ARGUMENT`, and longer text with `INVALID_ARGUMENT` and reason `LIMIT_EXCEEDED`. |
+
+The returned `state` says which happened: `STATE_RUNNING` means the process is ready, and `STATE_EXITED` that it has exited, even if it was ready just before. Bound the wait with a deadline on the call, which ends it with `DEADLINE_EXCEEDED`.
+
 ### Get
 
 ```proto

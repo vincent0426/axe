@@ -70,8 +70,8 @@ The end-to-end suite (`tests/run.sh mcp`) runs the TypeScript SDK v1, the TypeSc
 
 | Tool | Arguments | What it does |
 | --- | --- | --- |
-| `run` | `command`; optional `cwd`, `env`, `input`, `keep_input_open`, `terminal`, `timeout_seconds`, `wait_seconds`, `name`, `max_bytes` | Runs a shell command with `bash -c`, or `/bin/sh -c` where the sandbox has no `/bin/bash`, and waits up to `wait_seconds` (default 30) for it to exit. Returns the exit status and the combined stdout and stderr, or the start and the end of it when it is over `max_bytes`. A command still running then keeps running in the background. With `terminal`, the command runs on a 120x40 [terminal](#terminals) instead of pipes. |
-| `read_output` | `process`; optional `offset`, `tail`, `wait_seconds`, `max_bytes` | Returns a process's output from `offset`, usually the `next_offset` of the last call, or its last `tail` bytes, and its state. With `wait_seconds`, waits up to that long for the process to exit first. |
+| `run` | `command`; optional `cwd`, `env`, `input`, `keep_input_open`, `terminal`, `timeout_seconds`, `wait_seconds`, `ready_port`, `ready_output`, `name`, `max_bytes` | Runs a shell command with `bash -c`, or `/bin/sh -c` where the sandbox has no `/bin/bash`, and waits up to `wait_seconds` (default 30) for it to exit. Returns the exit status and the combined stdout and stderr, or the start and the end of it when it is over `max_bytes`. A command still running then keeps running in the background. With `terminal`, the command runs on a 120x40 [terminal](#terminals) instead of pipes. With `ready_port` or `ready_output`, returns as soon as the command is [ready](#wait-until-a-server-is-ready). |
+| `read_output` | `process`; optional `offset`, `tail`, `wait_seconds`, `ready_port`, `ready_output`, `max_bytes` | Returns a process's output from `offset`, usually the `next_offset` of the last call, or its last `tail` bytes, and its state. With `wait_seconds`, waits up to that long for the process to exit, or with `ready_port` or `ready_output`, to be ready, first. |
 | `send_input` | `process`; optional `input`, `close` | Writes to the stdin of a process started with `keep_input_open` or `terminal`, and closes it with `close`. If the process is not reading, the call returns after 10 seconds and the write carries on in the background; another `send_input` to the process fails until it has read that input. |
 | `kill` | `process`; optional `signal`, `wait_seconds` | Sends a signal (default `TERM`) to a process and its process group, then waits up to `wait_seconds` (default 5) for it to exit. |
 | `list_processes` | none | Lists the processes axed tracks, running and recently exited, with the first 200 bytes of each command argument. |
@@ -81,13 +81,34 @@ The end-to-end suite (`tests/run.sh mcp`) runs the TypeScript SDK v1, the TypeSc
 
 Processes are named by their id or by the `name` given to `run`. Paths are relative to `--root-dir` and [confined](/files/confinement) to it like every other file operation.
 
-Each tool's input schema in `tools/list` describes every argument. Each result has a text part and `structuredContent` with the same information: process results carry `id`, `output`, `state`, `exit_code`, `signal`, `exit_reason`, `next_offset`, `output_end` and `dropped_bytes`. A tool that fails returns its error as a result with `isError: true`, so the model can read it and correct the call.
+Each tool's input schema in `tools/list` describes every argument. Each result has a text part and `structuredContent` with the same information: process results carry `id`, `output`, `state`, `exit_code`, `signal`, `exit_reason`, `next_offset`, `output_end`, `dropped_bytes`, and `ready` when a readiness condition was given. A tool that fails returns its error as a result with `isError: true`, so the model can read it and correct the call.
 
 ### Long-running commands
 
 `run` returns after `wait_seconds` even if the command is still running, so a build or a dev server never blocks the agent or hits the client's request timeout. The process keeps running whether or not the client stays connected. Continue with `read_output` from the returned `next_offset`: each call returns only what is new, and a character is never split between calls. To check on a process without reading everything it printed, such as a dev server started earlier, pass `tail` for its last bytes instead, for example `{"process": "dev", "tail": 4000}`. With `wait_seconds` too, `tail` waits for the exit first, so it returns the end of a build's output once the build finishes.
 
 A background job the command starts, such as `npm run dev &`, keeps running after the command exits. While it holds the command's output open, axed waits up to 5 seconds for more output before reporting the exit, and drops what the job prints after that. Redirect the job's output, as in `npm run dev > dev.log 2>&1 &`, to keep it and have the exit reported at once.
+
+### Wait until a server is ready
+
+A dev server or a database never exits, so waiting for its exit wastes the whole `wait_seconds`. Pass a readiness condition to `run` instead, and it returns as soon as the condition holds, the command exits, or `wait_seconds` passes, whichever comes first:
+
+- `ready_port`: something listens on this TCP port. axed checks the kernel's socket tables every 200 milliseconds and never connects to the port. Any process in the sandbox that listens on the port counts, not only the command.
+- `ready_output`: the output contains this text, at most 1024 bytes. axed looks at the output from the start, as it arrives.
+
+```json
+{"command": "npm run dev", "name": "dev", "ready_output": "Local:", "wait_seconds": 60}
+```
+
+Pass at most one of them. The result says which happened, in a line before the process's state and as `ready` in `structuredContent`:
+
+| `ready` | Line | What happened |
+| --- | --- | --- |
+| `ready` | `[ready]` | The condition holds. The process keeps running in the background. |
+| `exited` | `[exited before it was ready]` | The process exited first. The result is the same as a `run` that waited for the exit. |
+| `timed_out` | `[not ready yet]` | `wait_seconds` passed. The process keeps running. |
+
+`read_output` takes the same arguments, to keep waiting for a server that was not ready yet: `{"process": "dev", "ready_output": "Local:", "wait_seconds": 60}`.
 
 `wait_seconds` is at most 300. Keep it below your client's request timeout, which is 60 seconds in the TypeScript SDK by default.
 

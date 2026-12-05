@@ -223,10 +223,18 @@ Signaling a process whose leader has already exited succeeds and does nothing, e
 Wait for a process to exit, print why it ended and its exit code, and exit with its exit code.
 
 ```sh
-axectl wait PROCESS
+axectl wait [--port PORT | --output TEXT] PROCESS
 ```
 
 The line uses the `STATE` words of `ps`, for example `timed-out 137` or `exited 0`.
+
+<ParamField path="--port" type="number">
+  Return once something listens on this TCP port in the sandbox, printing `running 0` and exiting 0, or when the process exits first. A listener started by any process counts.
+</ParamField>
+
+<ParamField path="--output" type="string">
+  Return once the process's output contains this text, at most 1024 bytes, or when the process exits first.
+</ParamField>
 
 ### rm
 

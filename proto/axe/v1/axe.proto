@@ -47,7 +47,9 @@ service Processes {
   // no_follow is set or the stream fails, is its exit.
   rpc Attach(AttachRequest) returns (stream ProcessEvent);
 
-  // Wait returns the process once it has exited.
+  // Wait returns the process once it has exited, or with a readiness
+  // condition, once the condition holds or the process exits, whichever
+  // comes first.
   rpc Wait(WaitRequest) returns (Process);
 
   // Get describes a process. A running one reports its resource usage now.
@@ -92,6 +94,18 @@ message GetRequest {
 
 message WaitRequest {
   ProcessRef process = 1;
+  // Return as soon as the process is ready instead of at its exit. The
+  // returned state tells which happened: RUNNING means the process is
+  // ready, EXITED that it has exited, even if it was ready first. Bound
+  // the wait with a deadline on the call.
+  oneof ready {
+    // A TCP socket in the daemon's network namespace listens on this port,
+    // 1 to 65535. A listener started by any process counts.
+    uint32 ready_port = 2;
+    // The output contains this text, at most 1024 bytes, anywhere from the
+    // oldest retained byte on.
+    string ready_output = 3;
+  }
 }
 
 message Terminal {

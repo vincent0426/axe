@@ -166,7 +166,7 @@ async fn hundreds_of_concurrent_processes_deliver_every_byte_or_an_exact_gap() {
         .map(|id| {
             let mut procs = d.procs();
             async move {
-                procs.wait(pb::WaitRequest { process: Some(by_id(&id)) }).await.unwrap();
+                procs.wait(pb::WaitRequest { process: Some(by_id(&id)), ready: None }).await.unwrap();
                 let req = pb::AttachRequest {
                     process: Some(by_id(&id)),
                     from_offset: Some(0),
@@ -454,7 +454,8 @@ async fn soak_step(d: &Daemon, mcp: &Path, worker: u64, i: u64) {
             let mut stream = procs.attach(attach).await.unwrap().into_inner();
             stream.next().await.unwrap().unwrap();
             drop(stream);
-            let done = procs.wait(pb::WaitRequest { process: Some(by_id(&p.id)) }).await.unwrap().into_inner();
+            let done =
+                procs.wait(pb::WaitRequest { process: Some(by_id(&p.id)), ready: None }).await.unwrap().into_inner();
             assert_eq!(done.exit.unwrap().exit_code, 0);
             procs.remove(pb::RemoveRequest { process: Some(by_id(&p.id)), kill: false }).await.unwrap();
         }
@@ -466,7 +467,8 @@ async fn soak_step(d: &Daemon, mcp: &Path, worker: u64, i: u64) {
                 .signal(pb::SignalRequest { process: Some(by_id(&p.id)), signal: 9, leader_only: false })
                 .await
                 .unwrap();
-            let done = procs.wait(pb::WaitRequest { process: Some(by_id(&p.id)) }).await.unwrap().into_inner();
+            let done =
+                procs.wait(pb::WaitRequest { process: Some(by_id(&p.id)), ready: None }).await.unwrap().into_inner();
             assert_eq!(done.exit.unwrap().exit_code, 137);
             procs.remove(pb::RemoveRequest { process: Some(by_id(&p.id)), kill: false }).await.unwrap();
         }
@@ -479,7 +481,8 @@ async fn soak_step(d: &Daemon, mcp: &Path, worker: u64, i: u64) {
                 panic!("Run did not start with the process")
             };
             drop(s);
-            let done = procs.wait(pb::WaitRequest { process: Some(by_id(&p.id)) }).await.unwrap().into_inner();
+            let done =
+                procs.wait(pb::WaitRequest { process: Some(by_id(&p.id)), ready: None }).await.unwrap().into_inner();
             assert_eq!(done.exit.unwrap().reason, pb::ExitReason::OwnerGone as i32);
             let _ = procs.remove(pb::RemoveRequest { process: Some(by_id(&p.id)), kill: false }).await;
         }

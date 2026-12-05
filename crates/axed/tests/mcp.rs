@@ -7,7 +7,7 @@ use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::{Child, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -341,6 +341,44 @@ fn a_command_on_a_terminal_is_interrupted_by_ctrl_c() {
 }
 
 #[test]
+fn run_returns_once_the_output_shows_the_command_is_ready() {
+    let d = start(false, &[]);
+    let command = "echo starting; sleep 0.5; echo listening; sleep 30";
+    let started = Instant::now();
+    let (s, text) = d.ok("run", json!({ "command": command, "ready_output": "listening", "wait_seconds": 20 }));
+    assert_eq!((s["ready"].as_str(), s["state"].as_str()), (Some("ready"), Some("running")), "{text}");
+    assert!(text.starts_with("starting\nlistening\n") && text.contains("[ready]"), "{text}");
+    assert!(started.elapsed() < Duration::from_secs(10));
+    d.ok("kill", json!({ "process": s["id"], "signal": "KILL" }));
+
+    let (s, text) = d.ok("run", json!({ "command": "echo failed; exit 2", "ready_output": "listening" }));
+    assert_eq!((s["ready"].as_str(), s["exit_code"].as_i64()), (Some("exited"), Some(2)), "{text}");
+    let command = "sleep 1; echo listening; sleep 30";
+    let (s, text) = d.ok("run", json!({ "command": command, "ready_output": "listening", "wait_seconds": 0.2 }));
+    assert_eq!((s["ready"].as_str(), s["state"].as_str()), (Some("timed_out"), Some("running")), "{text}");
+    let id = s["id"].clone();
+    let (s, text) = d.ok("read_output", json!({ "process": id, "ready_output": "listening", "wait_seconds": 20 }));
+    assert_eq!((s["ready"].as_str(), s["state"].as_str()), (Some("ready"), Some("running")), "{text}");
+    d.ok("kill", json!({ "process": id, "signal": "KILL" }));
+
+    let both = d.error("run", json!({ "command": "true", "ready_output": "x", "ready_port": 80 }));
+    assert!(both.contains("not both"), "{both}");
+}
+
+#[test]
+fn run_returns_once_something_listens_on_the_port() {
+    let d = start(false, &[]);
+    let port = unused_port();
+    let command = format!("sleep 0.5; exec python3 -m http.server -b 127.0.0.1 {port}");
+    let started = Instant::now();
+    let (s, text) = d.ok("run", json!({ "command": command, "ready_port": port, "wait_seconds": 20 }));
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert_eq!((s["ready"].as_str(), s["state"].as_str()), (Some("ready"), Some("running")), "{text}");
+    std::net::TcpStream::connect(("127.0.0.1", port)).expect("the server accepts connections");
+    d.ok("kill", json!({ "process": s["id"], "signal": "KILL" }));
+}
+
+#[test]
 fn input_to_a_process_that_is_not_reading_is_not_queued_twice() {
     let d = start(false, &[]);
     let (s, _) = d.ok("run", json!({ "command": "sleep 60", "keep_input_open": true, "wait_seconds": 0 }));
@@ -465,4 +503,11 @@ fn files_are_written_atomically_read_back_and_listed_inside_the_root() {
     }
     assert!(!d.error("write_file", json!({ "path": "etc/x", "content": "" })).is_empty());
     assert!(d.error("read_file", json!({ "path": "deep" })).contains("list_dir"));
+}
+
+/// A free port below the kernel's ephemeral range (from 32768 by default),
+/// so no socket another test binds to port 0 can take it meanwhile.
+fn unused_port() -> u16 {
+    let start = 20_000 + (std::process::id() % 10_000) as u16;
+    (start..32_768).find(|&p| std::net::TcpListener::bind(("127.0.0.1", p)).is_ok()).expect("a free port")
 }

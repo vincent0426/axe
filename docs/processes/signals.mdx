@@ -62,6 +62,13 @@ axectl kill build
 axectl wait build; echo $?     # signaled 143, then 143
 ```
 
+To wait until a server is ready instead of until it exits, give `Wait` a readiness condition: `ready_port`, for something listening on a TCP port, or `ready_output`, for text in the output. It returns as soon as the condition holds or the process exits. A running process in the result means it is ready. `axectl wait` takes them as `--port` and `--output`, prints `running 0` once the process is ready, and exits 0. See [Wait](/reference/native-api#wait).
+
+```sh
+axectl run --name web -- python3 -m http.server 8000
+axectl wait --port 8000 web     # running 0
+```
+
 The `Exit` message says how the process ended:
 
 | Field | Meaning |

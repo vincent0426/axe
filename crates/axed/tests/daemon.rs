@@ -408,7 +408,7 @@ async fn spawns_stay_fast_once_finished_records_are_evicted() {
             .await
             .unwrap()
             .into_inner();
-        procs.wait(pb::WaitRequest { process: Some(by_id(&p.id)) }).await.unwrap();
+        procs.wait(pb::WaitRequest { process: Some(by_id(&p.id)), ready: None }).await.unwrap();
     }
     procs.list(pb::ListRequest::default()).await.unwrap();
     let took = started.elapsed();
@@ -606,7 +606,7 @@ async fn lossy_attach_reports_dropped_output() {
         .await
         .unwrap()
         .into_inner();
-    procs.wait(pb::WaitRequest { process: Some(by_id(&p.id)) }).await.unwrap();
+    procs.wait(pb::WaitRequest { process: Some(by_id(&p.id)), ready: None }).await.unwrap();
 
     let mut stream = procs
         .attach(pb::AttachRequest {
@@ -1682,7 +1682,7 @@ async fn get(procs: &mut ProcessesClient<Channel>, id: &str) -> pb::Process {
 }
 
 async fn wait(procs: &mut ProcessesClient<Channel>, id: &str) -> pb::Process {
-    procs.wait(pb::WaitRequest { process: Some(by_id(id)) }).await.unwrap().into_inner()
+    procs.wait(pb::WaitRequest { process: Some(by_id(id)), ready: None }).await.unwrap().into_inner()
 }
 
 fn exit_reason(p: &pb::Process) -> pb::ExitReason {

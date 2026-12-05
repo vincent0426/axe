@@ -1,13 +1,14 @@
 //! `axe.v1.Processes`.
 
 use std::collections::BTreeMap;
+use std::num::NonZeroU16;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use axe::output::{Delivery, Item, Stream as OutStream};
 use axe::{
-    CaptureLimits, Command, ExitReason, IfRunning, Limits, Owned, Process, ProcessId, Replay, SignalTarget,
-    SpawnOptions, Status as ProcStatus, UsageScope, WinSize,
+    CaptureLimits, Command, ExitReason, IfRunning, Limits, Owned, Process, ProcessId, Ready, ReadyOutput, Replay,
+    SignalTarget, SpawnOptions, Status as ProcStatus, UsageScope, WinSize,
 };
 use axe_proto::axe::v1 as pb;
 use futures::StreamExt;
@@ -104,6 +105,17 @@ fn limits(l: Option<pb::Limits>) -> Result<Limits, Status> {
         timeout,
         ..Limits::default()
     })
+}
+
+fn ready(ready: pb::wait_request::Ready) -> Result<Ready, Status> {
+    match ready {
+        pb::wait_request::Ready::ReadyPort(port) => u16::try_from(port)
+            .ok()
+            .and_then(NonZeroU16::new)
+            .map(Ready::Port)
+            .ok_or_else(|| Status::invalid_argument(format!("ready_port {port} is not a TCP port"))),
+        pb::wait_request::Ready::ReadyOutput(text) => ReadyOutput::new(text).map(Ready::Output).map_err(status),
+    }
 }
 
 fn timestamp(t: SystemTime) -> Option<prost_types::Timestamp> {
@@ -272,8 +284,17 @@ impl pb::processes_server::Processes for Processes {
     }
 
     async fn wait(&self, req: Request<pb::WaitRequest>) -> Result<Response<pb::Process>, Status> {
-        let process = self.lookup(req.into_inner().process.as_ref())?;
-        process.wait().await;
+        let req = req.into_inner();
+        let process = self.lookup(req.process.as_ref())?;
+        match req.ready.map(ready).transpose()? {
+            None => {
+                process.wait().await;
+            }
+            // The client's deadline bounds the wait.
+            Some(ready) => {
+                process.wait_ready(&ready, Duration::MAX).await.map_err(status)?;
+            }
+        }
         Ok(Response::new(self.describe(&process)))
     }
 

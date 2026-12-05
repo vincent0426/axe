@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::io::Write as _;
+use std::num::NonZeroU16;
 use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 use std::time::Duration;
@@ -10,7 +11,10 @@ use std::time::Duration;
 use axe::fs::{Kind, ListLimits, Opened, WriteMode};
 use axe::output::{Delivery, Item};
 use axe::reaper::ExitStatus;
-use axe::{Command, Event, ExitReason, Limits, Process, ProcessId, Replay, SignalTarget, SpawnOptions, Status};
+use axe::{
+    Command, Event, ExitReason, Limits, Process, ProcessId, Ready, ReadyOutput, Replay, SignalTarget, SpawnOptions,
+    Status, Waited,
+};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
@@ -40,6 +44,14 @@ pub fn list() -> Value {
             the size of a tool result."
         )
     });
+    let ready_port = json!({
+        "type": "integer", "minimum": 1, "maximum": 65535,
+        "description": "Return once something in the sandbox listens on this TCP port, instead of waiting only for the exit. Not with ready_output."
+    });
+    let ready_output = json!({
+        "type": "string", "minLength": 1, "maxLength": axe::MAX_READY_OUTPUT,
+        "description": "Return once the output contains this text, instead of waiting only for the exit. Not with ready_port."
+    });
     let read_only = json!({ "readOnlyHint": true, "openWorldHint": false });
     json!([
         {
@@ -47,7 +59,8 @@ pub fn list() -> Value {
             "title": "Run a command",
             "description": "Runs a shell command (bash -c, or /bin/sh -c without bash) in the sandbox and waits up to wait_seconds for it to \
                 exit, returning its exit status and combined stdout and stderr: all of it, or its first and last \
-                max_bytes / 2 when there is more. A command still running then keeps \
+                max_bytes / 2 when there is more. With ready_port or ready_output, returns as soon as a server \
+                is ready instead. A command still running then keeps \
                 running in the background: continue with read_output from next_offset, send it input with \
                 send_input if keep_input_open was set, or stop it with kill.",
             "inputSchema": {
@@ -62,6 +75,8 @@ pub fn list() -> Value {
                     "timeout_seconds": { "type": "number", "exclusiveMinimum": 0, "description": "Kill the command after this long. The sandbox may set a default and a maximum." },
                     "wait_seconds": { "type": "number", "minimum": 0, "maximum": MAX_WAIT, "description": format!("How long to wait for the command to exit before returning (default {RUN_WAIT}).") },
                     "name": { "type": "string", "description": "Name to find the process by later; unique among running processes." },
+                    "ready_port": ready_port,
+                    "ready_output": ready_output,
                     "max_bytes": max_bytes,
                 },
                 "required": ["command"],
@@ -72,7 +87,8 @@ pub fn list() -> Value {
             "name": "read_output",
             "title": "Read process output",
             "description": "Returns a process's combined stdout and stderr from offset, or its last tail bytes, \
-                and its state. With wait_seconds, waits up to that long for the process to exit first. Output is \
+                and its state. With wait_seconds, waits up to that long for the process to exit, or with ready_port or \
+                ready_output, to be ready, first. Output is \
                 retained up to a limit; older output is discarded and reported as dropped.",
             "inputSchema": {
                 "type": "object",
@@ -81,6 +97,8 @@ pub fn list() -> Value {
                     "offset": { "type": "integer", "minimum": 0, "description": "Byte offset to read from, usually the next_offset of the last call (default the oldest retained byte)." },
                     "tail": { "type": "integer", "minimum": 0, "description": "Return the last this many bytes of output instead, at most max_bytes, as of when the call returns. Not with offset." },
                     "wait_seconds": { "type": "number", "minimum": 0, "maximum": MAX_WAIT, "description": "How long to wait for the process to exit before returning (default 0)." },
+                    "ready_port": ready_port,
+                    "ready_output": ready_output,
                     "max_bytes": max_bytes,
                 },
                 "required": ["process"],
@@ -276,6 +294,8 @@ struct RunArgs {
     timeout_seconds: Option<f64>,
     wait_seconds: Option<f64>,
     name: Option<String>,
+    ready_port: Option<NonZeroU16>,
+    ready_output: Option<String>,
     max_bytes: Option<usize>,
 }
 
@@ -285,6 +305,7 @@ async fn run(daemon: &Daemon, args: Value) -> Outcome {
         return Err(Failure("command is empty".into()));
     }
     let wait = wait_for(a.wait_seconds, RUN_WAIT)?;
+    let ready = ready(a.ready_port, a.ready_output)?;
     let max = max_bytes(a.max_bytes)?;
     let timeout = match a.timeout_seconds {
         None => None,
@@ -320,9 +341,9 @@ async fn run(daemon: &Daemon, args: Value) -> Outcome {
             }
         });
     }
-    let _ = tokio::time::timeout(wait, process.wait()).await;
+    let waited = settle(&process, ready, wait).await?;
     let read = excerpt(&process, max).await?;
-    describe(&process, read)
+    describe(&process, read, waited)
 }
 
 /// bash where the image has it, since models write bash; checked on each
@@ -341,6 +362,8 @@ struct ReadOutputArgs {
     offset: Option<u64>,
     tail: Option<u64>,
     wait_seconds: Option<f64>,
+    ready_port: Option<NonZeroU16>,
+    ready_output: Option<String>,
     max_bytes: Option<usize>,
 }
 
@@ -348,19 +371,43 @@ async fn read_output(daemon: &Daemon, args: Value) -> Outcome {
     let a: ReadOutputArgs = parse(args)?;
     let process = lookup(daemon, &a.process)?;
     let (wait, max) = (wait_for(a.wait_seconds, 0.0)?, max_bytes(a.max_bytes)?);
-    let read = match (a.offset, a.tail) {
-        (Some(_), Some(_)) => return Err(Failure("pass offset or tail, not both".into())),
-        (_, Some(tail)) => {
-            let _ = tokio::time::timeout(wait, process.wait()).await;
+    let ready = ready(a.ready_port, a.ready_output)?;
+    if a.offset.is_some() && a.tail.is_some() {
+        return Err(Failure("pass offset or tail, not both".into()));
+    }
+    let waited = settle(&process, ready, wait).await?;
+    let read = match a.tail {
+        Some(tail) => {
             let window = process.output().window();
             let from = window.end.saturating_sub(tail.min(max as u64)).max(window.start);
-            let mut read = collect(&process, Some(from), Duration::ZERO, max).await?;
+            let mut read = collect(&process, Some(from), max).await?;
             read.data.drain(..partial_utf8_head(&read.data));
             read
         }
-        (offset, None) => collect(&process, offset, wait, max).await?,
+        None => collect(&process, a.offset, max).await?,
     };
-    describe(&process, read)
+    describe(&process, read, waited)
+}
+
+fn ready(port: Option<NonZeroU16>, output: Option<String>) -> Result<Option<Ready>, Failure> {
+    match (port, output) {
+        (Some(_), Some(_)) => Err(Failure("pass ready_port or ready_output, not both".into())),
+        (Some(port), None) => Ok(Some(Ready::Port(port))),
+        (None, Some(text)) => Ok(Some(Ready::Output(ReadyOutput::new(text)?))),
+        (None, None) => Ok(None),
+    }
+}
+
+/// Waits up to `wait` for the process to exit, or with `ready`, to be ready
+/// first.
+async fn settle(process: &Arc<Process>, ready: Option<Ready>, wait: Duration) -> Result<Option<Waited>, Failure> {
+    match ready {
+        Some(ready) => Ok(Some(process.wait_ready(&ready, wait).await?)),
+        None => {
+            let _ = tokio::time::timeout(wait, process.wait()).await;
+            Ok(None)
+        }
+    }
 }
 
 /// Output read from a process's log.
@@ -373,19 +420,17 @@ struct Read {
     dropped: u64,
 }
 
-/// Reads up to `max` bytes of output from `from` (the oldest retained byte
-/// for `None`), waiting up to `wait` for the process to exit.
-async fn collect(process: &Arc<Process>, from: Option<u64>, wait: Duration, max: usize) -> Result<Read, Failure> {
-    let deadline = tokio::time::Instant::now() + wait;
+/// Reads up to `max` bytes of the output retained now, from `from` (the
+/// oldest retained byte for `None`).
+async fn collect(process: &Arc<Process>, from: Option<u64>, max: usize) -> Result<Read, Failure> {
     let window = process.output().window();
     let mut next = from.map_or(window.start, |f| f.min(window.end));
     let reader = process.reader(Some(next), Delivery::Lossy)?;
-    let replay = if wait.is_zero() { Replay::Snapshot } else { Replay::Follow };
-    let mut events = process.events(reader, replay);
+    let mut events = process.events(reader, Replay::Snapshot);
     let mut read = Read { data: Vec::new(), next, dropped: 0 };
     let mut ends_at_next = true;
     while read.data.len() < max {
-        let Ok(Some(event)) = tokio::time::timeout_at(deadline, events.next()).await else { break };
+        let Some(event) = events.next().await else { break };
         match event {
             Event::Output(Item::Chunk(c)) => {
                 let take = c.data.len().min(max - read.data.len());
@@ -401,11 +446,6 @@ async fn collect(process: &Arc<Process>, from: Option<u64>, wait: Duration, max:
             Event::Exited(_) => break,
         }
         read.next = next;
-    }
-    // Output beyond `max` waits for the next call; the exit is still worth
-    // waiting for.
-    if read.data.len() >= max {
-        let _ = tokio::time::timeout_at(deadline, process.wait()).await;
     }
     // A character split across reads is returned whole by the next one.
     let more = read.next < process.output().window().end || matches!(process.status(), Status::Running);
@@ -425,12 +465,12 @@ async fn excerpt(process: &Arc<Process>, max: usize) -> Result<Read, Failure> {
     let window = process.output().window();
     let end = window.end;
     if end - window.start <= max as u64 {
-        return collect(process, Some(0), Duration::ZERO, max).await;
+        return collect(process, Some(0), max).await;
     }
-    let head = collect(process, Some(0), Duration::ZERO, max / 2).await?;
+    let head = collect(process, Some(0), max / 2).await?;
     let budget = max - head.data.len();
     let from = (end - budget as u64).max(head.next);
-    let mut tail = collect(process, Some(from), Duration::ZERO, budget).await?;
+    let mut tail = collect(process, Some(from), budget).await?;
     let partial = partial_utf8_head(&tail.data);
     tail.data.drain(..partial);
     let resume = from + tail.dropped + partial as u64;
@@ -479,8 +519,9 @@ fn exit_reason(r: ExitReason) -> &'static str {
     }
 }
 
-/// A process's state and the output `read` from it.
-fn describe(process: &Process, read: Read) -> Outcome {
+/// A process's state, the output `read` from it, and how waiting for it to
+/// be ready ended.
+fn describe(process: &Process, read: Read, waited: Option<Waited>) -> Outcome {
     let id = process.id().to_string();
     let end = process.output().window().end;
     let output = String::from_utf8_lossy(&read.data).into_owned();
@@ -494,7 +535,22 @@ fn describe(process: &Process, read: Read) -> Outcome {
     if let Some(name) = process.name() {
         s["name"] = name.into();
     }
-    let mut status = match process.status() {
+    let mut status = match waited {
+        None => String::new(),
+        Some(Waited::Ready) => {
+            s["ready"] = "ready".into();
+            "[ready]\n".into()
+        }
+        Some(Waited::Exited(_)) => {
+            s["ready"] = "exited".into();
+            "[exited before it was ready]\n".into()
+        }
+        Some(Waited::TimedOut) => {
+            s["ready"] = "timed_out".into();
+            "[not ready yet]\n".into()
+        }
+    };
+    status += &match process.status() {
         Status::Running => {
             s["state"] = "running".into();
             format!("[process {id} is still running]")
@@ -589,7 +645,7 @@ async fn kill(daemon: &Daemon, args: Value) -> Outcome {
     process.signal(signal, SignalTarget::Group)?;
     let _ = tokio::time::timeout(wait, process.wait()).await;
     let end = process.output().window().end;
-    describe(&process, Read { data: Vec::new(), next: end, dropped: 0 })
+    describe(&process, Read { data: Vec::new(), next: end, dropped: 0 }, None)
 }
 
 fn signal_number(s: &str) -> Result<i32, Failure> {

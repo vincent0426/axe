@@ -130,8 +130,17 @@ enum Cmd {
         signal: String,
     },
     /// Wait for a process to exit, print why it ended and its exit code,
-    /// and exit with its status.
-    Wait { process: String },
+    /// and exit with its status. With --port or --output, return once the
+    /// process is ready instead, printing "running".
+    Wait {
+        process: String,
+        /// Ready once something listens on this TCP port.
+        #[arg(long, conflicts_with = "output")]
+        port: Option<u32>,
+        /// Ready once the output contains this text.
+        #[arg(long)]
+        output: Option<String>,
+    },
     /// Forget a finished process.
     Rm {
         process: String,
@@ -369,8 +378,10 @@ async fn run(cli: Cli) -> Result<u8, String> {
                 .map_err(status)?;
             Ok(0)
         }
-        Cmd::Wait { process } => {
-            let req = pb::WaitRequest { process: Some(process_ref(&process)) };
+        Cmd::Wait { process, port, output } => {
+            use pb::wait_request::Ready;
+            let ready = port.map(Ready::ReadyPort).or(output.map(Ready::ReadyOutput));
+            let req = pb::WaitRequest { process: Some(process_ref(&process)), ready };
             let p = c.processes.wait(req).await.map_err(status)?.into_inner();
             println!("{} {}", state(&p), p.exit.as_ref().map_or(0, |e| e.exit_code));
             Ok(exit_code(&p))
