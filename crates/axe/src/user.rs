@@ -1,5 +1,6 @@
-//! Resolving user specs against `/etc/passwd`.
+//! Resolving user specs against `/etc/passwd` and `/etc/group`.
 
+use std::collections::HashSet;
 use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
@@ -10,24 +11,30 @@ use rustix::io::Errno;
 use crate::error::{Error, Result};
 use crate::process::{Account, User};
 
-/// Sandboxed code can rewrite `/etc/passwd`; a real one is far smaller.
+/// Sandboxed code can rewrite `/etc/passwd` and `/etc/group`; real ones
+/// are far smaller.
 const MAX_FILE_BYTES: u64 = 1 << 20;
+
+/// Every process started as the user keeps its group list. The kernel takes
+/// up to 65536, which would be 256 KiB each; real accounts have a few dozen.
+const MAX_GROUPS: usize = 4096;
 
 impl User {
     /// Resolves a name, a uid, or `uid:gid`. A name or uid is looked up in
     /// `/etc/passwd`, and an entry found there becomes the user's
-    /// [`Account`]; a uid with no entry gets a gid equal to the uid. An
-    /// unknown name fails with `NotFound`.
+    /// [`Account`], with its groups from `/etc/group`; a uid with no entry
+    /// gets a gid equal to the uid. An unknown name fails with `NotFound`.
     ///
-    /// This reads a file sandboxed code may control, refusing anything but
-    /// a regular file of at most 1 MiB. It blocks, so async callers should
-    /// run it off the runtime (`spawn_blocking`).
+    /// This reads files sandboxed code may control, refusing anything but
+    /// a regular file of at most 1 MiB, and a user in more than 4096 groups.
+    /// It blocks, so async callers should run it off the runtime
+    /// (`spawn_blocking`).
     pub fn resolve(spec: &str) -> Result<User> {
-        resolve_in(Path::new("/etc/passwd"), spec)
+        resolve_in(Path::new("/etc/passwd"), Path::new("/etc/group"), spec)
     }
 }
 
-fn resolve_in(passwd: &Path, spec: &str) -> Result<User> {
+fn resolve_in(passwd: &Path, group: &Path, spec: &str) -> Result<User> {
     let numeric = |s: &str| s.parse::<u32>().ok();
     if let Some((u, g)) = spec.split_once(':') {
         return match (numeric(u), numeric(g)) {
@@ -49,7 +56,8 @@ fn resolve_in(passwd: &Path, spec: &str) -> Result<User> {
             (Some(uid), Some(gid)) => {
                 // As login does for an entry without a home directory.
                 let home = f.get(5).copied().filter(|h| !h.is_empty()).unwrap_or("/");
-                let account = Account { name: f[0].to_string(), home: home.to_string() };
+                let groups = groups_in(group, f[0], gid)?;
+                let account = Account { name: f[0].to_string(), home: home.to_string(), groups };
                 Ok(User { uid, gid, account: Some(Arc::new(account)) })
             }
             _ => Err(Error::FailedPrecondition(format!("malformed {} entry for {spec:?}", passwd.display()))),
@@ -57,6 +65,25 @@ fn resolve_in(passwd: &Path, spec: &str) -> Result<User> {
         (None, Some(uid)) => Ok(User::ids(uid, uid)),
         (None, None) => Err(Error::NotFound(format!("no such user {spec:?}"))),
     }
+}
+
+/// `gid`, then every group whose member list names `name`, each once.
+/// Malformed lines are skipped, as glibc skips them.
+fn groups_in(path: &Path, name: &str, gid: u32) -> Result<Vec<u32>> {
+    let text = read_account_file(path)?;
+    let mut groups = vec![gid];
+    let mut seen = HashSet::from([gid]);
+    for f in text.lines().map(|l| l.split(':').collect::<Vec<_>>()) {
+        let Some(g) = f.get(2).and_then(|g| g.parse::<u32>().ok()) else { continue };
+        if f.len() < 4 || !f[3].split(',').any(|m| m == name) || !seen.insert(g) {
+            continue;
+        }
+        if groups.len() == MAX_GROUPS {
+            return Err(Error::FailedPrecondition(format!("user {name:?} is in more than {MAX_GROUPS} groups")));
+        }
+        groups.push(g);
+    }
+    Ok(groups)
 }
 
 /// An account database's contents; empty if there is none.
@@ -85,59 +112,90 @@ fn read_account_file(path: &Path) -> Result<String> {
 #[cfg(test)]
 #[allow(clippy::disallowed_methods, reason = "tests build their fixtures in temporary directories")]
 mod tests {
+    use std::path::PathBuf;
     use std::time::{Duration, Instant};
 
     use super::*;
 
     const PASSWD: &str = "root:x:0:0:root:/root:/bin/sh\nalice:x:1000:1001::/home/alice:/bin/sh\nbad:x:7:oops::/:/bin/sh\n\
                           nohome:x:1002:1002:::/bin/sh\n";
+    const GROUP: &str = "root:x:0:\nalice:x:1001:\nwheel:x:10:root,alice\nbroken:x:oops:alice\ndocker:x:999:bob,alice\n\
+                         again:x:10:alice\n";
 
-    fn passwd(content: &str) -> (tempfile::TempDir, std::path::PathBuf) {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("passwd");
-        std::fs::write(&path, content).unwrap();
-        (tmp, path)
+    struct Files {
+        _tmp: tempfile::TempDir,
+        passwd: PathBuf,
+        group: PathBuf,
     }
 
-    fn account(name: &str, home: &str) -> Option<Arc<Account>> {
-        Some(Arc::new(Account { name: name.into(), home: home.into() }))
+    fn files(passwd: &str, group: &str) -> Files {
+        let tmp = tempfile::tempdir().unwrap();
+        let (p, g) = (tmp.path().join("passwd"), tmp.path().join("group"));
+        std::fs::write(&p, passwd).unwrap();
+        std::fs::write(&g, group).unwrap();
+        Files { _tmp: tmp, passwd: p, group: g }
+    }
+
+    fn account(name: &str, home: &str, groups: &[u32]) -> Option<Arc<Account>> {
+        Some(Arc::new(Account { name: name.into(), home: home.into(), groups: groups.to_vec() }))
     }
 
     #[test]
     fn resolves_names_uids_and_pairs() {
-        let (_tmp, path) = passwd(PASSWD);
-        let alice = User { uid: 1000, gid: 1001, account: account("alice", "/home/alice") };
-        assert_eq!(resolve_in(&path, "alice").unwrap(), alice);
-        assert_eq!(resolve_in(&path, "1000").unwrap(), alice);
-        assert_eq!(resolve_in(&path, "nohome").unwrap().account, account("nohome", "/"));
-        assert_eq!(resolve_in(&path, "4242").unwrap(), User::ids(4242, 4242));
-        assert_eq!(resolve_in(&path, "1000:1001").unwrap(), User::ids(1000, 1001));
-        assert!(matches!(resolve_in(&path, "nobody-here"), Err(Error::NotFound(_))));
-        assert!(matches!(resolve_in(&path, "a:b"), Err(Error::InvalidArgument(_))));
-        assert!(matches!(resolve_in(&path, "bad"), Err(Error::FailedPrecondition(_))));
-        let missing = path.with_file_name("missing");
-        assert_eq!(resolve_in(&missing, "7").unwrap(), User::ids(7, 7));
+        let f = files(PASSWD, GROUP);
+        let resolve = |spec| resolve_in(&f.passwd, &f.group, spec);
+        let alice = User { uid: 1000, gid: 1001, account: account("alice", "/home/alice", &[1001, 10, 999]) };
+        assert_eq!(resolve("alice").unwrap(), alice);
+        assert_eq!(resolve("1000").unwrap(), alice);
+        assert_eq!(resolve("nohome").unwrap().account, account("nohome", "/", &[1002]));
+        assert_eq!(resolve("4242").unwrap(), User::ids(4242, 4242));
+        assert_eq!(resolve("1000:1001").unwrap(), User::ids(1000, 1001));
+        assert!(matches!(resolve("nobody-here"), Err(Error::NotFound(_))));
+        assert!(matches!(resolve("a:b"), Err(Error::InvalidArgument(_))));
+        assert!(matches!(resolve("bad"), Err(Error::FailedPrecondition(_))));
+        let missing = f.passwd.with_file_name("missing");
+        assert_eq!(resolve_in(&missing, &missing, "7").unwrap(), User::ids(7, 7));
+        let no_groups = resolve_in(&f.passwd, &missing, "alice").unwrap();
+        assert_eq!(no_groups.account, account("alice", "/home/alice", &[1001]));
+    }
+
+    #[test]
+    fn refuses_a_user_in_too_many_groups() {
+        let group = |n: usize| (0..n).map(|i| format!("g{i}:x:{}:alice\n", 2000 + i)).collect::<String>();
+        let f = files(PASSWD, &group(MAX_GROUPS - 1));
+        let groups = resolve_in(&f.passwd, &f.group, "alice").unwrap().account.unwrap().groups.len();
+        assert_eq!(groups, MAX_GROUPS, "the primary group counts");
+        let f = files(PASSWD, &group(MAX_GROUPS));
+        assert!(matches!(resolve_in(&f.passwd, &f.group, "alice"), Err(Error::FailedPrecondition(_))));
     }
 
     #[test]
     fn refuses_a_fifo_without_blocking() {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("passwd");
-        rustix::fs::mknodat(rustix::fs::CWD, &path, FileType::Fifo, Mode::from_raw_mode(0o644), 0).unwrap();
-        let start = Instant::now();
-        assert!(matches!(resolve_in(&path, "alice"), Err(Error::FailedPrecondition(_))));
-        assert!(start.elapsed() < Duration::from_secs(1));
+        let f = files(PASSWD, GROUP);
+        for path in [&f.passwd, &f.group] {
+            std::fs::remove_file(path).unwrap();
+            rustix::fs::mknodat(rustix::fs::CWD, path, FileType::Fifo, Mode::from_raw_mode(0o644), 0).unwrap();
+            let start = Instant::now();
+            assert!(matches!(resolve_in(&f.passwd, &f.group, "alice"), Err(Error::FailedPrecondition(_))));
+            assert!(start.elapsed() < Duration::from_secs(1));
+            std::fs::remove_file(path).unwrap();
+            std::fs::write(path, if path == &f.passwd { PASSWD } else { GROUP }).unwrap();
+        }
     }
 
     #[test]
     fn refuses_symlinks_and_oversized_files() {
-        let tmp = tempfile::tempdir().unwrap();
-        let link = tmp.path().join("passwd");
-        std::os::unix::fs::symlink("/dev/zero", &link).unwrap();
-        assert!(resolve_in(&link, "alice").is_err());
+        for target in ["passwd", "group"] {
+            let f = files(PASSWD, GROUP);
+            let path = if target == "passwd" { &f.passwd } else { &f.group };
+            std::fs::remove_file(path).unwrap();
+            std::os::unix::fs::symlink("/dev/zero", path).unwrap();
+            assert!(resolve_in(&f.passwd, &f.group, "alice").is_err(), "{target}");
 
-        let big = tmp.path().join("big");
-        std::fs::write(&big, vec![b'#'; MAX_FILE_BYTES as usize + 1]).unwrap();
-        assert!(matches!(resolve_in(&big, "alice"), Err(Error::FailedPrecondition(_))));
+            std::fs::remove_file(path).unwrap();
+            std::fs::write(path, vec![b'#'; MAX_FILE_BYTES as usize + 1]).unwrap();
+            let r = resolve_in(&f.passwd, &f.group, "alice");
+            assert!(matches!(r, Err(Error::FailedPrecondition(_))), "{target}");
+        }
     }
 }

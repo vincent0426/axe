@@ -45,8 +45,9 @@ pub(super) struct Child<'a> {
     /// a process group.
     pub pty: bool,
     pub user: Option<&'a super::User>,
-    /// Drop supplementary groups along with the user, as std does as root.
-    pub drop_groups: bool,
+    /// Replace the supplementary groups with the user's along with the
+    /// user, which takes root.
+    pub set_groups: bool,
     /// `RLIMIT_*`, the soft limit and the hard limit.
     pub rlimits: &'a [(c_int, u64, u64)],
     /// Written to the child's own `oom_score_adj`, best effort.
@@ -137,7 +138,7 @@ impl Step {
             Step::Stdio => "set up stdio",
             Step::Cgroup => "join the cgroup",
             Step::Limits => "set rlimits",
-            Step::Groups => "drop supplementary groups",
+            Step::Groups => "set supplementary groups",
             Step::User => "change user",
             Step::Cwd => "change to the working directory",
             Step::Session => "start a session",
@@ -235,6 +236,7 @@ pub(super) fn spawn_as(
         _ => cgroup.map(Cgroup::procs_fd).transpose()?,
     };
     let clone3 = matches!(mode, Mode::Clone3 | Mode::Clone3Procs);
+    let groups = child.user.and_then(|u| u.account.as_deref()).map_or(&[][..], |a| &a.groups[..]);
     let ctx = Ctx {
         argv: child.argv.as_ptr(),
         envp: child.envp.as_ptr(),
@@ -245,7 +247,9 @@ pub(super) fn spawn_as(
         procs: procs.as_ref().map_or(-1, AsRawFd::as_raw_fd),
         pty: child.pty,
         user: child.user.map(|u| (u.uid, u.gid)),
-        drop_groups: child.drop_groups,
+        set_groups: child.set_groups,
+        groups: groups.as_ptr(),
+        n_groups: groups.len(),
         rlimits: child.rlimits.as_ptr(),
         n_rlimits: child.rlimits.len(),
         oom_score_adj: child.oom_score_adj.map_or(std::ptr::null(), <[u8]>::as_ptr),
@@ -356,7 +360,9 @@ struct Ctx {
     procs: RawFd,
     pty: bool,
     user: Option<(u32, u32)>,
-    drop_groups: bool,
+    set_groups: bool,
+    groups: *const u32,
+    n_groups: usize,
     rlimits: *const (c_int, u64, u64),
     n_rlimits: usize,
     oom_score_adj: *const u8,
@@ -446,8 +452,9 @@ unsafe fn exec(ctx: &Ctx) -> Result<(), (Step, c_int)> {
         }
         if let Some((uid, gid)) = ctx.user {
             // As std does: EPERM means groups cannot be changed here at all.
-            if ctx.drop_groups {
-                match check(sys(libc::SYS_setgroups, [0; 6]), Step::Groups) {
+            if ctx.set_groups {
+                let r = sys(libc::SYS_setgroups, [ctx.n_groups, ctx.groups as usize, 0, 0, 0, 0]);
+                match check(r, Step::Groups) {
                     Err((_, libc::EPERM)) | Ok(_) => {}
                     Err(e) => return Err(e),
                 }

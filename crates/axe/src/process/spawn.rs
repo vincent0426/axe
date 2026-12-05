@@ -91,7 +91,7 @@ pub(crate) fn launch(
         stdio,
         pty: matches!(command.stdio, Stdio::Pty(_)),
         user: command.user.as_ref(),
-        drop_groups: rustix::process::getuid().is_root(),
+        set_groups: rustix::process::getuid().is_root(),
         rlimits: &rlimits,
         oom_score_adj: config.oom_score_adj.as_deref().map(str::as_bytes),
     };
@@ -445,7 +445,7 @@ mod tests {
             stdio: [dev_null().unwrap(), w.as_raw_fd(), w.as_raw_fd()],
             pty: false,
             user: command.user.as_ref(),
-            drop_groups: rustix::process::getuid().is_root(),
+            set_groups: rustix::process::getuid().is_root(),
             rlimits: &rlimits,
             oom_score_adj: None,
         };
@@ -610,16 +610,20 @@ mod tests {
     }
 
     #[test]
-    fn the_child_runs_as_the_requested_user_without_extra_groups() {
+    fn the_child_runs_as_the_requested_user_with_its_groups_only() {
         if !rustix::process::getuid().is_root() {
             eprintln!("skipping: needs root");
             return;
         }
+        let groups = vec![65533, 4242, 4243];
+        let account = Account { name: "sandbox".into(), home: "/".into(), groups };
+        let with_account = User { uid: 65534, gid: 65533, account: Some(Arc::new(account)) };
         each_mode(|mode| {
             let mut c = command(&["sh", "-c", "id -u; id -G"], Path::new("/"));
             c.user = Some(User::ids(65534, 65533));
-            let ran = run(mode, &c, None).unwrap();
-            assert_eq!(ran.out, "65534\n65533\n", "{mode:?}");
+            assert_eq!(run(mode, &c, None).unwrap().out, "65534\n65533\n", "{mode:?}: no account, no groups");
+            c.user = Some(with_account.clone());
+            assert_eq!(run(mode, &c, None).unwrap().out, "65534\n65533 4242 4243\n", "{mode:?}");
         });
     }
 
@@ -628,7 +632,7 @@ mod tests {
         let print = "echo ${HOME-unset} ${USER-unset} ${LOGNAME-unset}";
         let var = |k| std::env::var(k).unwrap_or_else(|_| "unset".into());
         let inherited = format!("{} {} {}\n", var("HOME"), var("USER"), var("LOGNAME"));
-        let account = Some(Arc::new(Account { name: "sandbox".into(), home: "/home/sandbox".into() }));
+        let account = Some(Arc::new(Account { name: "sandbox".into(), home: "/home/sandbox".into(), groups: vec![] }));
         let run_as = |user: User, env: &[(&str, &str)]| {
             let mut c = command(&["sh", "-c", print], Path::new("/"));
             c.user = Some(user);

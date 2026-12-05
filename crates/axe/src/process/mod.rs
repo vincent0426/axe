@@ -164,6 +164,9 @@ impl User {
 pub struct Account {
     pub name: String,
     pub home: String,
+    /// The supplementary groups, as `initgroups` finds them: the primary
+    /// gid, then every group in `/etc/group` that lists the name.
+    pub groups: Vec<u32>,
 }
 
 impl Command {
