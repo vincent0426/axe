@@ -254,6 +254,69 @@ fn file_header(path: &str, len: usize) -> tar::Header {
 
 const LIMITS: ExtractLimits = ExtractLimits { max_entries: 100, max_bytes: 1 << 20 };
 
+#[derive(Debug, PartialEq)]
+enum Packed {
+    Dir,
+    File(Vec<u8>),
+    Symlink(std::path::PathBuf),
+}
+
+fn unpack(archive: &[u8]) -> Vec<(String, Packed)> {
+    let mut out = Vec::new();
+    for e in tar::Archive::new(archive).entries().unwrap() {
+        let mut e = e.unwrap();
+        let path = e.path().unwrap().to_string_lossy().into_owned();
+        let kind = e.header().entry_type();
+        let packed = if kind.is_dir() {
+            Packed::Dir
+        } else if kind.is_symlink() {
+            Packed::Symlink(e.link_name().unwrap().unwrap().into_owned())
+        } else {
+            assert!(kind.is_file(), "{path} is a {kind:?}");
+            let mut data = Vec::new();
+            std::io::Read::read_to_end(&mut e, &mut data).unwrap();
+            Packed::File(data)
+        };
+        out.push((path, packed));
+    }
+    out
+}
+
+#[test]
+fn archives_hold_the_tree_and_keep_symlinks_as_links() {
+    let sb = Sandbox::new();
+    let long = "n".repeat(150);
+    sb.put("tree/a.txt", b"alpha");
+    sb.put(&format!("tree/sub/{long}/deep.bin"), &[0, 1, 2, 255]);
+    sb.root.mkdir("tree/empty", 0o700, false).unwrap();
+    symlink("sub", sb.host("tree/inside")).unwrap();
+    symlink(sb.outside.join("secret"), sb.host("tree/outside")).unwrap();
+    let _socket = std::os::unix::net::UnixListener::bind(sb.host("tree/socket")).unwrap();
+
+    let mut archive = Vec::new();
+    std::io::copy(&mut sb.root.archive_tar("tree").unwrap(), &mut archive).unwrap();
+    assert_eq!(
+        unpack(&archive),
+        vec![
+            ("a.txt".into(), Packed::File(b"alpha".to_vec())),
+            ("empty".into(), Packed::Dir),
+            ("inside".into(), Packed::Symlink("sub".into())),
+            ("outside".into(), Packed::Symlink(sb.outside.join("secret"))),
+            ("sub".into(), Packed::Dir),
+            (format!("sub/{long}"), Packed::Dir),
+            (format!("sub/{long}/deep.bin"), Packed::File(vec![0, 1, 2, 255])),
+        ]
+    );
+
+    let deep = vec!["d".repeat(250); 17].join("/");
+    sb.root.mkdir(&format!("tree/{deep}"), 0o755, true).unwrap();
+    let mut partial = Vec::new();
+    let failed = std::io::copy(&mut sb.root.archive_tar("tree").unwrap(), &mut partial).unwrap_err();
+    assert!(matches!(failed.downcast::<Error>(), Ok(Error::InvalidArgument(_))));
+    assert!(!partial.is_empty(), "entries before the failure were read");
+    assert!(!partial.ends_with(&[0; 1024]), "a failed archive must not end like a complete one");
+}
+
 #[test]
 fn extract_unpacks_plain_and_gzipped_archives() {
     let sb = Sandbox::new();

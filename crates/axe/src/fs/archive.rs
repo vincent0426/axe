@@ -1,16 +1,21 @@
-//! Unpacking tar archives into a confined directory.
+//! Tar archives of confined directories: unpacking them, and packing them.
 
 use std::cell::Cell;
 use std::ffi::{OsStr, OsString};
+use std::fs::File;
 use std::io::{self, Read};
 use std::os::fd::OwnedFd;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path};
 use std::rc::Rc;
 
 use rustix::fs::{AtFlags, FileType, Mode, OFlags};
 use rustix::io::Errno;
 
-use super::{Final, Owner, PendingWrite, Root, WriteMode, chmod_path_fd, clean, errno, open_dir, safe_mode};
+use super::{
+    Final, Owner, PendingWrite, Root, Walk, WriteMode, chmod_path_fd, clean, errno, open_dir, open_subdir,
+    read_dir_names, safe_mode,
+};
 use crate::error::{Error, Result};
 
 /// Archive bytes one entry may take before its data: its header blocks and
@@ -19,6 +24,10 @@ use crate::error::{Error, Result};
 /// target in both GNU and PAX form.
 pub const ENTRY_OVERHEAD: u64 = 32 << 10;
 const BLOCK: u64 = 512;
+/// The longest path a packed archive stores, relative to the packed
+/// directory. It bounds the long-name record written for the path, and the
+/// depth of the walk.
+const MAX_PACKED_PATH: usize = 4096;
 
 /// Limits on one archive: the entry count, and the bytes of entry data. On
 /// top of its data, each entry may use [`ENTRY_OVERHEAD`] bytes of the
@@ -138,6 +147,253 @@ impl Root {
         }
         Ok(())
     }
+}
+
+impl Root {
+    /// A tar archive of the contents of the directory at `request`, built as
+    /// it is read. See [`TarArchive`].
+    pub fn archive_tar(&self, request: &str) -> Result<TarArchive> {
+        let dir = open_dir(&self.locate(request, Final::Follow, false)?)?;
+        let names = sorted_names(&dir)?;
+        Ok(TarArchive {
+            walk: Walk::new(dir, names, 0)?,
+            prefix: Vec::new(),
+            headers: tar::Builder::new(Vec::new()),
+            ready: Vec::new(),
+            at: 0,
+            data: None,
+            state: State::Walking,
+        })
+    }
+}
+
+/// A tar archive of a directory, built one entry at a time as it is read,
+/// so memory holds one entry's header records, never the archive.
+///
+/// Entries come in lexical order, each directory before its contents, with
+/// paths relative to the directory. Symlinks are stored as symlinks and
+/// never followed. FIFOs, sockets and devices are left out, and hard links
+/// are stored as separate files. The archive is not a snapshot: entries
+/// created or removed during the walk may or may not appear. A file is
+/// stored with the size it had when it was opened; bytes appended later are
+/// left out, and a file that shrinks first fails the archive with
+/// `Conflict`. A path longer than 4096 bytes fails it with
+/// `InvalidArgument`.
+///
+/// A read error carries an [`Error`] as its inner error. After one, every
+/// read fails, so the end-of-archive marker never follows a failure.
+pub struct TarArchive {
+    walk: Walk<usize>,
+    /// The archive path of the walk's directory. Each level records its
+    /// parent's length.
+    prefix: Vec<u8>,
+    /// Encodes headers, with their long-name and long-link records, into its
+    /// buffer.
+    headers: tar::Builder<Vec<u8>>,
+    /// Archive bytes not yet read, from `at`.
+    ready: Vec<u8>,
+    at: usize,
+    /// The file whose data follows the header in `ready`.
+    data: Option<FileData>,
+    state: State,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum State {
+    Walking,
+    /// The walk is over and `ready` holds the end-of-archive marker.
+    Ended,
+    Failed,
+}
+
+/// What follows the header of one packed entry.
+enum Packed {
+    Nothing,
+    File(FileData),
+    /// The directory, opened, whose entries come next.
+    Directory(OwnedFd),
+}
+
+/// The data of a file entry, whose header has promised `size` bytes.
+struct FileData {
+    file: File,
+    path: String,
+    size: u64,
+    left: u64,
+}
+
+impl Read for TarArchive {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.state == State::Failed {
+            return Err(io::Error::other(Error::FailedPrecondition("the archive already failed".into())));
+        }
+        self.fill(buf).map_err(|e| {
+            self.state = State::Failed;
+            io::Error::other(e)
+        })
+    }
+}
+
+impl TarArchive {
+    fn fill(&mut self, buf: &mut [u8]) -> Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            if self.at < self.ready.len() {
+                let n = buf.len().min(self.ready.len() - self.at);
+                buf[..n].copy_from_slice(&self.ready[self.at..self.at + n]);
+                self.at += n;
+                return Ok(n);
+            }
+            if let Some(data) = &mut self.data {
+                let max = buf.len().min(usize::try_from(data.left).unwrap_or(usize::MAX));
+                if max > 0 {
+                    let n = data.file.read(&mut buf[..max]).map_err(|e| Error::io("read", e))?;
+                    if n == 0 {
+                        return Err(Error::Conflict(format!("{} shrank while it was archived", data.path)));
+                    }
+                    data.left -= n as u64;
+                    return Ok(n);
+                }
+                let pad = (BLOCK - data.size % BLOCK) % BLOCK;
+                self.data = None;
+                self.queue(pad as usize);
+                continue;
+            }
+            if self.state == State::Ended {
+                return Ok(0);
+            }
+            self.advance()?;
+        }
+    }
+
+    /// Queues `zeros` zero bytes to be read next.
+    fn queue(&mut self, zeros: usize) {
+        self.ready.clear();
+        self.ready.resize(zeros, 0);
+        self.at = 0;
+    }
+
+    /// Takes one step of the walk: packs the next entry, leaves a directory,
+    /// or ends the archive.
+    fn advance(&mut self) -> Result<()> {
+        let Some(name) = self.walk.next_name() else {
+            match self.walk.ascend()? {
+                Some(len) => self.prefix.truncate(len),
+                None => {
+                    self.queue(2 * BLOCK as usize);
+                    self.state = State::Ended;
+                }
+            }
+            return Ok(());
+        };
+        let parent = self.prefix.len();
+        if parent > 0 {
+            self.prefix.push(b'/');
+        }
+        self.prefix.extend_from_slice(name.as_bytes());
+        if self.prefix.len() > MAX_PACKED_PATH {
+            return Err(Error::InvalidArgument(format!(
+                "a path in the archive is longer than {MAX_PACKED_PATH} bytes; archive a subdirectory"
+            )));
+        }
+        let path = Path::new(OsStr::from_bytes(&self.prefix));
+        let packed = pack(&mut self.headers, self.walk.dir(), &name, path)?;
+        self.ready.clear();
+        std::mem::swap(&mut self.ready, self.headers.get_mut());
+        self.at = 0;
+        match packed {
+            Packed::Directory(child) => {
+                let names = sorted_names(&child)?;
+                self.walk.descend(child, names, parent)?;
+            }
+            Packed::File(data) => {
+                self.data = Some(data);
+                self.prefix.truncate(parent);
+            }
+            Packed::Nothing => self.prefix.truncate(parent),
+        }
+        Ok(())
+    }
+}
+
+fn sorted_names(dir: &OwnedFd) -> Result<Vec<OsString>> {
+    let mut names = read_dir_names(dir)?;
+    names.sort();
+    Ok(names)
+}
+
+/// Writes the header of `name` in `dir`, archived as `path`, into
+/// `headers`. An entry removed since its directory was read, or a FIFO, socket or
+/// device, writes nothing.
+fn pack(headers: &mut tar::Builder<Vec<u8>>, dir: &OwnedFd, name: &OsStr, path: &Path) -> Result<Packed> {
+    let encode = |e| Error::io("encode archive header", e);
+    let st = match rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(st) => st,
+        Err(Errno::NOENT) => return Ok(Packed::Nothing),
+        Err(e) => return Err(errno("stat", e)),
+    };
+    match FileType::from_raw_mode(st.st_mode) {
+        FileType::Directory => {
+            let child = match open_subdir(dir, name) {
+                Ok(fd) => fd,
+                Err(Errno::NOENT) => return Ok(Packed::Nothing),
+                Err(e) => return Err(errno("open directory", e)),
+            };
+            let st = rustix::fs::fstat(&child).map_err(|e| errno("stat", e))?;
+            headers.append_data(&mut header(&st, tar::EntryType::Directory, 0), path, io::empty()).map_err(encode)?;
+            Ok(Packed::Directory(child))
+        }
+        FileType::RegularFile => {
+            // Non-blocking and rechecked: the entry may have been swapped for a FIFO since the stat.
+            let fd = match rustix::fs::openat(
+                dir,
+                name,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+                Mode::empty(),
+            ) {
+                Ok(fd) => fd,
+                Err(Errno::NOENT) => return Ok(Packed::Nothing),
+                Err(e) => return Err(errno("open", e)),
+            };
+            let st = rustix::fs::fstat(&fd).map_err(|e| errno("stat", e))?;
+            if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+                return Ok(Packed::Nothing);
+            }
+            let size = st.st_size as u64;
+            // Only the header: the data is read later, a buffer at a time.
+            headers.append_data(&mut header(&st, tar::EntryType::Regular, size), path, io::empty()).map_err(encode)?;
+            Ok(Packed::File(FileData {
+                file: File::from(fd),
+                path: path.to_string_lossy().into_owned(),
+                size,
+                left: size,
+            }))
+        }
+        FileType::Symlink => {
+            let target = match rustix::fs::readlinkat(dir, name, Vec::new()) {
+                Ok(t) => t,
+                Err(Errno::NOENT) => return Ok(Packed::Nothing),
+                Err(e) => return Err(errno("readlink", e)),
+            };
+            let target = Path::new(OsStr::from_bytes(target.as_bytes()));
+            headers.append_link(&mut header(&st, tar::EntryType::Symlink, 0), path, target).map_err(encode)?;
+            Ok(Packed::Nothing)
+        }
+        _ => Ok(Packed::Nothing),
+    }
+}
+
+fn header(st: &rustix::fs::Stat, kind: tar::EntryType, size: u64) -> tar::Header {
+    let mut h = tar::Header::new_gnu();
+    h.set_entry_type(kind);
+    h.set_mode(st.st_mode & 0o7777);
+    h.set_uid(st.st_uid.into());
+    h.set_gid(st.st_gid.into());
+    h.set_mtime(u64::try_from(st.st_mtime).unwrap_or(0));
+    h.set_size(size);
+    h
 }
 
 /// Resolves `rel` (already clean and relative) inside `dest`, refusing any
