@@ -366,16 +366,16 @@ fn processes_are_listed_with_long_commands_cut_short() {
 #[test]
 fn output_larger_than_max_bytes_is_read_in_pieces_without_splitting_characters() {
     let d = start(false, &[]);
-    let (s, first) = d.data("run", json!({ "command": "printf 'aé%.0s' $(seq 100)", "max_bytes": 100 }));
-    assert!(s["next_offset"].as_u64().unwrap() <= 100 && !first.contains('\u{fffd}'), "{first}");
+    let (s, excerpt) = d.data("run", json!({ "command": "printf 'aé%.0s' $(seq 100)", "max_bytes": 100 }));
+    assert!(!excerpt.contains('\u{fffd}'), "{excerpt}");
     assert_eq!(
         (s["state"].as_str(), s["output_end"].as_u64()),
         (Some("exited"), Some(300)),
         "run waits for the exit past max_bytes"
     );
     let id = s["id"].clone();
-    let mut all = first;
-    let mut offset = s["next_offset"].as_u64().unwrap();
+    let mut all = String::new();
+    let mut offset = 0;
     while offset < 300 {
         let (s, piece) =
             d.data("read_output", json!({ "process": id, "offset": offset, "max_bytes": 99, "wait_seconds": 5 }));
@@ -384,6 +384,24 @@ fn output_larger_than_max_bytes_is_read_in_pieces_without_splitting_characters()
         offset = s["next_offset"].as_u64().unwrap();
     }
     assert_eq!(all, "aé".repeat(100));
+}
+
+#[test]
+fn run_returns_the_start_and_the_end_of_output_larger_than_max_bytes() {
+    let d = start(false, &[]);
+    let command = "echo first line; head -c 100000 /dev/zero | tr '\\0' x; echo; echo last line; sleep 1; echo later";
+    let (s, text) = d.data("run", json!({ "command": command, "max_bytes": 1000, "wait_seconds": 0.5 }));
+    assert_eq!(s["state"], "running", "{text}");
+    assert!(text.starts_with("first line\n") && text.ends_with("x\nlast line\n"), "{text}");
+    assert!(text.len() < 1100, "{} bytes", text.len());
+    let omitted = text.lines().find(|l| l.contains("left out")).unwrap();
+    let from: u64 = omitted.rsplit("offset ").next().unwrap().split(' ').next().unwrap().parse().unwrap();
+    let (_, gap) = d.data("read_output", json!({ "process": s["id"], "offset": from, "max_bytes": 10 }));
+    assert_eq!(gap, "x".repeat(10), "{omitted}");
+
+    let (s, later) =
+        d.data("read_output", json!({ "process": s["id"], "offset": s["next_offset"], "wait_seconds": 10 }));
+    assert_eq!((s["state"].as_str(), later.as_str()), (Some("exited"), "later\n"));
 }
 
 #[test]

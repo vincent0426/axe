@@ -14,6 +14,7 @@ All notable changes to AXE are recorded here. The format follows [Keep a Changel
 
 ### Changed
 
+- MCP `run` returns the start and the end of output larger than `max_bytes`, half each, with a line naming the bytes left out between them. It returned only the start, so an agent lost the error a failing build prints last.
 - MCP `run` runs commands with `bash -c` when the sandbox has `/bin/bash`, and with `/bin/sh -c` otherwise. Agents write bash syntax such as `[[ ]]`, which failed where `/bin/sh` is dash, as on Debian and Ubuntu images.
 - MCP `list_processes` shows the first 200 bytes of each command argument, so commands that carried whole scripts no longer fill the agent's context.
 - MCP `send_input` fails while the process has not read the input an earlier call left writing in the background, instead of queuing another write, so a process that never reads cannot make axed hold any amount of input.

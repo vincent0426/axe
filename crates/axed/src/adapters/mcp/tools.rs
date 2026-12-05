@@ -46,7 +46,8 @@ pub fn list() -> Value {
             "name": "run",
             "title": "Run a command",
             "description": "Runs a shell command (bash -c, or /bin/sh -c without bash) in the sandbox and waits up to wait_seconds for it to \
-                exit, returning its exit status and combined stdout and stderr. A command still running then keeps \
+                exit, returning its exit status and combined stdout and stderr: all of it, or its first and last \
+                max_bytes / 2 when there is more. A command still running then keeps \
                 running in the background: continue with read_output from next_offset, send it input with \
                 send_input if keep_input_open was set, or stop it with kill.",
             "inputSchema": {
@@ -319,7 +320,8 @@ async fn run(daemon: &Daemon, args: Value) -> Outcome {
             }
         });
     }
-    let read = collect(&process, Some(0), wait, max).await?;
+    let _ = tokio::time::timeout(wait, process.wait()).await;
+    let read = excerpt(&process, max).await?;
     describe(&process, read)
 }
 
@@ -353,9 +355,7 @@ async fn read_output(daemon: &Daemon, args: Value) -> Outcome {
             let window = process.output().window();
             let from = window.end.saturating_sub(tail.min(max as u64)).max(window.start);
             let mut read = collect(&process, Some(from), Duration::ZERO, max).await?;
-            // Start at a character boundary, not in the middle of one.
-            let partial = read.data.iter().take(3).take_while(|b| *b & 0xC0 == 0x80).count();
-            read.data.drain(..partial);
+            read.data.drain(..partial_utf8_head(&read.data));
             read
         }
         (offset, None) => collect(&process, offset, wait, max).await?,
@@ -415,6 +415,41 @@ async fn collect(process: &Arc<Process>, from: Option<u64>, wait: Duration, max:
         read.next -= cut as u64;
     }
     Ok(read)
+}
+
+/// The output retained since the process started if it fits in `max`
+/// bytes, or else its first and last `max / 2` bytes, since an error is
+/// usually at the end, with a line between them saying how to read what was
+/// left out.
+async fn excerpt(process: &Arc<Process>, max: usize) -> Result<Read, Failure> {
+    let window = process.output().window();
+    let end = window.end;
+    if end - window.start <= max as u64 {
+        return collect(process, Some(0), Duration::ZERO, max).await;
+    }
+    let head = collect(process, Some(0), Duration::ZERO, max / 2).await?;
+    let budget = max - head.data.len();
+    let from = (end - budget as u64).max(head.next);
+    let mut tail = collect(process, Some(from), Duration::ZERO, budget).await?;
+    let partial = partial_utf8_head(&tail.data);
+    tail.data.drain(..partial);
+    let resume = from + tail.dropped + partial as u64;
+    let mut data = head.data;
+    if !data.ends_with(b"\n") {
+        data.push(b'\n');
+    }
+    data.extend_from_slice(
+        format!("[bytes {}-{resume} left out: read_output with offset {} returns them]\n", head.next, head.next)
+            .as_bytes(),
+    );
+    data.extend_from_slice(&tail.data);
+    Ok(Read { data, next: tail.next, dropped: head.dropped + tail.dropped })
+}
+
+/// The length of the end of a UTF-8 sequence at the start of `b`, cut off
+/// from the character it belongs to.
+fn partial_utf8_head(b: &[u8]) -> usize {
+    b.iter().take(3).take_while(|byte| *byte & 0xC0 == 0x80).count()
 }
 
 /// The length of a UTF-8 sequence cut off at the end of `b`.
