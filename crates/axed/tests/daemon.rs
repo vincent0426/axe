@@ -263,7 +263,7 @@ async fn run_without_detach_kills_the_tree_when_the_stream_ends() {
     let mut procs = ProcessesClient::new(d.channel.clone());
     let run = pb::RunRequest {
         start: Some(pb::StartRequest { spec: Some(spec("sleep 60 & echo $!; wait")), ..Default::default() }),
-        detach: false,
+        ..Default::default()
     };
     let mut stream = procs.run(run).await.unwrap().into_inner();
     let mut line = Vec::new();
@@ -1247,7 +1247,7 @@ async fn quiet_grpc_calls_outlast_the_idle_timeout() {
     let mut procs = ProcessesClient::new(d.channel.clone());
     let run = pb::RunRequest {
         start: Some(pb::StartRequest { spec: Some(spec("sleep 1.5; echo done")), ..Default::default() }),
-        detach: false,
+        ..Default::default()
     };
     let mut stream = procs.run(run).await.unwrap().into_inner();
     let (mut out, mut exited) = (Vec::new(), false);
@@ -1260,6 +1260,89 @@ async fn quiet_grpc_calls_outlast_the_idle_timeout() {
     }
     assert_eq!(out, b"done\n");
     assert!(exited);
+}
+
+fn kind(e: &pb::ProcessEvent) -> &'static str {
+    match e.event {
+        Some(pb::process_event::Event::Started(_)) => "started",
+        Some(pb::process_event::Event::Output(_)) => "output",
+        Some(pb::process_event::Event::Gap(_)) => "gap",
+        Some(pb::process_event::Event::Exited(_)) => "exited",
+        Some(pb::process_event::Event::Heartbeat(_)) => "heartbeat",
+        None => "none",
+    }
+}
+
+/// The kinds of `events` in order, each run of one kind collapsed.
+fn kinds(events: &[pb::ProcessEvent]) -> Vec<&'static str> {
+    let mut kinds: Vec<_> = events.iter().map(kind).collect();
+    kinds.dedup();
+    kinds
+}
+
+async fn collect(stream: tonic::Streaming<pb::ProcessEvent>) -> Vec<pb::ProcessEvent> {
+    stream.map(|e| e.unwrap()).collect().await
+}
+
+fn seconds(seconds: i64, nanos: i32) -> Option<prost_types::Duration> {
+    Some(prost_types::Duration { seconds, nanos })
+}
+
+#[tokio::test]
+async fn quiet_attaches_carry_heartbeats_only_when_asked() {
+    let d = start(&[]).await;
+    let mut procs = ProcessesClient::new(d.channel.clone());
+    let p = procs
+        .start(pb::StartRequest { spec: Some(spec("sleep 2.5; echo done")), ..Default::default() })
+        .await
+        .unwrap()
+        .into_inner();
+    let attach = |heartbeat_interval| pb::AttachRequest {
+        process: Some(by_id(&p.id)),
+        heartbeat_interval,
+        ..Default::default()
+    };
+    let beating = procs.clone().attach(attach(seconds(0, 1))).await.unwrap().into_inner();
+    let plain = procs.attach(attach(None)).await.unwrap().into_inner();
+    let (beating, plain) = tokio::join!(collect(beating), collect(plain));
+    assert_eq!(kinds(&beating), ["started", "heartbeat", "output", "exited"]);
+    let beats = beating.iter().filter(|e| kind(e) == "heartbeat").count();
+    assert!(beats <= 3, "{beats} heartbeats in 2.5s: the interval was not raised to 1s");
+    assert_eq!(kinds(&plain), ["started", "output", "exited"]);
+}
+
+#[tokio::test]
+async fn quiet_runs_carry_heartbeats() {
+    let d = start(&[]).await;
+    let mut procs = ProcessesClient::new(d.channel.clone());
+    let run = pb::RunRequest {
+        start: Some(pb::StartRequest { spec: Some(spec("sleep 1.5")), ..Default::default() }),
+        heartbeat_interval: seconds(1, 0),
+        ..Default::default()
+    };
+    let events = collect(procs.run(run).await.unwrap().into_inner()).await;
+    assert_eq!(kinds(&events), ["started", "heartbeat", "exited"]);
+}
+
+#[tokio::test]
+async fn quiet_watches_carry_heartbeats() {
+    let d = start(&[]).await;
+    let mut files = FilesClient::new(d.channel.clone());
+    let req = pb::WatchRequest { path: ".".into(), heartbeat_interval: seconds(1, 0), ..Default::default() };
+    let mut watch = files.watch(req).await.unwrap().into_inner();
+    let started = watch.next().await.unwrap().unwrap().event;
+    assert!(matches!(started, Some(pb::watch_event::Event::Started(_))));
+    let next = tokio::time::timeout(Duration::from_secs(5), watch.next()).await.expect("no heartbeat");
+    let next = next.unwrap().unwrap().event;
+    assert!(matches!(next, Some(pb::watch_event::Event::Heartbeat(_))), "{next:?}");
+}
+
+#[tokio::test]
+async fn negative_heartbeat_intervals_are_refused() {
+    let d = start(&[]).await;
+    let mut files = FilesClient::new(d.channel.clone());
+    let req = pb::WatchRequest { path: ".".into(), heartbeat_interval: seconds(-1, 0), ..Default::default() };
+    assert_eq!(files.watch(req).await.unwrap_err().code(), tonic::Code::InvalidArgument);
 }
 
 /// A multipart upload that stops mid-part gets its error, and the
@@ -1545,7 +1628,7 @@ async fn info_with(d: &Daemon, token: &str) -> Result<(), tonic::Status> {
 async fn exits_report_why_the_process_ended() {
     let d = start(&[]).await;
     let mut procs = ProcessesClient::new(d.channel.clone());
-    let run = pb::RunRequest { start: Some(start_request(spec("echo up; sleep 60"))), detach: false };
+    let run = pb::RunRequest { start: Some(start_request(spec("echo up; sleep 60"))), ..Default::default() };
     let mut stream = procs.run(run).await.unwrap().into_inner();
     let Some(Ok(pb::ProcessEvent { event: Some(pb::process_event::Event::Started(p)) })) = stream.next().await else {
         panic!("the stream did not start with the process")

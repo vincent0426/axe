@@ -321,7 +321,7 @@ async fn run(cli: Cli) -> Result<u8, String> {
                 .processes
                 .run(pb::RunRequest {
                     start: Some(pb::StartRequest { spec: Some(spec(&s, true)), ..Default::default() }),
-                    detach: false,
+                    ..Default::default()
                 })
                 .await
                 .map_err(status)?
@@ -339,6 +339,7 @@ async fn run(cli: Cli) -> Result<u8, String> {
                     from_offset: from,
                     lossy: true,
                     no_follow: !keep,
+                    ..Default::default()
                 })
                 .await
                 .map_err(status)?
@@ -382,7 +383,12 @@ async fn run(cli: Cli) -> Result<u8, String> {
             Ok(0)
         }
         Cmd::Watch { path, recursive } => {
-            let mut stream = c.files.watch(pb::WatchRequest { path, recursive }).await.map_err(status)?.into_inner();
+            let mut stream = c
+                .files
+                .watch(pb::WatchRequest { path, recursive, ..Default::default() })
+                .await
+                .map_err(status)?
+                .into_inner();
             while let Some(ev) = stream.next().await {
                 match ev.map_err(status)?.event {
                     Some(pb::watch_event::Event::Change(ch)) => {
@@ -598,7 +604,7 @@ fn print_event(ev: pb::ProcessEvent) -> Option<u8> {
             None
         }
         pb::process_event::Event::Exited(p) => Some(exit_code(&p)),
-        pb::process_event::Event::Started(_) => None,
+        pb::process_event::Event::Started(_) | pb::process_event::Event::Heartbeat(_) => None,
     }
 }
 
@@ -611,7 +617,12 @@ async fn attach_to(
 ) -> Result<u8, String> {
     let stream = c
         .processes
-        .attach(pb::AttachRequest { process: Some(process_ref(process)), from_offset: from, lossy, no_follow: false })
+        .attach(pb::AttachRequest {
+            process: Some(process_ref(process)),
+            from_offset: from,
+            lossy,
+            ..Default::default()
+        })
         .await
         .map_err(status)?
         .into_inner();

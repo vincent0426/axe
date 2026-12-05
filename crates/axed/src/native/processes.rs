@@ -16,6 +16,7 @@ use tonic::{Code, Request, Response, Status, Streaming};
 use crate::Daemon;
 use crate::errors::{status, with_reason};
 use crate::exec::{self, EventStream, async_stream};
+use crate::native::{heartbeat_interval, with_heartbeats};
 
 pub struct Processes {
     daemon: Arc<Daemon>,
@@ -202,13 +203,15 @@ fn follow(
     instance: String,
     replay: Replay,
     owner: Option<Owned>,
+    heartbeat: Option<Duration>,
 ) -> EventStream<pb::ProcessEvent> {
-    async_stream(move |tx| async move {
+    let events = async_stream(move |tx| async move {
         let _owner = owner;
         tx.send(event(pb::process_event::Event::Started(describe(&process, &instance)))).await?;
         let exited = |_| event(pb::process_event::Event::Exited(describe(&process, &instance)));
         exec::replay(&tx, process.events(reader, replay), |item| Some(output_event(item)), exited).await
-    })
+    });
+    with_heartbeats(events, heartbeat, || event(pb::process_event::Event::Heartbeat(pb::Heartbeat {})))
 }
 
 #[tonic::async_trait]
@@ -224,13 +227,14 @@ impl pb::processes_server::Processes for Processes {
 
     async fn run(&self, req: Request<pb::RunRequest>) -> Result<Response<Self::RunStream>, Status> {
         let req = req.into_inner();
+        let heartbeat = heartbeat_interval(req.heartbeat_interval)?;
         let (cmd, opts) = self.start_command(req.start.unwrap_or_default()).await?;
         let opts = SpawnOptions { attach: Some(Delivery::Lossless), ..opts };
         let (process, reader) = self.daemon.supervisor.spawn(cmd, opts).map_err(status)?;
         let owner = (!req.detach).then(|| Owned::new(Arc::clone(&process)));
         let instance = self.daemon.supervisor.lifecycle().instance().to_string();
         #[allow(clippy::expect_used, reason = "an invariant of this function; a failure is a bug, not input")]
-        Ok(Response::new(follow(process, reader.expect("attached"), instance, Replay::Follow, owner)))
+        Ok(Response::new(follow(process, reader.expect("attached"), instance, Replay::Follow, owner, heartbeat)))
     }
 
     async fn exec(&self, req: Request<pb::ExecRequest>) -> Result<Response<pb::ExecResponse>, Status> {
@@ -258,12 +262,13 @@ impl pb::processes_server::Processes for Processes {
 
     async fn attach(&self, req: Request<pb::AttachRequest>) -> Result<Response<Self::AttachStream>, Status> {
         let req = req.into_inner();
+        let heartbeat = heartbeat_interval(req.heartbeat_interval)?;
         let process = self.lookup(req.process.as_ref())?;
         let delivery = if req.lossy { Delivery::Lossy } else { Delivery::Lossless };
         let reader = process.reader(req.from_offset, delivery).map_err(status)?;
         let instance = self.daemon.supervisor.lifecycle().instance().to_string();
         let replay = if req.no_follow { Replay::Snapshot } else { Replay::Follow };
-        Ok(Response::new(follow(process, reader, instance, replay, None)))
+        Ok(Response::new(follow(process, reader, instance, replay, None, heartbeat)))
     }
 
     async fn wait(&self, req: Request<pb::WaitRequest>) -> Result<Response<pb::Process>, Status> {

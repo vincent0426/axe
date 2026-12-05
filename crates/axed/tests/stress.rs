@@ -167,8 +167,13 @@ async fn hundreds_of_concurrent_processes_deliver_every_byte_or_an_exact_gap() {
             let mut procs = d.procs();
             async move {
                 procs.wait(pb::WaitRequest { process: Some(by_id(&id)) }).await.unwrap();
-                let req =
-                    pb::AttachRequest { process: Some(by_id(&id)), from_offset: Some(0), lossy: true, no_follow: true };
+                let req = pb::AttachRequest {
+                    process: Some(by_id(&id)),
+                    from_offset: Some(0),
+                    lossy: true,
+                    no_follow: true,
+                    ..Default::default()
+                };
                 let mut stream = procs.attach(req).await.unwrap().into_inner();
                 let (mut gap, mut data) = (0u64, 0u64);
                 while let Some(ev) = stream.next().await {
@@ -206,7 +211,7 @@ async fn a_storm_of_dropped_run_streams_kills_every_tree_and_leaks_nothing() {
     for _ in 0..N {
         let run = pb::RunRequest {
             start: Some(pb::StartRequest { spec: Some(spec("sleep 300 & sleep 300 & wait")), ..Default::default() }),
-            detach: false,
+            ..Default::default()
         };
         let mut s = d.procs().run(run).await.unwrap().into_inner();
         s.next().await.unwrap().unwrap();
@@ -468,7 +473,8 @@ async fn soak_step(d: &Daemon, mcp: &Path, worker: u64, i: u64) {
         3 => {
             // A Run stream dropped mid-run: the owner is gone, so is the process.
             let start = pb::StartRequest { spec: Some(spec("sleep 300")), ..Default::default() };
-            let mut s = procs.run(pb::RunRequest { start: Some(start), detach: false }).await.unwrap().into_inner();
+            let mut s =
+                procs.run(pb::RunRequest { start: Some(start), ..Default::default() }).await.unwrap().into_inner();
             let Some(pb::process_event::Event::Started(p)) = s.next().await.unwrap().unwrap().event else {
                 panic!("Run did not start with the process")
             };
@@ -511,7 +517,7 @@ async fn soak_step(d: &Daemon, mcp: &Path, worker: u64, i: u64) {
             let make = pb::MakeDirRequest { path: dir.clone(), parents: true, ..Default::default() };
             let _ = files.make_dir(make).await;
             let mut watch =
-                files.watch(pb::WatchRequest { path: dir.clone(), recursive: false }).await.unwrap().into_inner();
+                files.watch(pb::WatchRequest { path: dir.clone(), ..Default::default() }).await.unwrap().into_inner();
             watch.next().await.unwrap().unwrap();
             let req = pb::ExecRequest { spec: Some(spec(&format!("touch {dir}/{i}"))), ..Default::default() };
             procs.exec(req).await.unwrap();

@@ -153,6 +153,10 @@ message RunRequest {
   StartRequest start = 1;
   // Keep the process running if the stream ends before it exits.
   bool detach = 2;
+  // Send a heartbeat after this long without any other event, so proxies
+  // that cut idle streams keep this one open. Unset or zero sends none;
+  // anything shorter than 1s means 1s.
+  google.protobuf.Duration heartbeat_interval = 3;
 }
 
 message ExecRequest {
@@ -288,12 +292,17 @@ message Gap {
   uint64 to_offset = 2;
 }
 
+// Sent on a stream that asked for heartbeats and has been quiet for the
+// interval. It carries nothing and is not part of the output log.
+message Heartbeat {}
+
 message ProcessEvent {
   oneof event {
     Process started = 1;
     Output output = 2;
     Gap gap = 3;
     Process exited = 4;
+    Heartbeat heartbeat = 5;
   }
 }
 
@@ -306,6 +315,10 @@ message AttachRequest {
   bool lossy = 3;
   // Stop after replaying what is retained instead of following.
   bool no_follow = 4;
+  // Send a heartbeat after this long without any other event, so proxies
+  // that cut idle streams keep this one open. Unset or zero sends none;
+  // anything shorter than 1s means 1s.
+  google.protobuf.Duration heartbeat_interval = 5;
 }
 
 message ListRequest {
@@ -484,6 +497,10 @@ message WriteChunk {
 message WatchRequest {
   string path = 1;
   bool recursive = 2;
+  // Send a heartbeat after this long without any other event, so proxies
+  // that cut idle streams keep this one open. Unset or zero sends none;
+  // anything shorter than 1s means 1s.
+  google.protobuf.Duration heartbeat_interval = 3;
 }
 
 enum ChangeKind {
@@ -515,6 +532,7 @@ message WatchEvent {
     Started started = 1;
     Change change = 2;
     Error error = 3;
+    Heartbeat heartbeat = 4;
   }
 }
 

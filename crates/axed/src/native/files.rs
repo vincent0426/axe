@@ -14,6 +14,7 @@ use crate::Daemon;
 use crate::errors::status;
 use crate::exec::{EventStream, async_stream};
 use crate::fileio::{self, Sink, blocking};
+use crate::native::{heartbeat_interval, with_heartbeats};
 use crate::watching;
 
 const CHUNK: usize = 256 << 10;
@@ -190,16 +191,12 @@ impl pb::files_server::Files for Files {
 
     async fn watch(&self, req: Request<pb::WatchRequest>) -> Result<Response<Self::WatchStream>, Status> {
         let req = req.into_inner();
+        let heartbeat = heartbeat_interval(req.heartbeat_interval)?;
         let (watcher, slot) = self.daemon.watches.open(&self.daemon.root, req.path, req.recursive, status).await?;
         let event = |e| pb::WatchEvent { event: Some(e) };
         let started = event(pb::watch_event::Event::Started(pb::watch_event::Started {}));
-        Ok(Response::new(watching::stream(
-            watcher,
-            WATCH_BATCH,
-            slot,
-            self.daemon.shutdown.clone(),
-            Some(started),
-            move |e| {
+        let events =
+            watching::stream(watcher, WATCH_BATCH, slot, self.daemon.shutdown.clone(), Some(started), move |e| {
                 event(match e {
                     Event::Change { kind, path } => pb::watch_event::Event::Change(pb::watch_event::Change {
                         kind: match kind {
@@ -215,7 +212,8 @@ impl pb::files_server::Files for Files {
                         pb::watch_event::Event::Error(pb::watch_event::Error { message, terminal })
                     }
                 })
-            },
-        )))
+            });
+        let beat = || pb::WatchEvent { event: Some(pb::watch_event::Event::Heartbeat(pb::Heartbeat {})) };
+        Ok(Response::new(with_heartbeats(events, heartbeat, beat)))
     }
 }
