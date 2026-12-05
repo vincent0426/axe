@@ -1672,6 +1672,30 @@ fn start_request(spec: pb::Spec) -> pb::StartRequest {
     pb::StartRequest { spec: Some(spec), ..Default::default() }
 }
 
+#[tokio::test]
+async fn wait_returns_once_the_process_is_ready() {
+    let d = start(&[]).await;
+    let mut procs = ProcessesClient::new(d.channel.clone());
+    let start = |script: &str| pb::StartRequest { spec: Some(spec(script)), ..Default::default() };
+    let p = procs.start(start("echo booting; sleep 0.3; echo up; sleep 30")).await.unwrap().into_inner();
+    let ready = |r| pb::WaitRequest { process: Some(by_id(&p.id)), ready: Some(r) };
+    let waited = procs.wait(ready(pb::wait_request::Ready::ReadyOutput("up".into()))).await.unwrap().into_inner();
+    assert_eq!(waited.state, pb::State::Running as i32);
+    let refused = procs.wait(ready(pb::wait_request::Ready::ReadyPort(70_000))).await.unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::InvalidArgument);
+
+    let p = procs.start(start("echo almost; exit 3")).await.unwrap().into_inner();
+    let waited = procs
+        .wait(pb::WaitRequest {
+            process: Some(by_id(&p.id)),
+            ready: Some(pb::wait_request::Ready::ReadyOutput("ready".into())),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(waited.state, pb::State::Exited as i32, "a process that exits first is reported exited");
+}
+
 fn reason(s: &tonic::Status) -> String {
     use tonic_types::StatusExt;
     s.get_details_error_info().map(|i| i.reason).unwrap_or_default()
