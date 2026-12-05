@@ -176,10 +176,14 @@ Two more need no flag. When `axed` has `CAP_SYS_RESOURCE`, it lowers its own `oo
   **sandboxd.** Bound on graceful shutdown.
 </ParamField>
 
+<ParamField path="--shutdown-grace" type="DURATION" default="2s">
+  How long processes get to exit after `SIGTERM` on shutdown before they are killed. At most `--shutdown-timeout`. Raise both for processes that need longer to stop cleanly, and keep `--shutdown-timeout` below the platform's own grace period, such as a Kubernetes pod's `terminationGracePeriodSeconds` (default 30 seconds), so the platform does not kill axed first.
+</ParamField>
+
 On shutdown, `axed`:
 
 1. Reports not ready. `GET /v1/health` and `GET /readyz` return 503, `System.Health` returns `ready: false`, and `grpc.health.v1` reports `NOT_SERVING`.
-2. Sends `SIGTERM` to every running process group, and kills the remaining trees after 2 seconds or `--shutdown-timeout`, whichever is shorter. Their exits report `SHUTDOWN`.
+2. Sends `SIGTERM` to every running process group, and kills the remaining trees after `--shutdown-grace` or `--shutdown-timeout`, whichever is shorter. Their exits report `SHUTDOWN`.
 3. Stops accepting connections and lets open calls finish until `--shutdown-timeout` has passed since step 1, then closes the rest.
 4. Exits no later than `--shutdown-timeout` after step 1, even if filesystem work such as a large copy is still running; that work is cut short.
 

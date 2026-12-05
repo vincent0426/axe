@@ -19,7 +19,7 @@ pid1           true
 subreaper      true
 ```
 
-On shutdown, axed sends SIGTERM to every running process, kills the whole tree of any still running after 2 seconds, and bounds the whole shutdown by `--shutdown-timeout` (default `10s`). As PID 1, its exit also makes the kernel kill whatever is left in the PID namespace.
+On shutdown, axed sends SIGTERM to every running process, kills the whole tree of any still running after `--shutdown-grace` (default `2s`), and bounds the whole shutdown by `--shutdown-timeout` (default `10s`). As PID 1, its exit also makes the kernel kill whatever is left in the PID namespace.
 
 SIGTERM and SIGINT shut axed down. To keep running on SIGTERM, for platforms that suspend instead of stopping, use `--on-sigterm=stay`. See [Agent Substrate](/deploy/agent-substrate).
 

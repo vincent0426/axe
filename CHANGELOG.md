@@ -6,6 +6,7 @@ All notable changes to AXE are recorded here. The format follows [Keep a Changel
 
 ### Added
 
+- `--shutdown-grace` sets how long processes get to exit after `SIGTERM` when axed shuts down, which was fixed at 2 seconds. Processes that need longer to stop cleanly, such as a database flushing to disk, no longer get killed partway through.
 - MCP `read_output` takes `tail`, to return the last bytes of a process's output in one call instead of paging from the start.
 
 ### Changed

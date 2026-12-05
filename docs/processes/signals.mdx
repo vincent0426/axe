@@ -163,4 +163,4 @@ The Agent Sandbox API has no resource limits; the platform sets them for the who
 
 ## Shutdown
 
-When axed shuts down (SIGINT, or SIGTERM with the default `--on-sigterm=shutdown`), it stops accepting starts, sends SIGTERM to every running process group, waits up to two seconds (or `--shutdown-timeout` if shorter), and then kills what is left.
+When axed shuts down (SIGINT, or SIGTERM with the default `--on-sigterm=shutdown`), it stops accepting starts, sends SIGTERM to every running process group, waits up to `--shutdown-grace` (default two seconds, or `--shutdown-timeout` if shorter), and then kills what is left.

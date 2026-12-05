@@ -1867,6 +1867,21 @@ async fn sigterm_can_report_eviction_and_shutdown_stops_processes_before_the_lis
 }
 
 #[tokio::test]
+async fn processes_get_the_shutdown_grace_to_exit_on_their_own() {
+    let mut d = start(&["--shutdown-grace", "5s"]).await;
+    let mut procs = ProcessesClient::new(d.channel.clone());
+    let p =
+        procs.start(start_request(spec("trap 'sleep 3; exit 7' TERM; sleep 60 & wait"))).await.unwrap().into_inner();
+    let waiting = tokio::spawn(async move { wait(&mut procs, &p.id).await });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    // SAFETY: signals the daemon this test started.
+    unsafe { libc::kill(d.child.id() as i32, libc::SIGINT) };
+    let ended = tokio::time::timeout(Duration::from_secs(10), waiting).await.unwrap().unwrap();
+    assert_eq!(ended.exit.unwrap().exit_code, 7, "exited on its own after 3 s instead of being killed");
+    assert!(d.child.wait().unwrap().success());
+}
+
+#[tokio::test]
 async fn mcp_is_served_only_on_mcp_listeners() {
     let d = start(&[]).await;
     let info = SystemClient::new(d.channel.clone()).info(pb::InfoRequest {}).await.unwrap().into_inner();

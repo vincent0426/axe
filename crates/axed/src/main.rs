@@ -96,6 +96,10 @@ struct Args {
     /// Bound on graceful shutdown.
     #[arg(long, default_value = "10s", value_parser = duration::parse)]
     shutdown_timeout: Duration,
+    /// How long processes get to exit after SIGTERM on shutdown before
+    /// they are killed. At most --shutdown-timeout.
+    #[arg(long, default_value = "2s", value_parser = duration::parse)]
+    shutdown_grace: Duration,
     /// Hex SHA-256 of the bearer token required on every call except
     /// GET /v1/health.
     #[arg(long, conflicts_with = "auth_token_file")]
@@ -466,7 +470,7 @@ async fn run(args: Args, original_open_files: Option<u64>) -> Result<Instant, Bo
     daemon.ready.store(false, Ordering::SeqCst);
     health.set_service_status("", tonic_health::ServingStatus::NotServing).await;
     let deadline = Instant::now() + args.shutdown_timeout;
-    let grace = Duration::from_secs(2).min(args.shutdown_timeout);
+    let grace = args.shutdown_grace.min(args.shutdown_timeout);
     if tokio::time::timeout(args.shutdown_timeout, supervisor.shutdown(grace)).await.is_err() {
         tracing::warn!("processes still running after shutdown-timeout");
     }
